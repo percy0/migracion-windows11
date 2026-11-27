@@ -1,0 +1,37 @@
+@"
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+ENV/
+env/
+build/
+dist/
+*.manifest
+Migracion_*/
+00_Informe_Equipo/
+06_Scripts_Windows11/
+Transacciones/
+*.pfx
+*.pst
+*.ost
+*.reg
+.env
+.env.*
+*.log
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+"@ | Set-Content -Path "Y:\traspasos\.gitignore" -Encoding UTF8
+
+git rm -r --cached migration_app/__pycache__
+git add .gitignore
+git commit -m "Añadir .gitignore y excluir __pycache__"

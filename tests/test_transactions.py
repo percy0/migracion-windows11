@@ -1,0 +1,100 @@
+import hashlib
+import json
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+from migration_app.transactions import TRANSACTION_ROOT, latest_transaction, revert_transaction
+
+
+class RevertTransactionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.profile = Path(self.temporary.name)
+        transaction_root = self.profile / TRANSACTION_ROOT
+        self.transaction_id = uuid.uuid4().hex
+        self.transaction = transaction_root / self.transaction_id
+        (self.transaction / "originales").mkdir(parents=True)
+        self.pointer = transaction_root / "ultima.json"
+        self.target_directory = self.profile / "Documents"
+        self.target_directory.mkdir()
+        self.original = self.target_directory / "existing.txt"
+        self.original.write_text("before", encoding="utf-8")
+        self.backup = self.transaction / "originales" / "existing.bak"
+        self.backup.write_text("before", encoding="utf-8")
+        self.original.write_text("restored copy", encoding="utf-8")
+        self.new_file = self.target_directory / "new.txt"
+        self.new_file.write_text("new data", encoding="utf-8")
+        entries = [
+            {"tipo": "directorio", "ruta": str(self.target_directory)},
+            {
+                "tipo": "archivo",
+                "destino": str(self.original),
+                "original": True,
+                "copia_original": str(self.backup),
+                "hash": hashlib.sha256(b"restored copy").hexdigest(),
+            },
+            {
+                "tipo": "archivo",
+                "destino": str(self.new_file),
+                "original": False,
+                "copia_original": None,
+                "hash": hashlib.sha256(b"new data").hexdigest(),
+            },
+        ]
+        (self.transaction / "journal.jsonl").write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+        self.pointer.parent.mkdir(parents=True, exist_ok=True)
+        self.pointer.write_text(
+            json.dumps({"id": self.transaction_id, "estado": "completada"}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_reverts_replacements_and_new_files(self):
+        result = revert_transaction(self.profile)
+
+        self.assertEqual(self.original.read_text(encoding="utf-8"), "before")
+        self.assertFalse(self.new_file.exists())
+        self.assertEqual(result["restaurados"], 1)
+        self.assertEqual(result["eliminados"], 1)
+        self.assertEqual(result["omitidos"], [])
+        self.assertIsNone(latest_transaction(self.profile))
+
+    def test_keeps_files_changed_after_restore(self):
+        self.new_file.write_text("user change", encoding="utf-8")
+
+        result = revert_transaction(self.profile)
+
+        self.assertEqual(self.new_file.read_text(encoding="utf-8"), "user change")
+        self.assertEqual(len(result["omitidos"]), 1)
+        self.assertIsNotNone(latest_transaction(self.profile))
+
+    def test_exposes_previous_transaction_after_undoing_latest(self):
+        previous_id = uuid.uuid4().hex
+        previous = self.transaction.parent / previous_id
+        previous.mkdir()
+        (previous / "journal.jsonl").write_text("", encoding="utf-8")
+        (previous / "estado.json").write_text(
+            json.dumps({"id": previous_id, "estado": "completada"}),
+            encoding="utf-8",
+        )
+        (self.transaction.parent / "historial.json").write_text(
+            json.dumps([previous_id, self.transaction_id]),
+            encoding="utf-8",
+        )
+
+        revert_transaction(self.profile)
+
+        latest = latest_transaction(self.profile)
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest["id"], previous_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

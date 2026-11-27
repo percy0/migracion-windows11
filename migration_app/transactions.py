@@ -1,0 +1,281 @@
+"""Undo support for file restores."""
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
+import uuid
+from pathlib import Path
+
+
+TRANSACTION_ROOT = Path("AppData") / "Local" / "MigracionWindows11" / "Transacciones"
+
+
+def latest_transaction(profile):
+    profile = Path(profile)
+    root = profile / TRANSACTION_ROOT
+    pointer = root / "ultima.json"
+    if not pointer.is_file():
+        return None
+
+    data = json.loads(pointer.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("El registro de la última transacción no tiene un formato válido.")
+    transaction_id = data.get("id", "")
+    if not isinstance(transaction_id, str):
+        raise ValueError("El identificador de la transacción guardada no es válido.")
+    try:
+        uuid.UUID(transaction_id)
+    except ValueError as exc:
+        raise ValueError("El identificador de la transacción guardada no es válido.") from exc
+    try:
+        transaction = (root / transaction_id).resolve()
+        resolved_root = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("No se pudo resolver la carpeta de seguridad de la transacción.") from exc
+    if not _is_within(transaction, resolved_root):
+        raise ValueError("La transacción apunta fuera de la carpeta de seguridad.")
+    journal = transaction / "journal.jsonl"
+    if data.get("estado") == "deshecha" or not journal.is_file():
+        return None
+    return {
+        "id": transaction_id,
+        "estado": data.get("estado", "desconocido"),
+        "directorio": transaction,
+        "journal": journal,
+        "pointer": pointer,
+        "perfil": profile.resolve(),
+    }
+
+
+def _file_hash(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_within(path, root):
+    try:
+        return os.path.commonpath((str(path), str(root))).casefold() == str(root).casefold()
+    except ValueError:
+        return False
+
+
+def _allowed_target(path, profile):
+    system_drive = Path(os.environ.get("SystemDrive", "C:") + "\\").resolve()
+    path = Path(os.path.abspath(path))
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    root = next(
+        (candidate for candidate in (profile, system_drive) if _is_within(resolved, candidate)),
+        None,
+    )
+    if root is None:
+        return False
+    current = path
+    while True:
+        try:
+            info = os.lstat(current)
+            attributes = getattr(info, "st_file_attributes", 0)
+        except FileNotFoundError:
+            info = None
+            attributes = 0
+        except OSError:
+            return False
+        if attributes & 0x400 or (info is not None and stat.S_ISLNK(info.st_mode)):
+            return False
+        if os.path.normcase(str(current)) == os.path.normcase(str(root)):
+            return True
+        if not _is_within(current, root) or current.parent == current:
+            return False
+        current = current.parent
+
+
+def _replace_from_backup(backup, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=target.parent, prefix=".traspaso-undo-", delete=False
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        shutil.copy2(backup, temporary_path)
+        if target.exists():
+            target.chmod(target.stat().st_mode | 0o200)
+        os.replace(temporary_path, target)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def revert_transaction(profile):
+    transaction = latest_transaction(profile)
+    if transaction is None:
+        raise ValueError("No hay una restauración pendiente de deshacer para este usuario.")
+
+    profile = transaction["perfil"]
+    transaction_dir = transaction["directorio"]
+    entries = []
+    with transaction["journal"].open("r", encoding="utf-8-sig") as journal:
+        for line_number, line in enumerate(journal, 1):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "El registro de deshacer está dañado en la línea {}.".format(line_number)
+                ) from exc
+            if not isinstance(entry, dict):
+                raise ValueError(
+                    "El registro de deshacer no es válido en la línea {}.".format(line_number)
+                )
+            kind = entry.get("tipo")
+            if kind == "directorio":
+                if not isinstance(entry.get("ruta"), str):
+                    raise ValueError(
+                        "Falta la ruta de carpeta en la línea {}.".format(line_number)
+                    )
+            elif kind == "archivo":
+                if (
+                    not isinstance(entry.get("destino"), str)
+                    or not isinstance(entry.get("hash"), str)
+                    or len(entry["hash"]) != 64
+                    or any(character not in "0123456789abcdefABCDEF" for character in entry["hash"])
+                    or not isinstance(entry.get("original"), bool)
+                    or (
+                        entry["original"]
+                        and not isinstance(entry.get("copia_original"), str)
+                    )
+                ):
+                    raise ValueError(
+                        "La entrada de archivo no es válida en la línea {}.".format(line_number)
+                    )
+            else:
+                raise ValueError(
+                    "Tipo de entrada desconocido en la línea {}.".format(line_number)
+                )
+            entries.append(entry)
+
+    restored = 0
+    removed = 0
+    skipped = []
+    errors = []
+
+    for entry in reversed(entries):
+        if entry.get("tipo") == "directorio":
+            directory = Path(entry.get("ruta", ""))
+            if not directory.is_absolute() or not _allowed_target(directory, profile):
+                errors.append("Ruta de carpeta no permitida: " + str(directory))
+                continue
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                try:
+                    next(directory.iterdir())
+                except StopIteration:
+                    errors.append("No se pudo retirar la carpeta vacía {}: {}".format(directory, exc))
+                except OSError as listing_error:
+                    errors.append(
+                        "No se pudo comprobar la carpeta {}: {}".format(directory, listing_error)
+                    )
+            continue
+
+        if entry.get("tipo") != "archivo":
+            errors.append("Se encontró una entrada desconocida en el registro de deshacer.")
+            continue
+
+        target = Path(entry.get("destino", ""))
+        if not target.is_absolute() or not _allowed_target(target, profile):
+            errors.append("Ruta de archivo no permitida: " + str(target))
+            continue
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            skipped.append("El archivo ya no existe: " + str(target))
+            continue
+        except OSError as exc:
+            errors.append("No se pudo inspeccionar {}: {}".format(target, exc))
+            continue
+        try:
+            if _file_hash(target) != entry.get("hash"):
+                skipped.append("Se conservó porque cambió después de la restauración: " + str(target))
+                continue
+            if entry.get("original"):
+                backup = Path(entry.get("copia_original", ""))
+                if not backup.is_absolute() or not _is_within(backup.resolve(), transaction_dir):
+                    errors.append("Copia original fuera de la carpeta de seguridad: " + str(target))
+                    continue
+                if not backup.is_file():
+                    errors.append("Falta la copia original de: " + str(target))
+                    continue
+                _replace_from_backup(backup, target)
+                restored += 1
+            else:
+                target.chmod(target.stat().st_mode | 0o200)
+                target.unlink()
+                removed += 1
+        except OSError as exc:
+            errors.append("No se pudo deshacer {}: {}".format(target, exc))
+
+    pointer_data = json.loads(transaction["pointer"].read_text(encoding="utf-8-sig"))
+    if not skipped and not errors:
+        history_path = transaction["pointer"].parent / "historial.json"
+        try:
+            history = (
+                json.loads(history_path.read_text(encoding="utf-8-sig"))
+                if history_path.is_file() else []
+            )
+            if not isinstance(history, list):
+                raise ValueError("El historial de transacciones no es una lista.")
+            history = [item for item in history if item != transaction["id"]]
+            for history_id in history:
+                if not isinstance(history_id, str):
+                    raise ValueError("El historial contiene un identificador no válido.")
+                uuid.UUID(history_id)
+            if history:
+                previous_id = history[-1]
+                uuid.UUID(previous_id)
+                previous_status_path = transaction["pointer"].parent / previous_id / "estado.json"
+                previous_status = json.loads(
+                    previous_status_path.read_text(encoding="utf-8-sig")
+                )
+                if not isinstance(previous_status, dict):
+                    raise ValueError("El estado de la transacción anterior no es válido.")
+                pointer_data = {
+                    "id": previous_id,
+                    "estado": previous_status.get("estado", "desconocido"),
+                }
+            else:
+                pointer_data["estado"] = "deshecha"
+            history_path.write_text(
+                json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append("No se pudo actualizar el historial de deshacer: " + str(exc))
+            pointer_data["estado"] = "deshacer_con_avisos"
+    else:
+        pointer_data["estado"] = "deshacer_con_avisos"
+    temporary_pointer = transaction["pointer"].with_suffix(".tmp")
+    try:
+        temporary_pointer.write_text(
+            json.dumps(pointer_data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(temporary_pointer, transaction["pointer"])
+    except OSError as exc:
+        errors.append("No se pudo guardar el estado del deshacer: " + str(exc))
+        temporary_pointer.unlink(missing_ok=True)
+
+    return {
+        "restaurados": restored,
+        "eliminados": removed,
+        "omitidos": skipped,
+        "errores": errors,
+        "directorio": str(transaction_dir),
+    }

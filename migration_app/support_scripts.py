@@ -1,0 +1,809 @@
+"""Scripts parametrizados para restaurar el paquete en Windows 11."""
+
+import json
+from pathlib import Path
+
+
+RESTORE_PS = r'''param(
+  [string]$TargetProfile = $env:USERPROFILE,
+  [string]$TransactionId = '',
+  [string]$PackageRoot = '',
+  [switch]$NoPause
+)
+$ErrorActionPreference = 'Continue'
+$script:WarningCount = 0
+$script:CopiedFileCount = 0
+$script:Cancelled = $false
+function Add-RestoreWarning([string]$Message) {
+  $script:WarningCount++
+  Write-Warning $Message
+}
+$activeProfile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
+try {
+  $TargetProfile = [IO.Path]::GetFullPath($TargetProfile).TrimEnd('\')
+} catch {
+  Write-Error "La ruta del usuario de destino no es válida: $_"
+  exit 2
+}
+if (-not (Test-Path -LiteralPath $TargetProfile -PathType Container)) {
+  Write-Error "No existe la carpeta del usuario de destino: $TargetProfile"
+  exit 2
+}
+$parsedTransactionId = [guid]::Empty
+if (-not [guid]::TryParse($TransactionId, [ref]$parsedTransactionId)) {
+  $parsedTransactionId = [guid]::NewGuid()
+}
+$TransactionId = $parsedTransactionId.ToString('N')
+$transactionRoot = Join-Path $TargetProfile 'AppData\Local\MigracionWindows11\Transacciones'
+$script:TransactionDirectory = Join-Path $transactionRoot $TransactionId
+$script:JournalPath = Join-Path $script:TransactionDirectory 'journal.jsonl'
+$script:CancelPath = Join-Path $script:TransactionDirectory 'cancel.requested'
+$script:TransactionRegistered = $false
+$transactionPointer = Join-Path $transactionRoot 'ultima.json'
+$transactionHistoryPath = Join-Path $transactionRoot 'historial.json'
+try {
+  New-Item -ItemType Directory -Force -Path $script:TransactionDirectory -ErrorAction Stop | Out-Null
+} catch {
+  Write-Error "No se pudo preparar el registro para deshacer la restauración: $_"
+  exit 2
+}
+function Register-RestoreTransaction {
+  if ($script:TransactionRegistered) { return }
+  $transactionHistory = @()
+  if (Test-Path -LiteralPath $transactionHistoryPath -PathType Leaf) {
+    $transactionHistory = @(
+      Get-Content -LiteralPath $transactionHistoryPath -Raw -Encoding UTF8 -ErrorAction Stop |
+        ConvertFrom-Json -ErrorAction Stop
+    )
+  }
+  $transactionHistory = @($transactionHistory | Where-Object { $_ -ne $TransactionId })
+  $transactionHistory += $TransactionId
+  ConvertTo-Json -InputObject ([string[]]$transactionHistory) -Compress |
+    Set-Content -LiteralPath $transactionHistoryPath -Encoding UTF8 -ErrorAction Stop
+  @{ id = $TransactionId; estado = 'en_curso' } |
+    ConvertTo-Json -Compress |
+    Set-Content -LiteralPath $transactionPointer -Encoding UTF8 -ErrorAction Stop
+  $script:TransactionRegistered = $true
+}
+function Write-TransactionEntry($Entry) {
+  Register-RestoreTransaction
+  $line = $Entry | ConvertTo-Json -Compress
+  [IO.File]::AppendAllText(
+    $script:JournalPath,
+    $line + [Environment]::NewLine,
+    [Text.UTF8Encoding]::new($false)
+  )
+}
+function Ensure-RestoreDirectory([string]$Path) {
+  $Path = [IO.Path]::GetFullPath($Path)
+  $current = $Path
+  while ($current -and (Test-Path -LiteralPath $current)) {
+    $currentItem = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+    if (($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "Se rechazó una carpeta de destino que es un punto de reanálisis: $current"
+    }
+    $parent = Split-Path -Parent $current
+    if (-not $parent -or $parent -ieq $current) { break }
+    $current = $parent
+  }
+  if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+    $parent = Split-Path -Parent $Path
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) {
+      Ensure-RestoreDirectory $parent
+    }
+    Write-TransactionEntry @{ tipo = 'directorio'; ruta = $Path }
+    New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
+  }
+}
+function Test-RestoreCancellation {
+  if (-not $script:Cancelled -and (Test-Path -LiteralPath $script:CancelPath)) {
+    $script:Cancelled = $true
+    Write-Host 'Cancelación solicitada. Se termina el archivo en curso y no se inicia el siguiente.'
+  }
+  return $script:Cancelled
+}
+function Get-RestoreCopyName([string]$Path) {
+  $directory = Split-Path -Parent $Path
+  $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+  $extension = [IO.Path]::GetExtension($Path)
+  $candidate = Join-Path $directory ($name + ' copia' + $extension)
+  $index = 2
+  while (Test-Path -LiteralPath $candidate) {
+    $candidate = Join-Path $directory ($name + ' copia (' + $index + ')' + $extension)
+    $index++
+  }
+  return $candidate
+}
+function Copy-RestoreFile([string]$Source, [string]$Target) {
+  if (Test-RestoreCancellation) { return }
+  $Target = [IO.Path]::GetFullPath($Target)
+  if (Test-Path -LiteralPath $Target -PathType Container) {
+    throw "El destino ya es una carpeta: $Target"
+  }
+  $targetExisted = Test-Path -LiteralPath $Target -PathType Leaf
+  if ($targetExisted) {
+    $existingTarget = Get-Item -LiteralPath $Target -Force -ErrorAction Stop
+    if (($existingTarget.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "Se rechazó un archivo de destino que es un punto de reanálisis: $Target"
+    }
+    Write-Host ''
+    Write-Host "Ya existe un archivo con el mismo nombre:"
+    Write-Host "  Origen:  $Source"
+    Write-Host "  Destino: $Target"
+    do {
+      $choice = (Read-Host 'Omitir [O], reemplazar [R] o guardar como copia [C]').Trim().ToUpperInvariant()
+    } while ($choice -notin @('O', 'R', 'C'))
+    if ($choice -eq 'O') {
+      Write-Host 'Archivo omitido.'
+      return
+    }
+    if ($choice -eq 'C') {
+      $Target = Get-RestoreCopyName $Target
+      $targetExisted = $false
+      Write-Host "Se guardará como: $Target"
+    }
+  }
+  $parent = Split-Path -Parent $Target
+  Ensure-RestoreDirectory $parent
+  $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
+  $sourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+  $backupPath = $null
+  if ($targetExisted) {
+    $backupDirectory = Join-Path $script:TransactionDirectory 'originales'
+    New-Item -ItemType Directory -Force -Path $backupDirectory | Out-Null
+    $backupPath = Join-Path $backupDirectory ([guid]::NewGuid().ToString('N') + '.bak')
+    $targetInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
+    Copy-Item -LiteralPath $Target -Destination $backupPath -Force -ErrorAction Stop
+    $backupInfo = Get-Item -LiteralPath $backupPath -ErrorAction Stop
+    $backupInfo.LastWriteTimeUtc = $targetInfo.LastWriteTimeUtc
+    $backupInfo.Attributes = $targetInfo.Attributes
+  }
+  Write-TransactionEntry @{
+    tipo = 'archivo'
+    destino = $Target
+    original = [bool]$targetExisted
+    copia_original = $backupPath
+    hash = $sourceHash
+  }
+  $temporaryPath = Join-Path $parent ('.traspaso-' + [guid]::NewGuid().ToString('N') + '.tmp')
+  $originalAttributes = $null
+  try {
+    Copy-Item -LiteralPath $Source -Destination $temporaryPath -Force -ErrorAction Stop
+    $temporaryInfo = Get-Item -LiteralPath $temporaryPath -ErrorAction Stop
+    $temporaryInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
+    $temporaryInfo.Attributes = $sourceInfo.Attributes
+    if ($targetExisted) {
+      $targetInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
+      $originalAttributes = $targetInfo.Attributes
+      if ($originalAttributes -band [IO.FileAttributes]::ReadOnly) {
+        $targetInfo.Attributes = $originalAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+      }
+    }
+    Move-Item -LiteralPath $temporaryPath -Destination $Target -Force -ErrorAction Stop
+    $script:CopiedFileCount++
+    if (($script:CopiedFileCount % 10) -eq 0) {
+      Write-Host "Archivos copiados: $script:CopiedFileCount"
+    }
+  } catch {
+    if ($originalAttributes -and (Test-Path -LiteralPath $Target -PathType Leaf)) {
+      (Get-Item -LiteralPath $Target).Attributes = $originalAttributes
+    }
+    throw
+  } finally {
+    if (Test-Path -LiteralPath $temporaryPath) {
+      Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$ExcludedPaths = @()) {
+  if (Test-RestoreCancellation) { return }
+  Ensure-RestoreDirectory $Target
+  try {
+    $entries = @(Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop)
+  } catch {
+    Add-RestoreWarning "No se pudo leer la carpeta $Source : $_"
+    return
+  }
+  foreach ($entry in $entries) {
+    if (Test-RestoreCancellation) { break }
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+    $destination = Join-Path $Target $entry.Name
+    if ($entry.PSIsContainer) {
+      $excluded = $false
+      foreach ($excludedPath in $ExcludedPaths) {
+        if ($entry.FullName -ieq $excludedPath -or
+            $entry.FullName.StartsWith($excludedPath.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+          $excluded = $true
+          break
+        }
+      }
+      if (-not $excluded) {
+        Copy-RestoreDirectory $entry.FullName $destination $ExcludedPaths
+      }
+    } else {
+      try {
+        Copy-RestoreFile $entry.FullName $destination
+      } catch {
+        Add-RestoreWarning "No se pudo restaurar el archivo $($entry.FullName) en $destination : $_"
+      }
+    }
+  }
+}
+$targetIsCurrent = $TargetProfile -ieq $activeProfile
+$env:USERPROFILE = $TargetProfile
+$env:APPDATA = Join-Path $TargetProfile 'AppData\Roaming'
+$env:LOCALAPPDATA = Join-Path $TargetProfile 'AppData\Local'
+$root = if ($PackageRoot) {
+  [IO.Path]::GetFullPath($PackageRoot)
+} else {
+  Split-Path -Parent $PSScriptRoot
+}
+try {
+  $configPath = Join-Path $root '06_Scripts_Windows11\restauracion_config.json'
+  $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+} catch {
+  Add-RestoreWarning "No se pudo leer restauracion_config.json: $_"
+  Write-Host "Restauración finalizada. Avisos/incidencias: $script:WarningCount."
+  if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
+  exit 1
+}
+Write-Host "Restaurando datos en $TargetProfile"
+if ($config.programas_no_microsoft) {
+  $programs = $config.programas_no_microsoft
+  $inventory = Join-Path $root $programs.inventario
+  if (Test-Path -LiteralPath $inventory) {
+    Write-Host "Inventario y carpetas de programas no Microsoft incluidos en el paquete: $(Join-Path $root $programs.directorio)"
+    Write-Host "Inventario: $inventory (las carpetas copiadas no sustituyen la reinstalación de los programas)."
+  } else {
+    Add-RestoreWarning "No se encontró el inventario de programas del paquete: $inventory"
+  }
+}
+foreach ($item in $config.carpetas_raiz) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item
+  if (Test-Path -LiteralPath $source) {
+    try {
+      Copy-RestoreDirectory $source (Join-Path $env:SystemDrive (Split-Path -Leaf $item))
+    } catch {
+      Add-RestoreWarning "No se pudo restaurar la carpeta de raíz $source : $_"
+    }
+  } else {
+    Add-RestoreWarning "No se encontró en el paquete la carpeta de raíz: $source"
+  }
+}
+foreach ($item in $config.carpetas_usuario) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item.origen
+  if (Test-Path -LiteralPath $source) {
+    $target = [Environment]::ExpandEnvironmentVariables($item.destino)
+    try {
+      Copy-RestoreDirectory $source $target
+    } catch {
+      Add-RestoreWarning "No se pudo restaurar la carpeta $source : $_"
+    }
+  } else {
+    Add-RestoreWarning "No se encontró la carpeta de usuario en el paquete: $source"
+  }
+}
+foreach ($item in $config.carpetas_perfil_extra) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item.origen
+  if (Test-Path -LiteralPath $source) {
+    $target = Join-Path $env:USERPROFILE $item.nombre
+    try {
+      Copy-RestoreDirectory $source $target
+    } catch {
+      Add-RestoreWarning "No se pudo restaurar $source : $_"
+    }
+  } else {
+    Add-RestoreWarning "No se encontró la carpeta de perfil en el paquete: $source"
+  }
+}
+foreach ($item in $config.archivos_usuario) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item
+  if (Test-Path -LiteralPath $source) {
+    try { Copy-RestoreFile $source (Join-Path $env:USERPROFILE (Split-Path -Leaf $item)) }
+    catch { Add-RestoreWarning "No se pudo restaurar el archivo de usuario $source : $_" }
+  } else {
+    Add-RestoreWarning "No se encontró el archivo de usuario en el paquete: $source"
+  }
+}
+foreach ($item in $config.archivos_raiz) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item
+  if (Test-Path -LiteralPath $source) {
+    try { Copy-RestoreFile $source (Join-Path $env:SystemDrive (Split-Path -Leaf $item)) }
+    catch { Add-RestoreWarning "No se pudo restaurar el archivo de raíz $source : $_" }
+  } else {
+    Add-RestoreWarning "No se encontró el archivo de raíz en el paquete: $source"
+  }
+}
+$browserMarkers = @($config.marcadores)
+$browserEntries = @()
+if ($config.navegadores) {
+  $browserEntries = @($config.navegadores.PSObject.Properties)
+}
+$browserDataConfigured = $browserMarkers.Count -gt 0 -or $browserEntries.Count -gt 0
+$browserProcesses = @()
+if ($browserDataConfigured) {
+  $browserProcesses = @(Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue)
+}
+$restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$restoreBrowserProfiles = $true
+if ($browserProcesses.Count -gt 0) {
+  $runningNames = ($browserProcesses | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+  Add-RestoreWarning "Cierra los navegadores abiertos ($runningNames) y vuelve a ejecutar para restaurar sus perfiles. Se omiten los datos de navegadores."
+  $restoreBrowserProfiles = $false
+}
+if ($restoreBrowserProfiles) {
+  foreach ($item in $browserMarkers) {
+    if (Test-RestoreCancellation) { break }
+    $source = Join-Path $root $item.origen
+    $base = if ($item.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
+    $target = Join-Path $base $item.destino_relativo
+    if (Test-Path -LiteralPath $source) {
+      try {
+        $targetKey = [System.IO.Path]::GetFullPath($target)
+        if ($restoredBrowserTargets.Add($targetKey)) {
+          Copy-RestoreFile $source $target
+        }
+      } catch {
+        Add-RestoreWarning "No se pudo restaurar el marcador $source en $target : $_"
+      }
+    } else {
+      Add-RestoreWarning "No se encontró el marcador del paquete: $source"
+    }
+  }
+  foreach ($browserEntry in $browserEntries) {
+    $browser = $browserEntry.Value
+    $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
+    $targetRoot = Join-Path $base $browser.destino_raiz
+    foreach ($item in $browser.archivos) {
+      if (Test-RestoreCancellation) { break }
+      $source = Join-Path $root $item.origen
+      if (Test-Path -LiteralPath $source -PathType Leaf) {
+        $target = Join-Path $targetRoot $item.destino_relativo
+        try {
+          $targetKey = [System.IO.Path]::GetFullPath($target)
+          if ($restoredBrowserTargets.Add($targetKey)) {
+            Copy-RestoreFile $source $target
+          }
+        } catch {
+          Add-RestoreWarning "No se pudo restaurar el archivo de navegador $source en $target : $_"
+        }
+      } else {
+        Add-RestoreWarning "No se encontró el archivo de perfil del navegador en el paquete: $source"
+      }
+    }
+  }
+}
+$documentsTarget = Join-Path $TargetProfile 'Documents'
+if (-not (Test-Path -LiteralPath $documentsTarget) -and
+    (Test-Path -LiteralPath (Join-Path $TargetProfile 'Documentos'))) {
+  $documentsTarget = Join-Path $TargetProfile 'Documentos'
+}
+$outlookFilesTarget = Join-Path $documentsTarget 'Outlook Files'
+foreach ($item in $config.archivos_outlook) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item.origen
+  if (Test-Path -LiteralPath $source) {
+    $target = Join-Path $outlookFilesTarget $item.destino_relativo
+    try {
+      Copy-RestoreFile $source $target
+    } catch {
+      Add-RestoreWarning "No se pudo restaurar el archivo de Outlook $source en $target : $_"
+    }
+  } elseif ([IO.Path]::GetExtension($item.origen) -match '^\.(pst|ost)$') {
+    Add-RestoreWarning "No se encontró el archivo Outlook del paquete: $source"
+  }
+}
+Write-Host "Si Outlook solicita reubicar un archivo .pst almacenado en formato binario, reasígnelo en Archivos de datos; no es necesario rehacer el perfil."
+foreach ($item in $config.datos_appdata) {
+  if (Test-RestoreCancellation) { break }
+  $source = Join-Path $root $item.origen
+  if (Test-Path -LiteralPath $source) {
+    $target = Join-Path $env:APPDATA $item.destino_relativo
+    if ($item.destino_relativo.StartsWith('Local\')) { $target = Join-Path $env:LOCALAPPDATA $item.destino_relativo.Substring(6) }
+    $excludePaths = @()
+    if ($item.excluir_directorios) {
+      $excludePaths = @($item.excluir_directorios | ForEach-Object { Join-Path $source $_ })
+    }
+    try {
+      Copy-RestoreDirectory $source $target $excludePaths
+    } catch {
+      Add-RestoreWarning "No se pudo restaurar AppData $source : $_"
+    }
+  } else {
+    Add-RestoreWarning "No se encontró la carpeta AppData del paquete: $source"
+  }
+}
+if (-not (Test-RestoreCancellation)) {
+$targetRegistryRoot = $null
+$registryHiveToUnload = $null
+if ($targetIsCurrent) {
+  $targetRegistryRoot = 'HKEY_CURRENT_USER'
+} else {
+  $targetSid = $null
+  $profileListPath = 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+  foreach ($profileKey in Get-ChildItem -LiteralPath $profileListPath -ErrorAction SilentlyContinue) {
+    $profileImage = [Environment]::ExpandEnvironmentVariables(
+      (Get-ItemProperty -LiteralPath $profileKey.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath
+    )
+    if ($profileImage -and ([IO.Path]::GetFullPath($profileImage).TrimEnd('\') -ieq $TargetProfile)) {
+      $targetSid = $profileKey.PSChildName
+      break
+    }
+  }
+  if ($targetSid) {
+    if (Test-Path -LiteralPath "Registry::HKEY_USERS\$targetSid") {
+      $targetRegistryRoot = "HKEY_USERS\$targetSid"
+    } else {
+      $hivePath = Join-Path $TargetProfile 'NTUSER.DAT'
+      $mountName = 'TraspasoRestore_' + $PID
+      if (Test-Path -LiteralPath $hivePath -PathType Leaf) {
+        & reg.exe load "HKU\$mountName" $hivePath | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+          $targetRegistryRoot = "HKEY_USERS\$mountName"
+          $registryHiveToUnload = "HKU\$mountName"
+        } else {
+          Add-RestoreWarning "No se pudo cargar el registro del perfil seleccionado; se omite la importación de Outlook."
+        }
+      } else {
+        Add-RestoreWarning "No se encontró NTUSER.DAT en el perfil seleccionado; se omite la importación de Outlook."
+      }
+    }
+  } else {
+    Add-RestoreWarning "No se pudo identificar el SID del usuario de destino; se omite la importación de Outlook."
+  }
+}
+foreach ($reg in $config.registros_outlook) {
+  if (Test-RestoreCancellation) { break }
+  $path = Join-Path $root $reg
+  if (Test-Path -LiteralPath $path) {
+    if (-not $targetRegistryRoot) {
+      continue
+    }
+    $importPath = $path
+    $normalizedPath = $null
+    try {
+      $sourceProfileRoots = @(
+        "C:\Users\$($config.usuario_origen)",
+        "C:\Usuarios\$($config.usuario_origen)"
+      )
+      $needsProfileNormalization = $config.usuario_origen -and
+        -not ($sourceProfileRoots | Where-Object { $_ -ieq $TargetProfile })
+      $needsRegistryRedirect = $targetRegistryRoot -ne 'HKEY_CURRENT_USER'
+      if ($needsProfileNormalization -or $needsRegistryRedirect) {
+        $bytes = [System.IO.File]::ReadAllBytes($path)
+        $offset = 0
+        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+          $encoding = [System.Text.UnicodeEncoding]::new($false, $true, $true)
+          $offset = 2
+        } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+          $encoding = [System.Text.UnicodeEncoding]::new($true, $true, $true)
+          $offset = 2
+        } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+          $encoding = [System.Text.UTF8Encoding]::new($true, $true)
+          $offset = 3
+        } elseif ($bytes.Length -ge 4 -and $bytes[1] -eq 0 -and $bytes[3] -eq 0) {
+          $encoding = [System.Text.UnicodeEncoding]::new($false, $false, $true)
+        } else {
+          $encoding = [System.Text.UTF8Encoding]::new($false, $true)
+        }
+        $content = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+        if ($needsProfileNormalization) {
+          $targetProfilePath = $TargetProfile
+          $targetEscaped = $targetProfilePath.Replace('\', '\\')
+          $normalEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+            param($match)
+            $targetProfilePath
+          }
+          $escapedEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+            param($match)
+            $targetEscaped
+          }
+          foreach ($sourceRoot in $sourceProfileRoots) {
+            $escapedSourceRoot = $sourceRoot.Replace('\', '\\')
+            $normalPattern = [System.Text.RegularExpressions.Regex]::Escape($sourceRoot) + '(?=\\|$)'
+            $escapedPattern = [System.Text.RegularExpressions.Regex]::Escape($escapedSourceRoot) + '(?=\\\\|$)'
+            $content = [System.Text.RegularExpressions.Regex]::Replace(
+              $content, $normalPattern, $normalEvaluator,
+              [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+            $content = [System.Text.RegularExpressions.Regex]::Replace(
+              $content, $escapedPattern, $escapedEvaluator,
+              [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+          }
+        }
+        if ($needsRegistryRedirect) {
+          $content = $content.Replace('HKEY_CURRENT_USER', $targetRegistryRoot)
+        }
+        $normalizedPath = Join-Path ([System.IO.Path]::GetTempPath()) (
+          "migration-outlook-" + [guid]::NewGuid().ToString("N") + ".reg"
+        )
+        [System.IO.File]::WriteAllText($normalizedPath, $content, $encoding)
+        $importPath = $normalizedPath
+      }
+      Write-Host "Importando perfiles Outlook: $importPath"
+      & reg.exe import $importPath
+      if ($LASTEXITCODE -ne 0) {
+        Add-RestoreWarning "No se pudo importar $path; puede requerir Outlook cerrado y permisos."
+      }
+    } catch {
+      Add-RestoreWarning "No se pudo normalizar o importar el perfil Outlook $path : $_"
+    } finally {
+      if ($normalizedPath -and (Test-Path -LiteralPath $normalizedPath)) {
+        Remove-Item -LiteralPath $normalizedPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+  } else {
+    Add-RestoreWarning "No se encontró el archivo de registro Outlook del paquete: $path"
+  }
+}
+if ($registryHiveToUnload) {
+  & reg.exe unload $registryHiveToUnload | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    Add-RestoreWarning "No se pudo descargar el registro temporal del usuario seleccionado."
+  }
+}
+foreach ($item in $config.archivos_outlook) {
+  if ([IO.Path]::GetExtension($item.destino_relativo) -ieq '.pst') {
+    $expectedPst = Join-Path $outlookFilesTarget $item.destino_relativo
+    if (-not (Test-Path -LiteralPath $expectedPst -PathType Leaf)) {
+      Add-RestoreWarning "No se encontró el PST esperado: $expectedPst. Reasígnelo en Outlook > Archivos de datos."
+    }
+  }
+}
+$pfxConfiguredPaths = @($config.certificados_pfx | ForEach-Object { Join-Path $root $_ })
+$pfxPaths = @($pfxConfiguredPaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+foreach ($path in $pfxConfiguredPaths) {
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    Add-RestoreWarning "No se encontró el certificado PFX del paquete: $path"
+  }
+}
+if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
+  if (-not $targetIsCurrent) {
+    Add-RestoreWarning "Los certificados PFX no se importaron: la herramienta de Windows los instala en la cuenta con sesión iniciada, no en el perfil seleccionado."
+  } else {
+    $password = Read-Host "Contraseña única para todos los certificados PFX" -AsSecureString
+    foreach ($path in $pfxPaths) {
+      if (Test-RestoreCancellation) { break }
+      $pfxThumbprints = @()
+      try {
+        $pfxData = Get-PfxData -FilePath $path -Password $password -ErrorAction Stop
+        $pfxThumbprints = @($pfxData.EndEntityCertificates | ForEach-Object { $_.Thumbprint })
+        $imported = @(Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password -ErrorAction Stop)
+        if ($imported.Count -gt 0) {
+          $thumbprints = ($imported | ForEach-Object { $_.Thumbprint }) -join ', '
+          Write-Host "Importado: $([IO.Path]::GetFileName($path)); huella(s): $thumbprints"
+        } else {
+          Add-RestoreWarning "No se importó ningún certificado desde $path."
+        }
+      } catch {
+        $identity = if ($pfxThumbprints.Count -gt 0) {
+          $pfxThumbprints -join ', '
+        } else {
+          [IO.Path]::GetFileNameWithoutExtension($path)
+        }
+        Add-RestoreWarning "Falló la importación de certificado(s) $identity desde $path; error: $_"
+      }
+    }
+  }
+  if (Test-RestoreCancellation) { $script:Cancelled = $true }
+}
+}
+if (Test-RestoreCancellation) { $script:Cancelled = $true }
+if ($script:Cancelled) {
+  $completionState = 'cancelada'
+} elseif ($script:WarningCount -gt 0) {
+  $completionState = 'completada_con_avisos'
+} else {
+  $completionState = 'completada'
+}
+$completion = @{
+  id = $TransactionId
+  estado = $completionState
+  archivos_copiados = $script:CopiedFileCount
+  avisos = $script:WarningCount
+}
+if ($script:TransactionRegistered) {
+  $completion | ConvertTo-Json -Compress | Set-Content -LiteralPath $transactionPointer -Encoding UTF8
+}
+$completion | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $script:TransactionDirectory 'estado.json') -Encoding UTF8
+if ($script:Cancelled) {
+  Write-Host "Restauración cancelada después de copiar $script:CopiedFileCount archivo(s). Los archivos de origen no se han movido ni eliminado."
+} else {
+Write-Host "Restauración finalizada. Avisos/incidencias: $script:WarningCount."
+Write-Host 'Revise los avisos y vuelva a autenticar correo/navegadores si lo solicitan.'
+}
+if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
+if ($script:Cancelled) { exit 3 }
+if ($script:WarningCount -gt 0) { exit 1 } else { exit 0 }
+'''
+
+NETWORK_PS = r'''$ErrorActionPreference = 'Continue'
+$config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'red_config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($item in $config.unidades) {
+  if ($item.letra -match '^[A-Za-z]:$' -and $item.ruta_unc -like '\\*') {
+    & net.exe use $item.letra $item.ruta_unc '/persistent:yes'
+    if ($LASTEXITCODE -ne 0) { Write-Warning "No se pudo mapear $($item.letra) a $($item.ruta_unc)" }
+  }
+}
+foreach ($share in $config.recursos_compartidos) {
+  if ($share.nombre -and $share.ruta -and (Test-Path -LiteralPath $share.ruta)) {
+    try {
+      if (-not (Get-SmbShare -Name $share.nombre -ErrorAction SilentlyContinue)) {
+        New-SmbShare -Name $share.nombre -Path $share.ruta -FullAccess 'Administrators' -ErrorAction Stop | Out-Null
+      }
+    } catch { Write-Warning "No se pudo recrear el recurso $($share.nombre): $_" }
+  } else { Write-Warning "Ruta del recurso no disponible: $($share.ruta)" }
+}
+Write-Host 'Remapeo finalizado. Ejecute como administrador para recrear recursos compartidos.'
+Read-Host 'Pulse Intro para cerrar'
+'''
+
+
+def create_support_scripts(destination, report, profile_name):
+    scripts_dir = destination / "06_Scripts_Windows11"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    source_profile = Path("03_Perfil") / profile_name
+    user_folders = [
+        (("Desktop", "Escritorio"), "Desktop"),
+        (("Documents", "Documentos"), "Documents"),
+        (("Downloads", "Descargas"), "Downloads"),
+        (("Pictures", "Imágenes", "Imagenes", "Images"), "Pictures"),
+        (("Music", "Música", "Musica"), "Music"),
+        (("Videos", "Vídeos"), "Videos"),
+        (("Favorites", "Favoritos"), "Favorites"),
+    ]
+    folders = []
+    appdata = []
+    root_backup = destination / "01_Raiz_Disco"
+    root_folders = [
+        str(p.relative_to(destination))
+        for p in root_backup.iterdir()
+        if p.is_dir()
+    ] if root_backup.exists() else []
+    root_files = [
+        str(p.relative_to(destination))
+        for p in root_backup.iterdir()
+        if p.is_file()
+    ] if root_backup.exists() else []
+    for aliases, windows_name in user_folders:
+        for backup_name in aliases:
+            if (destination / source_profile / backup_name).is_dir():
+                folders.append({
+                    "origen": str(source_profile / backup_name),
+                    "destino": "%USERPROFILE%\\" + windows_name,
+                })
+    profile_backup = destination / source_profile
+    known_names = {
+        alias.casefold()
+        for aliases, _ in user_folders
+        for alias in aliases
+    }
+    profile_extras = [
+        {"origen": str(p.relative_to(destination)), "nombre": p.name}
+        for p in profile_backup.iterdir()
+        if p.is_dir() and p.name.casefold() not in known_names
+    ] if profile_backup.exists() else []
+    profile_files = [
+        str(p.relative_to(destination))
+        for p in profile_backup.iterdir()
+        if p.is_file()
+    ] if profile_backup.exists() else []
+    for rel in [
+        "Roaming\\Thunderbird", "Roaming\\Microsoft\\Signatures",
+        "Roaming\\Microsoft\\Firmas", "Local\\Thunderbird",
+        "Local\\Google", "Local\\Microsoft\\Outlook",
+    ]:
+        source = destination / "04_AppData" / profile_name / Path(rel)
+        if source.exists():
+            appdata_item = {
+                "origen": str(Path("04_AppData") / profile_name / Path(rel)),
+                "destino_relativo": rel,
+            }
+            if rel == "Local\\Google":
+                appdata_item["excluir_directorios"] = ["Chrome\\User Data"]
+            appdata.append(appdata_item)
+
+    outlook_exports = []
+    outlook_dir = destination / "05_Outlook_Certificados" / "Perfiles_Registro"
+    if outlook_dir.exists():
+        outlook_exports = [
+            str(p.relative_to(destination))
+            for p in outlook_dir.glob("*.reg")
+        ]
+    cert_dir = destination / "05_Outlook_Certificados" / "Certificados_PFX"
+    certs = [str(p.relative_to(destination)) for p in cert_dir.glob("*.pfx")] if cert_dir.exists() else []
+    outlook_data_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
+    outlook_data = []
+    if outlook_data_dir.exists():
+        outlook_prefixes = {
+            ("documents", "outlook files"),
+            ("documents", "archivos de outlook"),
+            ("documentos", "outlook files"),
+            ("documentos", "archivos de outlook"),
+        }
+        for item in outlook_data_dir.rglob("*"):
+            if not item.is_file() or item.suffix.lower() not in {".pst", ".ost"}:
+                continue
+            relative = item.relative_to(outlook_data_dir)
+            parts = relative.parts
+            if len(parts) > 2 and tuple(part.casefold() for part in parts[:2]) in outlook_prefixes:
+                relative = Path(*parts[2:])
+            outlook_data.append({
+                "origen": str(item.relative_to(destination)),
+                "destino_relativo": str(relative),
+            })
+    browser_specs = {
+        "Chrome": ("Local", "Google\\Chrome\\User Data"),
+        "Edge": ("Local", "Microsoft\\Edge\\User Data"),
+        "Brave": ("Local", "BraveSoftware\\Brave-Browser\\User Data"),
+        "Firefox": ("Roaming", "Mozilla\\Firefox"),
+    }
+    browser_data = {}
+    browser_root = destination / "04_AppData" / profile_name / "Navegadores"
+    if browser_root.exists():
+        for browser, (base, destination_root) in browser_specs.items():
+            browser_dir = browser_root / browser
+            if not browser_dir.exists():
+                continue
+            files = [
+                {
+                    "origen": str(item.relative_to(destination)),
+                    "destino_relativo": str(item.relative_to(browser_dir)),
+                }
+                for item in browser_dir.rglob("*")
+                if item.is_file()
+                and (
+                    browser == "Firefox"
+                    or not item.name.casefold().startswith(("login data", "cookies"))
+                )
+            ]
+            if files:
+                browser_data[browser] = {
+                    "base": base,
+                    "destino_raiz": destination_root,
+                    "archivos": files,
+                }
+    config = {
+        "usuario_origen": profile_name,
+        "carpetas_raiz": root_folders,
+        "archivos_raiz": root_files,
+        "programas_no_microsoft": {
+            "directorio": "02_Programas_No_Microsoft",
+            "inventario": "02_Programas_No_Microsoft\\inventario.json",
+        },
+        "carpetas_usuario": folders,
+        "carpetas_perfil_extra": profile_extras,
+        "archivos_usuario": profile_files,
+        "datos_appdata": appdata,
+        "navegadores": browser_data,
+        "archivos_outlook": outlook_data,
+        "registros_outlook": outlook_exports,
+        "certificados_pfx": certs,
+    }
+    (scripts_dir / "restauracion_config.json").write_text(
+        json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (scripts_dir / "Restaurar_Windows11.ps1").write_text(RESTORE_PS, encoding="utf-8-sig")
+    (scripts_dir / "Restaurar_Windows11.bat").write_text(
+        '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Restaurar_Windows11.ps1"\r\n',
+        encoding="ascii",
+    )
+
+    network = {
+        "unidades": report.get("red", {}).get("unidades_mapeadas", []),
+        "recursos_compartidos": report.get("recursos_compartidos", []),
+    }
+    (scripts_dir / "red_config.json").write_text(
+        json.dumps(network, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (scripts_dir / "Remapear_Red_Windows11.ps1").write_text(NETWORK_PS, encoding="utf-8-sig")
+    (scripts_dir / "Remapear_Red_Windows11.bat").write_text(
+        '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Remapear_Red_Windows11.ps1"\r\n',
+        encoding="ascii",
+    )
