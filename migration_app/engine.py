@@ -5,12 +5,14 @@ import json
 import os
 import queue
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .reporting import (
     NO_AUTOMATIZADO_ALTERNATIVAS,
@@ -36,6 +38,15 @@ PROFILE_STANDARD = {
     "configuración local", "datos de programa", "entorno de red", "impresoras",
     "menú inicio", "mis documentos", "plantillas", "reciente", "my documents",
 }
+PROFILE_UNLOCK_FOLDERS = (
+    "Desktop", "Documents", "Downloads", "Pictures",
+    "Music", "Videos", "Favorites",
+)
+LOCKED_SYSTEM_FILE_PATTERNS = (
+    "NTUSER.DAT*", "USRCLASS.DAT*", "NTUSER.INI",
+    "SAM", "SECURITY", "SYSTEM", "SOFTWARE", "DEFAULT", "COMPONENTS",
+    "*.LOG1", "*.LOG2", "*.BLF", "*.REGTRANS-MS",
+)
 PROGRAM_EXCLUDES = {
     "common files", "windows", "windows defender", "windows mail",
     "windows media player", "windows nt", "microsoft", "microsoft shared",
@@ -62,10 +73,128 @@ FIREFOX_PROFILE_FILES = {
     "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
     "key4.db", "logins.json",
 }
+MIN_FREE_MARGIN_BYTES = 256 * 1024 * 1024
 
 
 class MigrationError(Exception):
     pass
+
+
+def is_locked_system_file(path):
+    """Indica si una ruta es una hive del Registro o un archivo de sistema bloqueado."""
+    parts = tuple(part.casefold() for part in PureWindowsPath(str(path)).parts)
+    if any(
+        parts[index:index + 3] == ("windows", "system32", "config")
+        for index in range(max(0, len(parts) - 2))
+    ):
+        return True
+
+    name = Path(path).name.casefold()
+    return (
+        name.startswith(("ntuser.dat", "usrclass.dat"))
+        or name == "ntuser.ini"
+        or name in {
+            "sam", "security", "system", "software", "default", "components",
+        }
+        or name.endswith((".log1", ".log2", ".blf", ".regtrans-ms"))
+    )
+
+
+def unlock_profile_folder(profile_path, log):
+    """Concede lectura administrativa solo al perfil offline y carpetas de usuario conocidas."""
+    profile_path = Path(profile_path)
+    if (
+        profile_path.parent.name.casefold() not in {"users", "usuarios"}
+        or is_locked_system_file(profile_path)
+    ):
+        log("AVISO: se omitió el desbloqueo por no ser una carpeta de perfil válida: "
+            + str(profile_path))
+        return False
+
+    targets = [(profile_path, False)]
+    targets.extend(
+        (profile_path / name, True) for name in PROFILE_UNLOCK_FOLDERS
+    )
+    username = os.environ.get("USERNAME", "").strip()
+    commands_succeeded = True
+    for target, recursive in targets:
+        if is_locked_system_file(target):
+            continue
+        try:
+            attributes = getattr(os.lstat(target), "st_file_attributes", 0)
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            if target != profile_path:
+                continue
+            attributes = 0
+        except OSError as exc:
+            log("AVISO: no se pudo comprobar la carpeta de usuario {}: {}".format(
+                target, exc,
+            ))
+            commands_succeeded = False
+            continue
+        if attributes & 0x400:
+            continue
+        if target != profile_path:
+            try:
+                details = target.stat()
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                details = None
+            except OSError as exc:
+                log("AVISO: no se pudo comprobar la carpeta de usuario {}: {}".format(
+                    target, exc,
+                ))
+                commands_succeeded = False
+                continue
+            if details is not None and not stat.S_ISDIR(details.st_mode):
+                continue
+
+        takeown = ["takeown.exe", "/F", str(target), "/A"]
+        permission = "(OI)(CI)(RX)" if recursive else "RX"
+        icacls_cmds = [
+            ["icacls.exe", str(target), "/grant", "*S-1-5-32-544:" + permission],
+        ]
+        if username:
+            icacls_cmds.append(
+                ["icacls.exe", str(target), "/grant", "{}:{}".format(username, permission)]
+            )
+        if recursive:
+            takeown.extend(["/R", "/D", "Y"])
+            for cmd in icacls_cmds:
+                cmd.append("/T")
+        for cmd in icacls_cmds:
+            cmd.extend(["/C", "/Q"])
+
+        for command in [takeown] + icacls_cmds:
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+            except OSError as exc:
+                log("AVISO: no se pudo ejecutar {} para {}: {}".format(
+                    Path(command[0]).stem, target, exc,
+                ))
+                commands_succeeded = False
+                continue
+            if result.returncode:
+                detail = result.stderr.strip() or result.stdout.strip()
+                log("AVISO: {} no pudo actualizar permisos de {}{}.".format(
+                    Path(command[0]).stem, target,
+                    ": " + detail if detail else "",
+                ))
+                commands_succeeded = False
+
+    if commands_succeeded:
+        log("Permisos de lectura preparados para el perfil y las carpetas de usuario.")
+    return commands_succeeded
 
 
 def _is_reparse_point(path):
@@ -191,19 +320,73 @@ def is_admin():
         return False
 
 
+def relaunch_as_admin():
+    """Relanza el proceso actual con privilegios de administrador mediante UAC."""
+    if is_admin():
+        return True
+    if getattr(sys, "frozen", False):
+        executable = sys.executable
+        params = subprocess.list2cmdline(sys.argv[1:])
+        cwd = os.getcwd()
+    else:
+        executable = sys.executable
+        script_args = [os.path.abspath(sys.argv[0])] + sys.argv[1:]
+        params = subprocess.list2cmdline(script_args)
+        cwd = os.getcwd()
+    try:
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", executable, params, cwd, 1,
+        )
+        return int(rc) > 32
+    except OSError:
+        return False
+
+
+def format_bytes(num_bytes):
+    value = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return "{:.1f} {}".format(value, unit) if unit != "B" else "{} B".format(int(value))
+        value /= 1024.0
+
+
+def get_free_space_bytes(target_path):
+    """Devuelve bytes libres en el volumen que aloja target_path."""
+    probe = Path(target_path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    usage = shutil.disk_usage(str(probe))
+    return usage.free
+
+
 @contextmanager
 def offline_hive(profile_path, log):
     hive = profile_path / "NTUSER.DAT"
-    if not hive.is_file():
+    try:
+        hive_exists = stat.S_ISREG(hive.stat().st_mode)
+    except FileNotFoundError:
+        hive_exists = False
+    except OSError as exc:
+        detail = "No se pudo acceder a NTUSER.DAT: {}".format(exc)
+        log("AVISO: " + detail)
+        yield None, detail
+        return
+    if not hive_exists:
         log("No se encontró NTUSER.DAT; el informe señalará las consultas offline no disponibles.")
         yield None, "No se encontró NTUSER.DAT en el perfil seleccionado."
         return
     mount = "TraspasoOffline_" + str(os.getpid())
-    result = subprocess.run(
-        ["reg.exe", "load", "HKU\\" + mount, str(hive)],
-        capture_output=True, text=True, errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        result = subprocess.run(
+            ["reg.exe", "load", "HKU\\" + mount, str(hive)],
+            capture_output=True, text=True, errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        detail = "No se pudo cargar NTUSER.DAT: " + str(exc)
+        log("AVISO: " + detail)
+        yield None, detail
+        return
     if result.returncode:
         detail = result.stderr.strip() or result.stdout.strip() or "reg load falló."
         log("No se pudo cargar NTUSER.DAT: " + detail)
@@ -218,15 +401,19 @@ def offline_hive(profile_path, log):
         finally:
             root.Close()
     finally:
-        unload = subprocess.run(
-            ["reg.exe", "unload", "HKU\\" + mount],
-            capture_output=True, text=True, errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if unload.returncode:
+        try:
+            unload = subprocess.run(
+                ["reg.exe", "unload", "HKU\\" + mount],
+                capture_output=True, text=True, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            log("AVISO: no se pudo descargar el hive offline: " + str(exc))
+            unload = None
+        if unload is not None and unload.returncode:
             log("AVISO: reg unload falló; el hive temporal puede seguir montado: " +
                 (unload.stderr.strip() or unload.stdout.strip()))
-        else:
+        elif unload is not None:
             log("NTUSER.DAT descargado correctamente.")
 
 
@@ -253,9 +440,29 @@ class MigrationEngine:
         self.copy_stats = {}
         self.estimated_seconds = None
         self.transfer_started = None
+        self.preparation_warnings = []
+        self._profile_unlock_attempted = False
+
+    def check_capacity_fits(self, required_bytes):
+        """Comprueba si required_bytes + margen caben en el disco de destino."""
+        needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
+        free_bytes = get_free_space_bytes(self.destination)
+        return free_bytes >= needed, free_bytes, needed
 
     def execute(self):
-        if not self.source_root.is_dir():
+        if not is_admin():
+            raise MigrationError(
+                "La aplicación debe ejecutarse como administrador para acceder a perfiles, "
+                "hives del Registro y permisos NTFS."
+            )
+        try:
+            source_is_dir = stat.S_ISDIR(self.source_root.stat().st_mode)
+        except FileNotFoundError:
+            source_is_dir = False
+        except OSError as exc:
+            self.log("AVISO: no se pudo comprobar la unidad de origen: " + str(exc))
+            source_is_dir = False
+        if not source_is_dir:
             raise MigrationError("La raíz de origen no existe o no está accesible.")
         try:
             source_resolved = self.source_root.resolve()
@@ -270,6 +477,7 @@ class MigrationEngine:
         self.destination.mkdir(parents=True, exist_ok=True)
         report_dir = self.destination / "00_Informe_Equipo"
         report_dir.mkdir(parents=True, exist_ok=True)
+        self._prepare_profile_access()
 
         self.log("PASO 0: recopilando inventario. No comenzará la copia hasta guardar TXT y JSON.")
         if self.offline:
@@ -298,12 +506,39 @@ class MigrationEngine:
             "estado": "Completado",
             "detalle": "INFORME_PC.txt e INFORME_PC.json guardados antes de iniciar las copias.",
         })
-        self.log("Calculando el tiempo previsto de copia…")
+
+        self.log("Calculando tamaño a traspasar y comprobando espacio libre en destino…")
         try:
             total_bytes = self._estimate_copy_bytes()
         except OSError as exc:
             total_bytes = 0
+            self._record_preparation_warning(self.source_root, exc)
             self.log("AVISO: no se pudo medir el tamaño de los datos: " + str(exc))
+
+        fits, free_bytes, needed_bytes = self.check_capacity_fits(total_bytes)
+        self.log(
+            "Tamaño estimado: {} | Necesario (con margen): {} | Libre en destino: {}.".format(
+                format_bytes(total_bytes),
+                format_bytes(needed_bytes),
+                format_bytes(free_bytes),
+            )
+        )
+        if not fits:
+            raise MigrationError(
+                "No hay espacio suficiente en el disco de destino. "
+                "Estimado a copiar: {} (necesario con margen: {}), libre: {}.".format(
+                    format_bytes(total_bytes),
+                    format_bytes(needed_bytes),
+                    format_bytes(free_bytes),
+                )
+            )
+
+        if self.preparation_warnings:
+            report["limitaciones"] = list(dict.fromkeys(
+                report.get("limitaciones", []) + self.preparation_warnings,
+            ))
+            write_report(report, report_dir)
+
         write_speed = self._measure_destination_write_speed() if total_bytes else None
         if total_bytes and write_speed:
             self.estimated_seconds = total_bytes / write_speed
@@ -359,6 +594,41 @@ class MigrationEngine:
     def _estimate_copy_bytes(self):
         unreadable = [0]
 
+        def record_walk_error(error):
+            unreadable[0] += 1
+            if self.offline and isinstance(error, PermissionError):
+                try:
+                    relative = Path(error.filename).relative_to(self.profile_path)
+                except (TypeError, ValueError):
+                    relative = ()
+                if relative and relative[0].casefold() in {
+                    name.casefold() for name in PROFILE_UNLOCK_FOLDERS
+                }:
+                    self._request_profile_unlock()
+            self._record_preparation_warning(
+                getattr(error, "filename", None) or self.source_root,
+                error,
+            )
+
+        def scan_is_dir(path):
+            try:
+                return stat.S_ISDIR(Path(path).stat().st_mode)
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                unreadable[0] += 1
+                self._record_preparation_warning(path, exc)
+                return False
+
+        def scan_is_reparse_point(path):
+            try:
+                attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+            except OSError as exc:
+                unreadable[0] += 1
+                self._record_preparation_warning(path, exc)
+                return True
+            return bool(attributes & 0x400)
+
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
                       excluded_paths=()):
             path = Path(path)
@@ -374,28 +644,39 @@ class MigrationEngine:
                 os.path.normcase(os.path.abspath(str(item)))
                 for item in excluded_paths
             }
-            if not path.exists():
+            if is_locked_system_file(path):
                 return 0
-            if _is_reparse_point(path):
+            try:
+                details = path.stat()
+                if scan_is_reparse_point(path):
+                    return 0
+                path_is_file = stat.S_ISREG(details.st_mode)
+                path_is_dir = stat.S_ISDIR(details.st_mode)
+            except FileNotFoundError:
                 return 0
-            if path.is_file():
+            except OSError as exc:
+                unreadable[0] += 1
+                self._record_preparation_warning(path, exc)
+                return 0
+            if path_is_file:
                 candidates = [path]
-                directories = []
-            elif path.is_dir():
+            elif path_is_dir:
                 candidates = []
-                directories = []
                 for current, dirs, names in os.walk(
                     path,
-                    onerror=lambda _error: unreadable.__setitem__(0, unreadable[0] + 1),
+                    onerror=record_walk_error,
                 ):
                     dirs[:] = [
                         name for name in dirs
                         if name.casefold() not in excluded_names
                         and os.path.normcase(os.path.abspath(str(Path(current) / name))) not in excluded
-                        and not _is_reparse_point(Path(current) / name)
+                        and not is_locked_system_file(Path(current) / name)
+                        and not scan_is_reparse_point(Path(current) / name)
                     ]
-                    directories.extend(Path(current) / name for name in names)
-                candidates = directories
+                    candidates.extend(
+                        Path(current) / name for name in names
+                        if not is_locked_system_file(Path(current) / name)
+                    )
             else:
                 return 0
             size = 0
@@ -403,21 +684,27 @@ class MigrationEngine:
                 try:
                     if os.path.normcase(os.path.abspath(str(item))) in excluded:
                         continue
-                    if _is_reparse_point(item):
+                    if is_locked_system_file(item):
+                        continue
+                    if scan_is_reparse_point(item):
                         continue
                     if allowed_names is not None and item.name.casefold() not in allowed_names:
                         continue
                     if allowed_extensions is not None and item.suffix.casefold() not in allowed_extensions:
                         continue
                     size += item.stat().st_size
-                except OSError:
+                except OSError as exc:
                     unreadable[0] += 1
+                    self._record_preparation_warning(item, exc)
             return size
 
         total = 0
         if self.blocks.get("root"):
-            for item in self.source_root.iterdir():
-                if item.name.casefold() not in ROOT_EXCLUDES:
+            for item in self._iterdir(self.source_root, warn_only=True):
+                if (
+                    not is_locked_system_file(item)
+                    and item.name.casefold() not in ROOT_EXCLUDES
+                ):
                     total += tree_size(item, excluded_paths=(self.destination,))
 
         if self.blocks.get("programs"):
@@ -426,12 +713,13 @@ class MigrationEngine:
                 "Archivos de programa", "Archivos de programa (x86)",
             ):
                 root = self.source_root / root_name
-                if not root.is_dir():
+                if not scan_is_dir(root):
                     continue
-                for folder in root.iterdir():
+                for folder in self._iterdir(root, warn_only=True):
                     lower = folder.name.casefold()
                     if (
-                        folder.is_dir()
+                        scan_is_dir(folder)
+                        and not is_locked_system_file(folder)
                         and lower not in PROGRAM_EXCLUDES
                         and not lower.startswith("windows ")
                         and not lower.startswith("microsoft ")
@@ -439,9 +727,9 @@ class MigrationEngine:
                         total += tree_size(folder, excluded_paths=(self.destination,))
 
         if self.blocks.get("profile"):
-            for item in self.profile_path.iterdir():
+            for item in self._iterdir(self.profile_path, warn_only=True):
                 lower = item.name.casefold()
-                if lower not in PROFILE_STANDARD and not lower.startswith("ntuser.dat"):
+                if not is_locked_system_file(item) and lower not in PROFILE_STANDARD:
                     total += tree_size(item, excluded_paths=(self.destination,))
 
         if self.blocks.get("appdata"):
@@ -451,7 +739,7 @@ class MigrationEngine:
                 "grshadercache", "dawncache", "crashpad", "cachestorage",
             }
             google_root = appdata / "Local" / "Google"
-            if google_root.is_dir():
+            if scan_is_dir(google_root):
                 total += tree_size(
                     google_root,
                     excluded_dirs=cache_names,
@@ -474,9 +762,9 @@ class MigrationEngine:
                 appdata / "Local/Microsoft/Edge/User Data",
                 appdata / "Local/BraveSoftware/Brave-Browser/User Data",
             ):
-                if browser_root.is_dir():
-                    for profile in browser_root.iterdir():
-                        if profile.is_dir():
+                if scan_is_dir(browser_root):
+                    for profile in self._iterdir(browser_root, warn_only=True):
+                        if scan_is_dir(profile):
                             total += tree_size(
                                 profile,
                                 file_names=CHROMIUM_PROFILE_FILES,
@@ -554,7 +842,6 @@ class MigrationEngine:
         self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
 
     def _copy_all(self, report):
-        # Este método solo se invoca después de persistir ambos informes.
         self._write_program_inventory(report)
         actions = {
             "root": self._copy_root,
@@ -676,23 +963,82 @@ class MigrationEngine:
             self.current_block,
             "Falta de permisos (WinError 5) al leer la carpeta: {}. {}".format(path, error),
             "Cierre la aplicación que pueda estar usando la carpeta y vuelva a intentarlo. "
-            "Si el acceso sigue denegado, copie manualmente esta ruta al destino del bloque "
-            "o ejecute la migración como administrador.",
+            "Si el acceso sigue denegado, copie manualmente esta ruta al destino del bloque.",
             source=path,
         )
         self.failures.append(failure)
         self.log("ERROR de permisos al leer {}: {}".format(path, error))
 
-    def _iterdir(self, path):
+    def _request_profile_unlock(self):
+        if self.offline and not self._profile_unlock_attempted:
+            self._profile_unlock_attempted = True
+            unlock_profile_folder(self.profile_path, self.log)
+
+    def _prepare_profile_access(self):
+        if not self.offline:
+            return
+        list(self._iterdir(self.profile_path, warn_only=True))
+        for name in PROFILE_UNLOCK_FOLDERS:
+            folder = self.profile_path / name
+            try:
+                details = folder.stat()
+                if not stat.S_ISDIR(details.st_mode):
+                    continue
+                with os.scandir(folder):
+                    pass
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                self._request_profile_unlock()
+                try:
+                    with os.scandir(folder):
+                        pass
+                except OSError as retry_exc:
+                    self._record_preparation_warning(folder, retry_exc)
+            except OSError as exc:
+                self._record_preparation_warning(folder, exc)
+
+    def _record_preparation_warning(self, path, error):
+        warning = "Se omitió la ruta {} durante el inventario: {}".format(path, error)
+        if warning not in self.preparation_warnings:
+            self.preparation_warnings.append(warning)
+            self.log("AVISO: " + warning)
+
+    def _iterdir(self, path, warn_only=False):
+        path = Path(path)
         try:
-            yield from Path(path).iterdir()
+            entries = list(path.iterdir())
+        except PermissionError as exc:
+            if self.offline and path == self.profile_path:
+                self._request_profile_unlock()
+                try:
+                    entries = list(path.iterdir())
+                except OSError as retry_exc:
+                    self._record_preparation_warning(path, retry_exc)
+                    if not warn_only and isinstance(retry_exc, PermissionError):
+                        self._record_permission_failure(path, retry_exc)
+                    return
+            else:
+                self._record_preparation_warning(path, exc)
+                if not warn_only:
+                    self._record_permission_failure(path, exc)
+                return
         except (FileNotFoundError, NotADirectoryError):
             return
-        except PermissionError as exc:
-            self._record_permission_failure(path, exc)
+        except OSError as exc:
+            self._record_preparation_warning(path, exc)
+            return
+
+        for entry in entries:
+            if is_locked_system_file(entry):
+                self.log("Omitido archivo del sistema o hive del Registro: " + str(entry))
+                continue
+            yield entry
 
     def _build_summary(self, report):
-        warnings = list(report.get("limitaciones", []))
+        warnings = list(dict.fromkeys(
+            report.get("limitaciones", []) + self.preparation_warnings,
+        ))
         cancelled = bool(self.cancel_event and self.cancel_event.is_set())
         if cancelled:
             warnings.append(
@@ -785,6 +1131,9 @@ class MigrationEngine:
         if self.cancel_event and self.cancel_event.is_set():
             return
         source, target = Path(source), Path(target)
+        if is_locked_system_file(source):
+            self.log("Omitido archivo del sistema o hive del Registro: " + str(source))
+            return
         try:
             source_is_dir = source.is_dir()
         except PermissionError as exc:
@@ -798,6 +1147,11 @@ class MigrationEngine:
             "robocopy.exe", str(source), str(target), "/E", "/ZB", "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
+        command.extend(["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS))
+        command.extend([
+            "/XD",
+            str(self.source_root / "Windows" / "System32" / "config"),
+        ])
         try:
             source_resolved = source.resolve()
             target_resolved = target.resolve()
@@ -945,7 +1299,7 @@ class MigrationEngine:
                     self.log("Omitido punto de reanálisis: " + str(item))
                     continue
                 lower = item.name.casefold()
-                if lower in PROFILE_STANDARD or lower.startswith("ntuser.dat"):
+                if is_locked_system_file(item) or lower in PROFILE_STANDARD:
                     continue
                 if self._path_inside_destination(item):
                     self.log("Omitida la carpeta de destino dentro del perfil: " + str(item))
@@ -1075,7 +1429,7 @@ class MigrationEngine:
                 self.failures.append(self._failure(
                     self.current_block,
                     "No se pudo exportar la clave de registro {}: {}".format(key, reason),
-                    "Ejecute con permisos del usuario origen y cierre Outlook. Repita solo el bloque "
+                    "Ejecute como administrador, cierre Outlook y repita solo el bloque "
                     "«Outlook y certificados»; el perfil puede requerir reautenticación en Windows 11.",
                     source=output,
                 ))
@@ -1121,7 +1475,6 @@ class MigrationEngine:
 
     def _export_certificates(self, output_dir):
         output_dir.mkdir(parents=True, exist_ok=True)
-        # Password solo se pasa al proceso PowerShell, nunca se escribe en el disco.
         script = r"""
 $password = ConvertTo-SecureString $env:TRASPASO_PFX_PASSWORD -AsPlainText -Force
 $rows = @()
@@ -1156,7 +1509,7 @@ $rows | ConvertTo-Json -Depth 4 -Compress
                     self.current_block,
                     "Falló la consulta/exportación de certificados: " +
                     (result.stderr.strip() or result.stdout.strip() or "PowerShell devolvió error."),
-                    "Ejecute como el usuario propietario del certificado y, si aplica, como administrador. "
+                    "Ejecute como administrador y como el usuario propietario del certificado. "
                     "Compruebe que la clave privada es exportable y repita el bloque «Outlook y certificados».",
                     source=output_dir,
                 ))
@@ -1193,7 +1546,7 @@ $rows | ConvertTo-Json -Depth 4 -Compress
             return False
 
 
-def validate_destination(destination):
+def validate_destination(destination, required_bytes=None):
     if not str(destination).strip():
         raise MigrationError("Indique una carpeta de destino.")
     path = Path(destination)
@@ -1209,9 +1562,19 @@ def validate_destination(destination):
         raise MigrationError(
             "No se puede acceder o escribir en la ruta de destino {!s}: {}".format(path, exc)
         ) from exc
+    if required_bytes is not None:
+        needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
+        free_bytes = get_free_space_bytes(path)
+        if free_bytes < needed:
+            raise MigrationError(
+                "Espacio insuficiente en destino ({}): se requieren {} (incluyendo margen) "
+                "y solo hay {} libres.".format(
+                    path, format_bytes(needed), format_bytes(free_bytes),
+                )
+            )
 
 
-def valid_profile_path(volume, profile_name):
+def valid_profile_path(volume, profile_name, log=None):
     if not profile_name or Path(profile_name).name != profile_name:
         raise MigrationError("Seleccione un perfil válido.")
     root = Path(volume)
@@ -1219,6 +1582,26 @@ def valid_profile_path(volume, profile_name):
     if users is None:
         raise MigrationError("No se encontró Users ni Usuarios en la unidad elegida.")
     candidate = users / profile_name
-    if not candidate.is_dir():
+    try:
+        candidate_is_dir = stat.S_ISDIR(candidate.stat().st_mode)
+    except PermissionError:
+        current_drive = os.path.normcase(os.path.abspath(str(current_profile().anchor)))
+        selected_drive = os.path.normcase(os.path.abspath(str(root)))
+        if selected_drive == current_drive:
+            raise MigrationError("El perfil seleccionado no está accesible.")
+        unlock_profile_folder(candidate, log or (lambda _message: None))
+        try:
+            candidate_is_dir = stat.S_ISDIR(candidate.stat().st_mode)
+        except OSError as exc:
+            raise MigrationError(
+                "El perfil seleccionado no está accesible: {}".format(exc)
+            ) from exc
+    except FileNotFoundError:
+        candidate_is_dir = False
+    except OSError as exc:
+        raise MigrationError(
+            "No se pudo comprobar el perfil seleccionado: {}".format(exc)
+        ) from exc
+    if not candidate_is_dir:
         raise MigrationError("El perfil seleccionado ya no está disponible.")
     return candidate

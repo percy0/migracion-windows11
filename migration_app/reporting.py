@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import winreg
 from datetime import datetime
@@ -28,7 +29,8 @@ NO_AUTOMATIZADO_ALTERNATIVAS = (
     "Certificados con clave privada en modo Docking offline: no se exportan; la clave puede "
     "requerir el equipo/perfil original. Use un .pfx exportado previamente o el equipo original. "
     "En modo online, solo se exportan claves privadas exportables y se requiere la contraseña PFX elegida.",
-    r"Programas de terceros: reinstálelos en Windows 11 usando 02_Programas_No_Microsoft\inventario.json; "
+    r"Programas de terceros: reinstálelos en Windows 11 usando 02_Programas_No_Microsoft\inventario.json "
+    r"o el script orientativo 02_Programas_No_Microsoft\instalar_winget_sugerido.ps1; "
     "las carpetas copiadas son solo respaldo y consulta.",
     "No se extraen claves completas de Windows/Office ni se consulta el hive SAM. Para Windows, "
     "use la activación digital/OEM; para Office, inicie sesión con la cuenta asociada.",
@@ -180,14 +182,33 @@ def _office_identity_accounts(registry_root):
     return [{"email": email} for email in sorted(emails, key=str.casefold)]
 
 
+def _is_file(path):
+    try:
+        return stat.S_ISREG(Path(path).stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _is_directory(path):
+    try:
+        return stat.S_ISDIR(Path(path).stat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
 def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
     """Lee valores del registro offline sin iniciar el Windows del disco fuente."""
+    errors = []
     config = Path(source_root) / "Windows" / "System32" / "config"
-    if not config.is_dir():
-        config = Path(source_root) / "WINDOWS" / "System32" / "config"
+    try:
+        if not _is_directory(config):
+            config = Path(source_root) / "WINDOWS" / "System32" / "config"
+    except OSError as exc:
+        errors.append("No se pudo acceder a la carpeta de hives: " + str(exc))
+        if log:
+            log("AVISO: " + errors[-1])
     hives = {"software": config / "SOFTWARE", "system": config / "SYSTEM"}
     mounts = {}
-    errors = []
     output = {
         "equipo": "", "version_windows": "", "adaptadores": [],
         "recursos_compartidos": [], "impresoras": [],
@@ -205,20 +226,34 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
         pid = os.getpid()
         for name, file_path in hives.items():
             mount = "Traspaso" + name.title() + str(pid)
-            if not file_path.is_file():
+            try:
+                hive_exists = _is_file(file_path)
+            except OSError as exc:
+                detail = "No se pudo acceder al hive {}: {}".format(file_path, exc)
+                errors.append(detail)
+                if log:
+                    log("AVISO: " + detail)
+                continue
+            if not hive_exists:
                 errors.append("No se encontró el hive " + str(file_path))
                 continue
-            result = subprocess.run(
-                ["reg.exe", "load", "HKLM\\" + mount, str(file_path)],
-                capture_output=True, text=True, errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            try:
+                result = subprocess.run(
+                    ["reg.exe", "load", "HKLM\\" + mount, str(file_path)],
+                    capture_output=True, text=True, errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError as exc:
+                detail = "No se pudo cargar {}: {}".format(name.upper(), exc)
+                errors.append(detail)
+                if log:
+                    log("AVISO: " + detail)
+                continue
             if result.returncode:
                 errors.append("No se pudo cargar " + name.upper() + ": " +
                               (result.stderr.strip() or result.stdout.strip()))
             else:
                 mounts[name] = mount
-        import winreg
         software_root = (
             winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, mounts["software"])
             if "software" in mounts else None
@@ -338,7 +373,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
                         pass
             if profile_registry_root is not None:
                 output["office"]["cuentas"] = _office_identity_accounts(profile_registry_root)
-    
+
             if system_root is not None:
                 try:
                     with winreg.OpenKey(system_root, r"Select") as key:
@@ -352,7 +387,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
                             output["equipo"] = str(winreg.QueryValueEx(key, "ComputerName")[0])
                     except OSError:
                         pass
-    
+
                     interfaces = cs + r"\Services\Tcpip\Parameters\Interfaces"
                     try:
                         with winreg.OpenKey(system_root, interfaces) as key:
@@ -373,7 +408,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
                                                 return [str(value)] if value else []
                                             except OSError:
                                                 return []
-    
+
                                         try:
                                             dhcp = bool(winreg.QueryValueEx(iface, "EnableDHCP")[0])
                                         except OSError:
@@ -401,7 +436,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
                                     continue
                     except OSError:
                         pass
-    
+
                     shares_key = cs + r"\Services\LanmanServer\Shares"
                     try:
                         with winreg.OpenKey(system_root, shares_key) as key:
@@ -430,26 +465,52 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
         if errors:
             output["limitaciones"] = errors
         return output
+    except OSError as exc:
+        detail = "No se pudo completar la lectura del Registro offline: " + str(exc)
+        errors.append(detail)
+        output["limitaciones"] = errors
+        if log:
+            log("AVISO: " + detail)
+        return output
     finally:
         for name, mount in reversed(list(mounts.items())):
-            result = subprocess.run(
-                ["reg.exe", "unload", "HKLM\\" + mount],
-                capture_output=True, text=True, errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            try:
+                result = subprocess.run(
+                    ["reg.exe", "unload", "HKLM\\" + mount],
+                    capture_output=True, text=True, errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except OSError as exc:
+                if log:
+                    log("AVISO: no se pudo descargar el hive offline {}: {}".format(
+                        mount, exc,
+                    ))
+                continue
             if result.returncode and log:
                 log("AVISO: no se pudo descargar el hive offline " + mount + ": " +
                     (result.stderr.strip() or result.stdout.strip()))
 
 
-def _thunderbird_profiles(profile_path):
+def _thunderbird_profiles(profile_path, warnings=None):
     base = profile_path / "AppData" / "Roaming" / "Thunderbird"
     ini = base / "profiles.ini"
     profiles = []
-    if ini.is_file():
+
+    def warn(path, error):
+        if warnings is not None:
+            warnings.append("No se pudo leer {} durante el inventario: {}".format(
+                path, error,
+            ))
+
+    try:
+        ini_exists = _is_file(ini)
+    except OSError as exc:
+        warn(ini, exc)
+        return profiles
+    if ini_exists:
         parser = configparser.ConfigParser()
         try:
-            parser.read(str(ini), encoding="utf-8")
+            parser.read_string(ini.read_text(encoding="utf-8"))
             for section in parser.sections():
                 if not section.lower().startswith("profile"):
                     continue
@@ -459,31 +520,50 @@ def _thunderbird_profiles(profile_path):
                     resolved = base / location if relative else Path(location)
                     prefs = resolved / "prefs.js"
                     accounts = []
-                    if prefs.is_file():
+                    try:
+                        prefs_exists = _is_file(prefs)
+                    except OSError as exc:
+                        warn(prefs, exc)
+                        prefs_exists = False
+                    if prefs_exists:
                         try:
                             text = prefs.read_text(encoding="utf-8", errors="replace")
                             accounts = sorted(set(re.findall(
                                 r'user_pref\("mail\.server\.[^"]+\.(?:hostname|userName)",\s*"([^"]+)"\)',
                                 text,
                             )))
-                        except OSError:
-                            pass
+                        except OSError as exc:
+                            warn(prefs, exc)
                     profiles.append({
                         "nombre": parser.get(section, "Name", fallback=section),
                         "ruta": str(resolved),
                         "cuentas_detectadas": accounts,
                     })
-        except (OSError, configparser.Error):
-            pass
+        except (OSError, configparser.Error) as exc:
+            warn(ini, exc)
     return profiles
 
 
-def _offline_certificate_files(profile_path):
+def _offline_certificate_files(profile_path, warnings=None):
     results = []
     cert_dir = profile_path / "AppData" / "Roaming" / "Microsoft" / "SystemCertificates" / "My" / "Certificates"
-    if cert_dir.is_dir():
+
+    def warn(path, error):
+        if warnings is not None:
+            warnings.append("No se pudo leer {} durante el inventario: {}".format(
+                path, error,
+            ))
+
+    try:
+        if not _is_directory(cert_dir):
+            return results
         for item in cert_dir.iterdir():
-            if item.is_file():
+            try:
+                item_is_file = _is_file(item)
+            except OSError as exc:
+                warn(item, exc)
+                continue
+            if item_is_file:
                 results.append({
                     "almacen": "Perfil offline: CurrentUser\\My",
                     "asunto": "Certificado detectado (metadatos no disponibles)",
@@ -492,6 +572,8 @@ def _offline_certificate_files(profile_path):
                     "exportable": False,
                     "nota": "La clave privada offline puede estar protegida por DPAPI.",
                 })
+    except OSError as exc:
+        warn(cert_dir, exc)
     return results
 
 
@@ -734,6 +816,7 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
     else:
         office = _office_inventory_online()
 
+    limitations = [offline_error] if offline_error else []
     os_info = {
         "equipo": (offline_system or {}).get("equipo") if is_offline else platform.node(),
         "usuario_ejecucion": os.environ.get("USERNAME", os.environ.get("USER", "")),
@@ -771,8 +854,11 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
             "Se enumeran los perfiles y valores de cuenta legibles del registro; "
             "algunos datos de Outlook se almacenan en estructuras MAPI y pueden requerir reautenticación."
         )
-    thunderbird = _thunderbird_profiles(profile_path)
-    certificates = _certificate_inventory() if not is_offline else _offline_certificate_files(profile_path)
+    thunderbird = _thunderbird_profiles(profile_path, limitations)
+    certificates = (
+        _certificate_inventory() if not is_offline
+        else _offline_certificate_files(profile_path, limitations)
+    )
     if is_offline:
         certificates_note = (
             "En modo docking no se exportan certificados privados del perfil offline: "
@@ -805,7 +891,7 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
         },
         "notas_credenciales": PASSWORD_NOTE,
         "no_automatizado_y_alternativas": list(NO_AUTOMATIZADO_ALTERNATIVAS),
-        "limitaciones": [offline_error] if offline_error else [],
+        "limitaciones": limitations,
     }
     if windows.get("error_consulta"):
         report["limitaciones"].append("Consultas de Windows: " + windows["error_consulta"])
