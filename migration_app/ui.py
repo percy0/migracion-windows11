@@ -1680,11 +1680,11 @@ class MigrationApp:
         self.page.pop_dialog()
         self._on_cancel_task(None)
 
-    def _close_application(self, _event):
+    async def _close_application(self, _event):
         self._exit_confirmation_open = False
         self.page.pop_dialog()
         self.page.window.prevent_close = False
-        self.page.window.close()
+        await self.page.window.close()
 
     @staticmethod
     def _format_duration(seconds):
