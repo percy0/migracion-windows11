@@ -1,6 +1,7 @@
 """Scripts parametrizados para restaurar el paquete en Windows 11."""
 
 import json
+import re
 from pathlib import Path
 
 
@@ -8,12 +9,15 @@ RESTORE_PS = r'''param(
   [string]$TargetProfile = $env:USERPROFILE,
   [string]$TransactionId = '',
   [string]$PackageRoot = '',
+  [ValidateSet('Ask','OverwriteAll','SkipAll','CopyAll')]
+  [string]$ConflictMode = 'Ask',
   [switch]$NoPause
 )
 $ErrorActionPreference = 'Continue'
 $script:WarningCount = 0
 $script:CopiedFileCount = 0
 $script:Cancelled = $false
+$script:ConflictMode = $ConflictMode
 function Add-RestoreWarning([string]$Message) {
   $script:WarningCount++
   Write-Warning $Message
@@ -114,6 +118,28 @@ function Get-RestoreCopyName([string]$Path) {
   }
   return $candidate
 }
+function Resolve-DuplicateAction([string]$Source, [string]$Target) {
+  switch ($script:ConflictMode) {
+    'SkipAll'      { return 'O' }
+    'OverwriteAll' { return 'R' }
+    'CopyAll'      { return 'C' }
+    default {
+      Write-Host ''
+      Write-Host "Ya existe un archivo con el mismo nombre:"
+      Write-Host "  Origen:  $Source"
+      Write-Host "  Destino: $Target"
+      do {
+        $choice = (Read-Host 'Omitir [O], reemplazar [R], copiar [C] | Para todos: OmitirTodo [OT], ReemplazarTodo [RT], CopiarTodo [CT]').Trim().ToUpperInvariant()
+      } while ($choice -notin @('O', 'R', 'C', 'OT', 'RT', 'CT'))
+      switch ($choice) {
+        'OT' { $script:ConflictMode = 'SkipAll'; return 'O' }
+        'RT' { $script:ConflictMode = 'OverwriteAll'; return 'R' }
+        'CT' { $script:ConflictMode = 'CopyAll'; return 'C' }
+        default { return $choice }
+      }
+    }
+  }
+}
 function Copy-RestoreFile([string]$Source, [string]$Target) {
   if (Test-RestoreCancellation) { return }
   $Target = [IO.Path]::GetFullPath($Target)
@@ -126,21 +152,13 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
     if (($existingTarget.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "Se rechazó un archivo de destino que es un punto de reanálisis: $Target"
     }
-    Write-Host ''
-    Write-Host "Ya existe un archivo con el mismo nombre:"
-    Write-Host "  Origen:  $Source"
-    Write-Host "  Destino: $Target"
-    do {
-      $choice = (Read-Host 'Omitir [O], reemplazar [R] o guardar como copia [C]').Trim().ToUpperInvariant()
-    } while ($choice -notin @('O', 'R', 'C'))
+    $choice = Resolve-DuplicateAction -Source $Source -Target $Target
     if ($choice -eq 'O') {
-      Write-Host 'Archivo omitido.'
       return
     }
     if ($choice -eq 'C') {
       $Target = Get-RestoreCopyName $Target
       $targetExisted = $false
-      Write-Host "Se guardará como: $Target"
     }
   }
   $parent = Split-Path -Parent $Target
@@ -247,7 +265,12 @@ try {
   if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
   exit 1
 }
-Write-Host "Restaurando datos en $TargetProfile"
+Write-Host "Restaurando datos en $TargetProfile (Modo duplicados: $script:ConflictMode)"
+$lockedApps = @(Get-Process -Name chrome, msedge, brave, firefox, outlook, thunderbird, winword, excel, powerpnt -ErrorAction SilentlyContinue)
+if ($lockedApps.Count -gt 0) {
+  $runningAppNames = ($lockedApps | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+  Add-RestoreWarning "Aplicaciones abiertas detectadas ($runningAppNames). Ciérrelas para evitar archivos bloqueados o perfiles incompletos."
+}
 if ($config.programas_no_microsoft) {
   $programs = $config.programas_no_microsoft
   $inventory = Join-Path $root $programs.inventario
@@ -645,9 +668,53 @@ Read-Host 'Pulse Intro para cerrar'
 '''
 
 
+def _clean_app_name(raw_name):
+    cleaned = re.sub(r"\s*\([^)]*\)\s*", " ", str(raw_name or ""))
+    cleaned = re.sub(r"\s+v?\d+(?:\.\d+){1,4}.*$", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -")
+    return cleaned
+
+
+def _write_winget_helper(destination, report):
+    programs_dir = destination / "02_Programas_No_Microsoft"
+    programs_dir.mkdir(parents=True, exist_ok=True)
+    helper_path = programs_dir / "instalar_winget_sugerido.ps1"
+
+    seen = set()
+    entries = []
+    for item in report.get("programas_no_microsoft", []):
+        if not isinstance(item, dict):
+            continue
+        clean = _clean_app_name(item.get("nombre", ""))
+        if not clean or clean.casefold() in seen:
+            continue
+        seen.add(clean.casefold())
+        entries.append((clean, str(item.get("nombre", "")).strip()))
+
+    lines = [
+        "# Script orientativo generado automáticamente desde inventario.json",
+        "# Revisa cada línea antes de ejecutar: algunos programas requieren instalador propio o licencia.",
+        "$ErrorActionPreference = 'Continue'",
+        "if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {",
+        "  Write-Warning 'winget.exe no está disponible en este equipo.'",
+        "  exit 1",
+        "}",
+    ]
+    for clean, original in entries:
+        escaped = clean.replace("'", "''")
+        lines.append(f"# Original: {original}")
+        lines.append(
+            f"winget.exe install --name '{escaped}' --silent "
+            "--accept-package-agreements --accept-source-agreements"
+        )
+    helper_path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+
 def create_support_scripts(destination, report, profile_name):
     scripts_dir = destination / "06_Scripts_Windows11"
     scripts_dir.mkdir(parents=True, exist_ok=True)
+    _write_winget_helper(destination, report)
+
     source_profile = Path("03_Perfil") / profile_name
     user_folders = [
         (("Desktop", "Escritorio"), "Desktop"),
@@ -776,6 +843,7 @@ def create_support_scripts(destination, report, profile_name):
         "programas_no_microsoft": {
             "directorio": "02_Programas_No_Microsoft",
             "inventario": "02_Programas_No_Microsoft\\inventario.json",
+            "script_winget": "02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1",
         },
         "carpetas_usuario": folders,
         "carpetas_perfil_extra": profile_extras,
