@@ -40,6 +40,13 @@ jobs:
         run: |
           flet pack main.py --name MigracionWindows11
 
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MigracionWindows11-exe
+          path: dist\MigracionWindows11.exe
+          if-no-files-found: error
+
       - name: Upload EXE to existing Release (on release published)
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
