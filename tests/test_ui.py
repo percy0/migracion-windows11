@@ -45,6 +45,29 @@ class LiveProgressTests(unittest.TestCase):
         self.assertEqual(app.progress.value, 0.6)
         app.page.update.assert_called_once_with()
 
+    def test_starting_work_reveals_fixed_progress_panel(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.cancel_event = threading.Event()
+        app.running = False
+        app.start_button = SimpleNamespace(disabled=False)
+        app.cancel_button = SimpleNamespace(visible=False, disabled=True)
+        app.undo_button = SimpleNamespace(disabled=False)
+        app.progress_region = SimpleNamespace(visible=False)
+        app.progress_card = SimpleNamespace(visible=False)
+        app.progress = SimpleNamespace(visible=False, value=0)
+        app.transfer_time_text = SimpleNamespace(visible=True)
+        app.status_text = SimpleNamespace(value="")
+        app.page = SimpleNamespace(update=Mock())
+        app._log = Mock()
+
+        app._begin("Preparando...")
+
+        self.assertTrue(app.progress_region.visible)
+        self.assertTrue(app.progress_card.visible)
+        self.assertTrue(app.progress.visible)
+        self.assertIsNone(app.progress.value)
+        self.assertEqual(app.status_text.value, "Preparando...")
+
 
 class StartupElevationTests(unittest.TestCase):
     def test_windows_admin_starts_flet_without_relaunching(self):

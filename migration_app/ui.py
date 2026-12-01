@@ -67,7 +67,7 @@ class MigrationApp:
         self.page.title = "Traspasos | Migración a Windows 11"
         self.page.theme_mode = ft.ThemeMode.LIGHT
         self.page.theme = ft.Theme(color_scheme_seed=ft.Colors.INDIGO, use_material3=True)
-        self.page.bgcolor = ft.Colors.GREY_50
+        self.page.bgcolor = ft.Colors.WHITE
         self.page.padding = 0
         self.page.window.width = 1000
         self.page.window.height = 720
@@ -464,7 +464,6 @@ class MigrationApp:
             "Listo para empezar",
             size=13,
             color=ft.Colors.BLUE_GREY_700,
-            expand=True,
         )
         self.progress = ft.ProgressBar(visible=False, bar_height=5)
         self.transfer_time_text = ft.Text(
@@ -499,34 +498,38 @@ class MigrationApp:
             alignment=ft.MainAxisAlignment.END,
             wrap=True,
         )
+        self.progress_card = self._card(
+            "Progreso",
+            "El estado y la fase actual permanecen visibles durante la operación.",
+            ft.Column(
+                controls=[
+                    self.status_text,
+                    self.progress,
+                    self.transfer_time_text,
+                ],
+                spacing=6,
+            ),
+            ft.Icons.PENDING_ACTIONS,
+        )
+        self.progress_card.visible = False
+        self.progress_region = ft.Container(
+            content=self.progress_card,
+            padding=ft.Padding(left=18, right=18, top=4, bottom=4),
+            visible=False,
+        )
         self.log_text = ft.TextField(
             value="El registro de actividad y el resumen final aparecerán aquí.",
             multiline=True,
             read_only=True,
-            min_lines=8,
-            max_lines=8,
-            expand=True,
+            min_lines=4,
+            max_lines=4,
             text_size=12,
             border_color=ft.Colors.BLUE_GREY_200,
         )
         self.log_card = self._card(
             "Actividad y resultado",
-            "El informe final distingue completado, omitido y fallido por bloque.",
-            ft.Column(
-                controls=[
-                    ft.Row(
-                        controls=[
-                            self.status_text,
-                        ],
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        wrap=True,
-                    ),
-                    self.progress,
-                    self.transfer_time_text,
-                    ft.Container(content=self.log_text, height=170),
-                ],
-                spacing=8,
-            ),
+            "Registro detallado de la tarea.",
+            ft.Container(content=self.log_text, height=112),
             ft.Icons.FACT_CHECK,
         )
 
@@ -571,6 +574,7 @@ class MigrationApp:
             ft.Column(
                 controls=[
                     header,
+                    self.progress_region,
                     ft.Container(
                         content=ft.Column(
                             controls=[
@@ -1412,6 +1416,8 @@ class MigrationApp:
         self.cancel_button.visible = True
         self.cancel_button.disabled = False
         self.undo_button.disabled = True
+        self.progress_region.visible = True
+        self.progress_card.visible = True
         self.progress.visible = True
         self.progress.value = None
         self.transfer_time_text.visible = False

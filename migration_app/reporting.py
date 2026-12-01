@@ -885,7 +885,7 @@ foreach ($volume in $logicalRows) {
   }
   $total = if ($null -ne $volume.Size) { [long]$volume.Size } else { $null }
   $free = if ($null -ne $volume.FreeSpace) { [long]$volume.FreeSpace } else { $null }
-  $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max(0, $total - $free) } else { $null }
+  $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max([long]0, [long]($total - $free)) } else { $null }
   $state = if ($isAccessible) { 'Accesible' } else { 'No accesible' }
   if (-not $isAccessible) { $warnings += "El volumen $letter aparece conectado, pero no se pudo acceder a su raíz." }
   if ($null -eq $total -or $null -eq $free) {
@@ -927,7 +927,7 @@ try {
     }
     $total = if ($null -ne $volume.Size) { [long]$volume.Size } else { $null }
     $free = if ($null -ne $volume.SizeRemaining) { [long]$volume.SizeRemaining } else { $null }
-    $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max(0, $total - $free) } else { $null }
+    $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max([long]0, [long]($total - $free)) } else { $null }
     $state = if ($accessPaths.Count -gt 0) { 'Sin letra; punto de acceso disponible' } else { 'Sin letra ni punto de acceso' }
     $volumeType = [string]$volume.DriveType
     if ($volumeType -eq 'Fixed') { $volumeType = 'Fijo' }
@@ -961,7 +961,17 @@ $result = [pscustomobject]@{
   avisos = @($warnings | Select-Object -Unique)
 }
 """
-    return _powershell_json(script, timeout=60)
+    inventory = _powershell_json(script, timeout=60)
+    for volume in inventory.get("volumenes", []):
+        total = volume.get("total_bytes")
+        free = volume.get("libre_bytes")
+        if total is None or free is None:
+            continue
+        try:
+            volume["usado_bytes"] = max(0, int(total) - int(free))
+        except (TypeError, ValueError):
+            continue
+    return inventory
 
 
 def _credential_inventory_online():

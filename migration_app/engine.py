@@ -94,6 +94,41 @@ ROBOCOPY_CODE_DESCRIPTIONS = {
 }
 
 
+def _normalize_diagnostic_message(value):
+    message = str(value or "").strip()
+    message = re.split(
+        r"\s+causa probable\s*:", message, maxsplit=1, flags=re.IGNORECASE,
+    )[0]
+    message = re.sub(
+        r"^\s*(?:(?:aviso informativo|aviso|warning|error)\s*:\s*)+",
+        "",
+        message,
+        flags=re.IGNORECASE,
+    )
+    return " ".join(message.split()).casefold()
+
+
+def _clean_warning_message(value):
+    message = str(value or "").strip()
+    message = re.sub(
+        r"^\s*(?:aviso|warning)\s*:\s*",
+        "",
+        message,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    was_error = bool(re.match(r"^\s*error\s*:", message, flags=re.IGNORECASE))
+    if was_error:
+        message = re.sub(
+            r"^\s*error\s*:\s*", "", message, count=1, flags=re.IGNORECASE,
+        )
+        message = "Aviso informativo: " + message
+    message = re.split(
+        r"\s+causa probable\s*:", message, maxsplit=1, flags=re.IGNORECASE,
+    )[0]
+    return " ".join(message.split())
+
+
 class StepTracer:
     """Escribe trazas JSONL y un resumen diagnóstico sin interferir con la migración."""
 
@@ -335,12 +370,21 @@ class StepTracer:
     ):
         step = step or self.current_step
         path = path if path is not None else self.current_path
+        original_message = str(error if error is not None else message)
+        if status == "aviso":
+            original_message = _clean_warning_message(original_message)
         diagnosis = self.diagnose_failure(
-            error, message, path, operation, exit_code,
+            None if status == "aviso" else error,
+            original_message if status == "aviso" else message,
+            path, operation, exit_code,
         )
         key = (
-            status, step, str(path or "").casefold(),
-            diagnosis["causa_probable"].casefold(),
+            (status, _normalize_diagnostic_message(original_message))
+            if status == "aviso" else
+            (
+                status, step, str(path or "").casefold(),
+                diagnosis["causa_probable"].casefold(),
+            )
         )
         with self._lock:
             for issue in self._issues:
@@ -352,13 +396,15 @@ class StepTracer:
                 "paso": str(step),
                 "operacion": operation,
                 "ruta": str(path) if path is not None else "",
-                "error_original": str(error if error is not None else message),
+                "error_original": original_message,
                 **diagnosis,
             }
             self._issues.append(issue)
             self.record(
                 step, status, operation, path,
-                detail=message, diagnosis=diagnosis, error=error,
+                detail=original_message if status == "aviso" else message,
+                diagnosis=diagnosis,
+                error=None if status == "aviso" else error,
                 exit_code=exit_code,
             )
             return issue
@@ -493,8 +539,9 @@ class StepTracer:
             raise
 
     def write_diagnostics(self):
-        errors = [issue for issue in self._issues if issue["estado"] == "error"]
-        warnings = [issue for issue in self._issues if issue["estado"] == "aviso"]
+        issues = self.issues()
+        errors = [issue for issue in issues if issue["estado"] == "error"]
+        warnings = [issue for issue in issues if issue["estado"] == "aviso"]
         counts = (len(errors), len(warnings))
         if counts != self._last_diagnostic_counts:
             self.record(
@@ -515,7 +562,7 @@ class StepTracer:
         else:
             lines.append("No se detectaron fallos.")
         lines.append("Avisos relevantes: {}".format(len(warnings)))
-        for index, issue in enumerate(self._issues, 1):
+        for index, issue in enumerate(issues, 1):
             lines.extend([
                 "",
                 "{}. {} — {}".format(index, issue["estado"].upper(), issue["paso"]),
@@ -588,12 +635,6 @@ class StepTracer:
         failures = list(summary.get("fallos", []))
         warnings = list(summary.get("avisos", []))
 
-        def normalize_message(value):
-            value = str(value or "").strip()
-            if value.casefold().startswith("aviso:"):
-                value = value[6:].strip()
-            return value.casefold()
-
         def matches(issue, item, status):
             if issue["estado"] != status:
                 return False
@@ -623,7 +664,8 @@ class StepTracer:
         for warning in warnings:
             if not any(
                 issue["estado"] == "aviso"
-                and normalize_message(issue["error_original"]) == normalize_message(warning)
+                and _normalize_diagnostic_message(issue["error_original"])
+                == _normalize_diagnostic_message(warning)
                 for issue in issues
             ):
                 self.record_issue(
