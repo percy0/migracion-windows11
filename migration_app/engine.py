@@ -24,7 +24,12 @@ from .reporting import (
     build_report,
     write_report,
 )
-from .support_scripts import create_support_scripts
+from .support_scripts import (
+    CHROMIUM_PROFILE_FILES,
+    FIREFOX_CACHE_DIRECTORIES,
+    FIREFOX_PROFILE_FILES,
+    create_support_scripts,
+)
 
 
 ROOT_EXCLUDES = {
@@ -68,16 +73,25 @@ COPY_BLOCKS = (
     ("outlook", "Outlook y certificados"),
 )
 CHROMIUM_CREDENTIAL_NOTICE = (
-    "No se copian Login Data ni Cookies de Chrome, Edge y Brave: están protegidos por DPAPI "
-    "del equipo de origen. Para migrar esas contraseñas, use la exportación CSV del navegador "
-    "o la sincronización oficial."
+    "Chrome, Edge y Brave: se copian marcadores, historial, favicons, Web Data y Preferences; "
+    "se excluyen Login Data (incluidos -wal/-journal), Cookies y cachés. Las contraseñas "
+    "protegidas por DPAPI no se migran entre equipos; expórtelas a CSV o use la sincronización."
 )
-CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
-FIREFOX_PROFILE_FILES = {
-    "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
-    "key4.db", "logins.json",
-}
+FIREFOX_CREDENTIAL_NOTICE = (
+    "Firefox: se excluyen logins.json y key4.db porque sus claves no se pueden descifrar "
+    "fiablemente en otro equipo/perfil. Use Firefox Sync o gestione las claves manualmente."
+)
 MIN_FREE_MARGIN_BYTES = 256 * 1024 * 1024
+ROBOCOPY_CODE_DESCRIPTIONS = {
+    0: "sin cambios ni archivos copiados",
+    1: "se copiaron archivos",
+    2: "se detectaron elementos adicionales en el destino",
+    3: "se copiaron archivos y se detectaron elementos adicionales",
+    4: "se detectaron discrepancias",
+    5: "se copiaron archivos y se detectaron discrepancias",
+    6: "se detectaron elementos adicionales y discrepancias",
+    7: "se copiaron archivos, elementos adicionales y discrepancias",
+}
 
 
 class StepTracer:
@@ -237,8 +251,31 @@ class StepTracer:
                 "archivo esta siendo usado", "archivo está siendo utilizado",
             )
         ):
-            cause = "Otro proceso mantiene el archivo abierto o bloqueado."
-            action = "Cierra la aplicación que usa el archivo y vuelve a ejecutar ese paso."
+            blocked_path = (path_text + " " + original).casefold()
+            likely_processes = []
+            for markers, process_name in (
+                (("chrome",), "chrome.exe"),
+                (("msedge", "microsoft\\edge", "\\edge\\"), "msedge.exe"),
+                (("brave",), "brave.exe"),
+                (("firefox",), "firefox.exe"),
+                (("outlook",), "outlook.exe"),
+                (("thunderbird",), "thunderbird.exe"),
+                (("winword", "\\word\\", "microsoft word"), "winword.exe"),
+                (("excel",), "excel.exe"),
+                (("powerpnt", "powerpoint"), "powerpnt.exe"),
+            ):
+                if any(marker in blocked_path for marker in markers):
+                    likely_processes.append(process_name)
+            if likely_processes:
+                process_list = ", ".join(likely_processes)
+                cause = (
+                    "Otro proceso mantiene el archivo abierto o bloqueado; por la ruta, "
+                    "podría ser: {}.".format(process_list)
+                )
+                action = "Cierra {} y vuelve a ejecutar ese paso.".format(process_list)
+            else:
+                cause = "Otro proceso mantiene el archivo abierto o bloqueado."
+                action = "Cierra la aplicación que usa el archivo y vuelve a ejecutar ese paso."
         elif any(
             marker in text for marker in (
                 "unable to find", "could not find", "cannot find",
@@ -264,9 +301,19 @@ class StepTracer:
             cause = "La ruta es un punto de reanálisis, enlace o unión que se omite para evitar recorridos inseguros."
             action = "Comprueba el destino real de la unión y copia su contenido de forma explícita si corresponde."
         elif exit_code is not None and exit_code != 0:
-            if str(operation or "").casefold().startswith("robocopy") and exit_code < 8:
+            is_robocopy = str(operation or "").casefold().startswith("robocopy")
+            if is_robocopy and 0 < exit_code < 8:
                 cause = "Robocopy devolvió un código informativo (0-7), no un fallo de copia."
                 action = "No se requiere acción salvo que la interfaz indique archivos omitidos."
+            elif is_robocopy and exit_code >= 8:
+                cause = (
+                    "Robocopy devolvió un código de fallo real (>= 8; código {})."
+                    .format(exit_code)
+                )
+                action = (
+                    "Consulta la ruta y los errores del bloque; revisa permisos, espacio y "
+                    "si otra aplicación mantiene archivos abiertos."
+                )
             else:
                 cause = "El comando terminó con un código de salida distinto de cero."
                 action = "Revisa la salida del comando y los permisos/ruta; corrige la causa y reintenta el paso."
@@ -702,9 +749,11 @@ def unlock_profile_folder(profile_path, log, tracer=None):
     return commands_succeeded
 
 
-def _is_reparse_point(path):
+def _is_reparse_point(path, details=None):
     try:
-        attributes = getattr(os.lstat(_windows_long_path(path)), "st_file_attributes", 0)
+        if details is None:
+            details = os.lstat(_windows_long_path(path))
+        attributes = getattr(details, "st_file_attributes", 0)
     except OSError:
         return True
     return bool(attributes & 0x400)
@@ -924,7 +973,7 @@ def offline_hive(profile_path, log, tracer=None):
                 unload = tracer.run_subprocess(
                     command,
                     "Descarga del hive offline",
-                    path=hive,
+                    path=command[-1],
                     nonzero_status="aviso",
                     capture_output=True,
                     text=True,
@@ -941,8 +990,11 @@ def offline_hive(profile_path, log, tracer=None):
             log("AVISO: no se pudo descargar el hive offline: " + str(exc))
             unload = None
         if unload is not None and unload.returncode:
-            log("AVISO: reg unload falló; el hive temporal puede seguir montado: " +
-                (unload.stderr.strip() or unload.stdout.strip()))
+            detail = unload.stderr.strip() or unload.stdout.strip() or "reg unload devolvió error."
+            log(
+                "AVISO: no se pudo descargar {}. Si sigue montado, ejecute manualmente "
+                "`reg unload {}`. Detalle: {}".format(command[-1], command[-1], detail)
+            )
         elif unload is not None:
             log("NTUSER.DAT descargado correctamente.")
 
@@ -1035,7 +1087,8 @@ class MigrationEngine:
             path=report_dir,
         ):
             self.log(
-                "PASO 0: recopilando inventario. No comenzará la copia hasta guardar TXT y JSON."
+                "PASO 0: recopilando inventario. No comenzará la copia hasta guardar "
+                "INFORME_PC.html/.txt/.json y la guía manual."
             )
             if self.offline:
                 with offline_hive(
@@ -1086,7 +1139,8 @@ class MigrationEngine:
                     write_report(report, report_dir)
             self.log(
                 "Informes guardados: INFORME_PC.html (lectura fácil), "
-                "INFORME_PC.txt e INFORME_PC.json."
+                "INFORME_PC.txt, INFORME_PC.json y "
+                "GUIA_PASOS_MANUALES.html/.txt."
             )
             return report
 
@@ -1157,7 +1211,8 @@ class MigrationEngine:
             "bloque": "Informe del equipo",
             "estado": "Completado",
             "detalle": (
-                "INFORME_PC.html, INFORME_PC.txt e INFORME_PC.json guardados "
+                "INFORME_PC.html, INFORME_PC.txt, INFORME_PC.json y "
+                "GUIA_PASOS_MANUALES.html/.txt guardados "
                 "antes de iniciar las copias."
             ),
         })
@@ -1310,7 +1365,8 @@ class MigrationEngine:
             return bool(attributes & 0x400)
 
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
-                      excluded_paths=(), report_missing=False):
+                      excluded_paths=(), report_missing=False,
+                      top_level_files_only=False):
             path = Path(_windows_long_path(path))
             excluded_names = {name.casefold() for name in excluded_dirs}
             allowed_names = (
@@ -1324,8 +1380,6 @@ class MigrationEngine:
                 _path_key(item)
                 for item in excluded_paths
             }
-            if is_locked_system_file(path):
-                return 0
             try:
                 details = os.stat(_windows_long_path(path))
                 if scan_is_reparse_point(path):
@@ -1340,6 +1394,8 @@ class MigrationEngine:
                 record_unreadable(path, exc)
                 return 0
             if path_is_file:
+                if is_locked_system_file(path):
+                    return 0
                 candidates = [path]
             elif path_is_dir:
                 candidates = []
@@ -1352,12 +1408,17 @@ class MigrationEngine:
                         if name.casefold() not in excluded_names
                         and not name.casefold().startswith("migracion_")
                         and _path_key(Path(current) / name) not in excluded
-                        and not is_locked_system_file(Path(current) / name)
                         and not scan_is_reparse_point(Path(current) / name)
                     ]
                     candidates.extend(
                         Path(current) / name for name in names
-                        if not is_locked_system_file(Path(current) / name)
+                        if (
+                            not is_locked_system_file(Path(current) / name)
+                            and (
+                                not top_level_files_only
+                                or _path_key(current) == _path_key(path)
+                            )
+                        )
                     )
             else:
                 return 0
@@ -1466,18 +1527,31 @@ class MigrationEngine:
                 appdata / "Local/BraveSoftware/Brave-Browser/User Data",
             ):
                 if scan_is_dir(browser_root):
-                    for profile in self._iterdir(browser_root, warn_only=True):
-                        if scan_is_dir(profile, include_missing=True):
-                            total += tree_size(
-                                profile,
-                                file_names=CHROMIUM_PROFILE_FILES,
-                                excluded_paths=(self.destination,),
-                                report_missing=True,
-                            )
+                    try:
+                        browser_profiles = Path(
+                            _windows_long_path(browser_root),
+                        ).iterdir()
+                        for profile in browser_profiles:
+                            if profile.name.casefold().startswith("migracion_"):
+                                continue
+                            if scan_is_dir(profile, include_missing=True):
+                                total += tree_size(
+                                    profile,
+                                    file_names=CHROMIUM_PROFILE_FILES,
+                                    excluded_paths=(self.destination,),
+                                    report_missing=True,
+                                    top_level_files_only=True,
+                                )
+                    except OSError as exc:
+                        record_unreadable(browser_root, exc)
             firefox_root = appdata / "Roaming/Mozilla/Firefox"
             total += tree_size(
+                firefox_root / "profiles.ini",
+                excluded_paths=(self.destination,),
+            )
+            total += tree_size(
                 firefox_root,
-                excluded_dirs={"cache", "startupcache", "crashes"},
+                excluded_dirs=FIREFOX_CACHE_DIRECTORIES,
                 file_names=FIREFOX_PROFILE_FILES,
                 excluded_paths=(self.destination,),
             )
@@ -1561,6 +1635,7 @@ class MigrationEngine:
             list(NO_AUTOMATIZADO_ALTERNATIVAS),
         )
         self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
+        self.log("AVISO: " + FIREFOX_CREDENTIAL_NOTICE)
 
     def _copy_all(self, report):
         with self.tracer.step(
@@ -1635,7 +1710,10 @@ class MigrationEngine:
     def _run_block(self, label, action, detail=None, key=None):
         self.current_block = label
         failures_before = len(self.failures)
-        stats_before = self.copy_stats.get(label, {"completadas": 0, "fallidas": 0}).copy()
+        stats_before = self.copy_stats.get(
+            label, {"completadas": 0, "fallidas": 0, "codigos": []},
+        ).copy()
+        stats_before["codigos"] = list(stats_before.get("codigos", []))
         token = self.tracer.begin_step(
             "Copia del bloque: " + label,
             operation=key or label,
@@ -1648,17 +1726,30 @@ class MigrationEngine:
             stats = self.copy_stats.get(label, {"completadas": 0, "fallidas": 0})
             operations = stats["completadas"] - stats_before["completadas"]
             errors = stats["fallidas"] - stats_before["fallidas"]
+            codes = stats.get("codigos", [])[len(stats_before["codigos"]):]
+            code_details = []
+            for code in sorted(set(codes)):
+                meaning = ROBOCOPY_CODE_DESCRIPTIONS.get(
+                    code, "fallo real de Robocopy (código >= 8)",
+                )
+                code_details.append("{}: {}".format(code, meaning))
+            robocopy_detail = (
+                "Robocopy: {} operación(es) completada(s) y {} fallida(s).".format(
+                    operations, errors,
+                )
+            )
+            if code_details:
+                robocopy_detail += " Códigos: " + "; ".join(code_details) + "."
             result = {
                 "bloque": label,
                 "clave": key,
                 "estado": "Fallido" if failed else "Completado",
                 "detalle": (
-                    "Se registraron {} fallo(s); Robocopy: {} operación(es) completada(s) y "
-                    "{} fallida(s).".format(
-                        failure_count, operations, errors,
+                    "Se registraron {} fallo(s). {}".format(
+                        failure_count, robocopy_detail,
                     )
                     if failed else detail or (
-                        "{} operación(es) Robocopy completada(s) sin errores.".format(operations)
+                        robocopy_detail
                         if operations else
                         "No se encontraron elementos aplicables o no se necesitó ejecutar Robocopy."
                     )
@@ -2032,15 +2123,17 @@ class MigrationEngine:
                 )
                 self._record_warning(detail + " Ruta: " + str(source))
                 return
+            stats = self.copy_stats.setdefault(
+                self.current_block,
+                {"completadas": 0, "fallidas": 0, "codigos": []},
+            )
+            stats.setdefault("codigos", []).append(code)
             if code >= 8:
-                stats = self.copy_stats.setdefault(
-                    self.current_block, {"completadas": 0, "fallidas": 0},
-                )
                 stats["fallidas"] += 1
                 reason = (
                     "Robocopy informó un error grave (código 16)."
                     if code & 16 else
-                    "Robocopy informó uno o más archivos que no pudo copiar (código {}).".format(code)
+                    "Robocopy informó un fallo real (código >= 8; código {}).".format(code)
                 )
                 self.failures.append(self._failure(
                     self.current_block,
@@ -2062,22 +2155,29 @@ class MigrationEngine:
                 )
                 self.log("ERROR Robocopy (" + str(code) + ") en " + str(source))
             else:
-                stats = self.copy_stats.setdefault(
-                    self.current_block, {"completadas": 0, "fallidas": 0},
-                )
                 stats["completadas"] += 1
+                code_detail = ROBOCOPY_CODE_DESCRIPTIONS.get(
+                    code, "resultado informativo fuera del rango estándar 0-7",
+                )
                 self.tracer.end_step(
                     trace_token,
-                    detail="Robocopy finalizó con código {}.".format(code),
+                    detail="Robocopy finalizó con código informativo {}: {}.".format(
+                        code, code_detail,
+                    ),
                     exit_code=code,
                 )
-                self.log("Robocopy completado (código " + str(code) + ").")
+                self.log(
+                    "Robocopy completado con código informativo {}: {}.".format(
+                        code, code_detail,
+                    )
+                )
         except OSError as exc:
             self.tracer.end_step(
                 trace_token, "error", str(exc), error=exc,
             )
             stats = self.copy_stats.setdefault(
-                self.current_block, {"completadas": 0, "fallidas": 0},
+                self.current_block,
+                {"completadas": 0, "fallidas": 0, "codigos": []},
             )
             stats["fallidas"] += 1
             self.failures.append(self._failure(
@@ -2311,22 +2411,28 @@ class MigrationEngine:
                 if not _is_missing_path_error(exc):
                     record_scan_issue(path, exc)
                 return False
-            if getattr(details, "st_file_attributes", 0) & 0x400:
+            if _is_reparse_point(path, details):
                 record_scan_issue(path, "punto de reanálisis omitido")
                 return False
             return stat.S_ISDIR(details.st_mode)
 
-        def scan_file(path):
+        def scan_file(path, report_missing=False):
             try:
                 details = os.lstat(_windows_long_path(path))
             except OSError as exc:
-                if not _is_missing_path_error(exc):
+                if _is_missing_path_error(exc):
+                    if report_missing:
+                        record_scan_issue(path, "archivo de perfil no encontrado")
+                else:
                     record_scan_issue(path, exc)
                 return False
-            if getattr(details, "st_file_attributes", 0) & 0x400:
+            if _is_reparse_point(path, details):
                 record_scan_issue(path, "punto de reanálisis omitido")
                 return False
-            return stat.S_ISREG(details.st_mode)
+            if not stat.S_ISREG(details.st_mode):
+                record_scan_issue(path, "no es un archivo regular")
+                return False
+            return True
 
         def scan_children(path):
             try:
@@ -2335,7 +2441,8 @@ class MigrationEngine:
                     for item in Path(_windows_long_path(path)).iterdir()
                 ]
             except OSError as exc:
-                record_scan_issue(path, exc)
+                if not _is_missing_path_error(exc):
+                    record_scan_issue(path, exc)
                 return []
 
         def record_walk_error(error):
@@ -2349,12 +2456,12 @@ class MigrationEngine:
             ("Edge", appdata / "Local" / "Microsoft" / "Edge" / "User Data"),
             ("Brave", appdata / "Local" / "BraveSoftware" / "Brave-Browser" / "User Data"),
         )
-        self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
         for browser, root in chromium_roots:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             copied = 0
             if scan_directory(root):
+                profile_count = 0
                 for profile in sorted(scan_children(root), key=lambda item: item.name.casefold()):
                     if self.cancel_event and self.cancel_event.is_set():
                         break
@@ -2363,12 +2470,29 @@ class MigrationEngine:
                         continue
                     if not scan_directory(profile) or self._path_inside_destination(profile):
                         continue
+                    profile_files = {
+                        item.name.casefold(): item
+                        for item in scan_children(profile)
+                    }
+                    if not set(name.casefold() for name in CHROMIUM_PROFILE_FILES).intersection(
+                        profile_files,
+                    ):
+                        continue
+                    profile_count += 1
                     profile_target = target / "Navegadores" / browser / profile.name
                     for filename in CHROMIUM_PROFILE_FILES:
-                        source = profile / filename
+                        source = profile_files.get(filename.casefold())
+                        if source is None:
+                            record_scan_issue(
+                                profile / filename,
+                                "archivo de perfil no encontrado",
+                            )
+                            continue
                         if scan_file(source) and not self._path_inside_destination(source):
                             self._robocopy(profile, profile_target, files=[filename])
                             copied += 1
+                if profile_count == 0:
+                    record_scan_issue(root, "no se encontraron perfiles Chromium compatibles")
             self.log("{}: {} archivo(s) de perfil copiados.".format(browser, copied))
 
         if self.cancel_event and self.cancel_event.is_set():
@@ -2377,7 +2501,8 @@ class MigrationEngine:
                     "Datos de navegadores",
                     scan_issue_count[0],
                     scan_issue_examples,
-                    "se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos.",
+                    "se omitieron archivos ausentes o inaccesibles, puntos de reanálisis "
+                    "o paquetes previos.",
                 )
             return
 
@@ -2385,10 +2510,12 @@ class MigrationEngine:
         firefox_target = target / "Navegadores" / "Firefox"
         firefox_copied = 0
         profiles_ini = firefox_root / "profiles.ini"
-        if scan_file(profiles_ini) and not self._path_inside_destination(profiles_ini):
-            self._robocopy(firefox_root, firefox_target, files=["profiles.ini"])
-            firefox_copied += 1
+        firefox_profiles = {}
         if scan_directory(firefox_root):
+            if scan_file(profiles_ini, report_missing=True):
+                if not self._path_inside_destination(profiles_ini):
+                    self._robocopy(firefox_root, firefox_target, files=["profiles.ini"])
+                    firefox_copied += 1
             for current, dirs, names in os.walk(
                 _windows_long_path(firefox_root, force=True),
                 onerror=record_walk_error,
@@ -2399,7 +2526,7 @@ class MigrationEngine:
                 kept_dirs = []
                 for name in dirs:
                     child = current_path / name
-                    if name.casefold() in {"cache", "startupcache", "crashes"}:
+                    if name.casefold() in FIREFOX_CACHE_DIRECTORIES:
                         continue
                     if name.casefold().startswith("migracion_"):
                         record_scan_issue(child, "paquete de migración previo omitido")
@@ -2409,6 +2536,12 @@ class MigrationEngine:
                     if scan_directory(child):
                         kept_dirs.append(name)
                 dirs[:] = kept_dirs
+                profile_names = {
+                    name.casefold() for name in names
+                    if name.casefold() in FIREFOX_PROFILE_FILES
+                }
+                if profile_names:
+                    firefox_profiles[current_path] = profile_names
                 for name in names:
                     if name.casefold() not in FIREFOX_PROFILE_FILES:
                         continue
@@ -2426,13 +2559,26 @@ class MigrationEngine:
                         files=[source.name],
                     )
                     firefox_copied += 1
+            for profile_path, profile_names in firefox_profiles.items():
+                for filename in sorted(FIREFOX_PROFILE_FILES):
+                    if filename.casefold() not in profile_names:
+                        record_scan_issue(
+                            profile_path / filename,
+                            "archivo de perfil Firefox no encontrado",
+                        )
+            if not firefox_profiles:
+                record_scan_issue(
+                    firefox_root,
+                    "no se encontraron perfiles Firefox compatibles",
+                )
         self.log("Firefox: {} archivo(s) de perfil copiados.".format(firefox_copied))
         if scan_issue_count[0]:
             self._record_warning_summary(
                 "Datos de navegadores",
                 scan_issue_count[0],
                 scan_issue_examples,
-                "se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos.",
+                "se omitieron archivos ausentes o inaccesibles, puntos de reanálisis "
+                "o paquetes previos.",
             )
 
     def _copy_outlook(self, report):
@@ -2562,7 +2708,7 @@ class MigrationEngine:
             except OSError as exc:
                 walk_issues.append((path, exc))
                 return False
-            if getattr(details, "st_file_attributes", 0) & 0x400:
+            if _is_reparse_point(path, details):
                 walk_issues.append((path, "punto de reanálisis omitido"))
                 return False
             return stat.S_ISDIR(details.st_mode)
@@ -2573,7 +2719,7 @@ class MigrationEngine:
             except OSError as exc:
                 walk_issues.append((path, exc))
                 return False
-            if getattr(details, "st_file_attributes", 0) & 0x400:
+            if _is_reparse_point(path, details):
                 walk_issues.append((path, "punto de reanálisis omitido"))
                 return False
             return stat.S_ISREG(details.st_mode)

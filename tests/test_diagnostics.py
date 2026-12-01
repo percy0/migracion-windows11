@@ -73,6 +73,41 @@ class StepTracerTests(unittest.TestCase):
                 self.assertIn(expected.casefold(), result["causa_probable"].casefold())
                 self.assertTrue(result["accion_sugerida"])
 
+    def test_locked_file_diagnosis_suggests_apps_from_path(self):
+        cases = (
+            (r"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\History", "chrome.exe"),
+            (r"C:\Users\Alice\AppData\Local\Microsoft\Edge\User Data\Default\History", "msedge.exe"),
+            (r"C:\Users\Alice\AppData\Local\BraveSoftware\Brave-Browser\User Data\Default\History", "brave.exe"),
+            (r"C:\Users\Alice\AppData\Roaming\Mozilla\Firefox\places.sqlite", "firefox.exe"),
+            (r"C:\Users\Alice\AppData\Local\Microsoft\Outlook\file.ost", "outlook.exe"),
+            (r"C:\Users\Alice\AppData\Roaming\Thunderbird\Profiles\mail", "thunderbird.exe"),
+            (r"C:\Program Files\Microsoft Office\WINWORD.EXE", "winword.exe"),
+            (r"C:\Program Files\Microsoft Office\EXCEL.EXE", "excel.exe"),
+            (r"C:\Program Files\Microsoft Office\POWERPNT.EXE", "powerpnt.exe"),
+        )
+        for path, process in cases:
+            with self.subTest(path=path):
+                result = StepTracer.diagnose_failure(
+                    error=OSError(32, "sharing violation"),
+                    path=path,
+                )
+                self.assertIn(process, result["causa_probable"])
+                self.assertIn(process, result["accion_sugerida"])
+
+    def test_robocopy_exit_codes_distinguish_information_from_real_failures(self):
+        informative = StepTracer.diagnose_failure(
+            operation="robocopy.exe",
+            exit_code=1,
+        )
+        failed = StepTracer.diagnose_failure(
+            operation="robocopy.exe",
+            exit_code=8,
+        )
+
+        self.assertIn("informativo", informative["causa_probable"])
+        self.assertIn("fallo real", failed["causa_probable"])
+        self.assertIn("8", failed["causa_probable"])
+
     def test_no_issue_report_explicitly_says_no_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
             tracer = self._tracer(temporary)
