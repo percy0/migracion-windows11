@@ -1,6 +1,7 @@
 """Equipo y perfil de origen: inventario no secreto en formato JSON."""
 
 import configparser
+import html
 import json
 import os
 import platform
@@ -10,6 +11,18 @@ import subprocess
 import winreg
 from datetime import datetime
 from pathlib import Path
+
+
+def _windows_long_path(path, force=False):
+    value = os.fspath(path)
+    if os.name != "nt" or value.startswith("\\\\?\\"):
+        return value
+    absolute = os.path.abspath(value)
+    if not force and len(absolute) < 248:
+        return absolute
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
 
 
 PASSWORD_NOTE = (
@@ -184,19 +197,19 @@ def _office_identity_accounts(registry_root):
 
 def _is_file(path):
     try:
-        return stat.S_ISREG(Path(path).stat().st_mode)
-    except FileNotFoundError:
+        return stat.S_ISREG(Path(_windows_long_path(path)).stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
 def _is_directory(path):
     try:
-        return stat.S_ISDIR(Path(path).stat().st_mode)
-    except FileNotFoundError:
+        return stat.S_ISDIR(Path(_windows_long_path(path)).stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
         return False
 
 
-def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
+def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tracer=None):
     """Lee valores del registro offline sin iniciar el Windows del disco fuente."""
     errors = []
     config = Path(source_root) / "Windows" / "System32" / "config"
@@ -238,11 +251,23 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
                 errors.append("No se encontró el hive " + str(file_path))
                 continue
             try:
-                result = subprocess.run(
-                    ["reg.exe", "load", "HKLM\\" + mount, str(file_path)],
-                    capture_output=True, text=True, errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                command = ["reg.exe", "load", "HKLM\\" + mount, str(file_path)]
+                if tracer is not None:
+                    result = tracer.run_subprocess(
+                        command,
+                        "Carga de hive del sistema",
+                        path=file_path,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                else:
+                    result = subprocess.run(
+                        command,
+                        capture_output=True, text=True, errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
             except OSError as exc:
                 detail = "No se pudo cargar {}: {}".format(name.upper(), exc)
                 errors.append(detail)
@@ -475,11 +500,24 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None):
     finally:
         for name, mount in reversed(list(mounts.items())):
             try:
-                result = subprocess.run(
-                    ["reg.exe", "unload", "HKLM\\" + mount],
-                    capture_output=True, text=True, errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                command = ["reg.exe", "unload", "HKLM\\" + mount]
+                if tracer is not None:
+                    result = tracer.run_subprocess(
+                        command,
+                        "Descarga de hive del sistema",
+                        path=mount,
+                        nonzero_status="aviso",
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                else:
+                    result = subprocess.run(
+                        command,
+                        capture_output=True, text=True, errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
             except OSError as exc:
                 if log:
                     log("AVISO: no se pudo descargar el hive offline {}: {}".format(
@@ -510,7 +548,9 @@ def _thunderbird_profiles(profile_path, warnings=None):
     if ini_exists:
         parser = configparser.ConfigParser()
         try:
-            parser.read_string(ini.read_text(encoding="utf-8"))
+            parser.read_string(
+                Path(_windows_long_path(ini)).read_text(encoding="utf-8")
+            )
             for section in parser.sections():
                 if not section.lower().startswith("profile"):
                     continue
@@ -527,7 +567,10 @@ def _thunderbird_profiles(profile_path, warnings=None):
                         prefs_exists = False
                     if prefs_exists:
                         try:
-                            text = prefs.read_text(encoding="utf-8", errors="replace")
+                            text = Path(_windows_long_path(prefs)).read_text(
+                                encoding="utf-8",
+                                errors="replace",
+                            )
                             accounts = sorted(set(re.findall(
                                 r'user_pref\("mail\.server\.[^"]+\.(?:hostname|userName)",\s*"([^"]+)"\)',
                                 text,
@@ -557,7 +600,7 @@ def _offline_certificate_files(profile_path, warnings=None):
     try:
         if not _is_directory(cert_dir):
             return results
-        for item in cert_dir.iterdir():
+        for item in Path(_windows_long_path(cert_dir)).iterdir():
             try:
                 item_is_file = _is_file(item)
             except OSError as exc:
@@ -899,10 +942,60 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
     return report
 
 
+def _format_report_value(value, indent=2):
+    prefix = " " * indent
+    if isinstance(value, dict):
+        if not value:
+            return [prefix + "(sin datos)"]
+        lines = []
+        for key, child in value.items():
+            if isinstance(child, (dict, list)):
+                lines.append(prefix + str(key) + ":")
+                lines.extend(_format_report_value(child, indent + 2))
+            else:
+                lines.append(prefix + "{}: {}".format(key, child))
+        return lines
+    if isinstance(value, list):
+        if not value:
+            return [prefix + "(sin datos)"]
+        lines = []
+        for child in value:
+            if isinstance(child, (dict, list)):
+                lines.append(prefix + "-")
+                lines.extend(_format_report_value(child, indent + 2))
+            else:
+                lines.append(prefix + "- " + str(child))
+        return lines
+    return [prefix + str(value)]
+
+
+def _render_report_value(value):
+    if isinstance(value, dict):
+        if not value:
+            return "<p class=\"empty\">Sin datos</p>"
+        entries = []
+        for key, child in value.items():
+            entries.append(
+                "<div class=\"entry\"><dt>{}</dt><dd>{}</dd></div>".format(
+                    html.escape(str(key)),
+                    _render_report_value(child),
+                )
+            )
+        return "<dl>{}</dl>".format("".join(entries))
+    if isinstance(value, list):
+        if not value:
+            return "<p class=\"empty\">Sin datos</p>"
+        return "<ul>{}</ul>".format(
+            "".join("<li>{}</li>".format(_render_report_value(child)) for child in value)
+        )
+    return html.escape(str(value))
+
+
 def write_report(report, report_dir):
     report_dir.mkdir(parents=True, exist_ok=True)
     json_path = report_dir / "INFORME_PC.json"
     text_path = report_dir / "INFORME_PC.txt"
+    html_path = report_dir / "INFORME_PC.html"
     json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     equipo = report["equipo"]
@@ -940,10 +1033,59 @@ def write_report(report, report_dir):
             lines.append("No se detectaron elementos.")
         else:
             for item in items:
-                if isinstance(item, dict):
-                    lines.append("  " + json.dumps(item, ensure_ascii=False))
-                else:
-                    lines.append("  " + str(item))
+                lines.extend(_format_report_value(item))
         lines.append("")
     text_path.write_text("\n".join(lines), encoding="utf-8")
+
+    metadata = (
+        ("Equipo", equipo["equipo"]),
+        ("Usuario de origen", equipo["usuario_origen"]),
+        ("Usuario que ejecuta", equipo["usuario_ejecucion"]),
+        ("Sistema operativo", equipo["version_windows"] or equipo["sistema_operativo"]),
+        ("Modo", equipo["modo_origen"]),
+        ("Raíz de origen", equipo["raiz_origen"]),
+        ("Fecha", equipo["fecha_informe"]),
+    )
+    metadata_html = "".join(
+        "<div class=\"meta\"><span>{}</span><strong>{}</strong></div>".format(
+            html.escape(label), html.escape(str(value)),
+        )
+        for label, value in metadata
+    )
+    sections_html = []
+    for title, items in sections:
+        sections_html.append(
+            "<section><h2>{}</h2>{}</section>".format(
+                html.escape(title),
+                _render_report_value(items) if items else
+                "<p class=\"empty\">No se detectaron elementos.</p>",
+            )
+        )
+    html_path.write_text(
+        "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Informe de migración - {}</title><style>"
+        "body{{font:15px/1.5 Segoe UI,Arial,sans-serif;background:#f3f6fa;color:#1d2733;"
+        "margin:0;padding:28px}}main{{max-width:1100px;margin:auto}}"
+        "header,section{{background:#fff;border:1px solid #dce3eb;border-radius:10px;"
+        "padding:20px 24px;margin:0 0 16px;box-shadow:0 2px 6px #1522380a}}"
+        "h1{{margin:0 0 6px;color:#164a75}}h2{{margin:0 0 14px;font-size:19px;"
+        "color:#164a75}}.metadata{{display:grid;grid-template-columns:repeat(auto-fit,"
+        "minmax(210px,1fr));gap:10px;margin-top:18px}}.meta{{background:#f3f6fa;"
+        "padding:10px 12px;border-radius:6px;overflow-wrap:anywhere}}.meta span,"
+        ".meta strong{{display:block}}.meta span{{font-size:12px;color:#5a6877}}"
+        "dl{{margin:0}}.entry{{display:grid;grid-template-columns:minmax(150px,25%) 1fr;"
+        "gap:12px;padding:8px 0;border-top:1px solid #e8edf2}}dt{{font-weight:600}}"
+        "dd{{margin:0;overflow-wrap:anywhere}}ul{{margin:0;padding-left:22px}}"
+        "li{{margin:5px 0}}.empty{{color:#64748b;font-style:italic;margin:0}}"
+        "@media print{{body{{background:#fff;padding:0}}header,section{{box-shadow:none;"
+        "break-inside:avoid}}}}</style></head><body><main><header><h1>Informe de migración</h1>"
+        "<div>Inventario del equipo de origen</div><div class=\"metadata\">{}</div></header>{}"
+        "</main></body></html>".format(
+            html.escape(str(equipo["equipo"])),
+            metadata_html,
+            "".join(sections_html),
+        ),
+        encoding="utf-8",
+    )
     return text_path, json_path
