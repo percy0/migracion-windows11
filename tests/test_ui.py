@@ -33,6 +33,12 @@ class LiveProgressTests(unittest.TestCase):
         app.page = SimpleNamespace(run_task=Mock())
         app.status_text = SimpleNamespace(value="")
         app.progress = SimpleNamespace(value=None)
+        app.transfer_time_text = SimpleNamespace(value="", visible=True)
+        app._operation_started_at = None
+        app._estimated_copy_seconds = None
+        app._remaining_at_update = None
+        app._remaining_updated_at = None
+        app._copy_elapsed_at_update = None
         app.page.update = Mock()
 
         app._step_progress("Copiando bloque: Perfil…", 0.6)
@@ -45,8 +51,28 @@ class LiveProgressTests(unittest.TestCase):
         self.assertEqual(app.progress.value, 0.6)
         app.page.update.assert_called_once_with()
 
+    def test_timer_shows_global_elapsed_total_and_remaining_estimate(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app._operation_started_at = 100
+        app._estimated_copy_seconds = 200
+        app._copy_elapsed_at_update = 50
+        app._remaining_at_update = 150
+        app._remaining_updated_at = 110
+        app.progress = SimpleNamespace(value=None)
+        app.transfer_time_text = SimpleNamespace(value="")
+        app.page = SimpleNamespace(update=Mock())
+
+        with patch("migration_app.ui.time.monotonic", return_value=120):
+            app._render_progress_clock(update=False)
+
+        self.assertIn("Duración total aprox.: 2 min 40 s", app.transfer_time_text.value)
+        self.assertIn("transcurrido: 20 s", app.transfer_time_text.value)
+        self.assertIn("restante aprox.: 2 min 20 s", app.transfer_time_text.value)
+        self.assertAlmostEqual(app.progress.value, 0.3)
+
     def test_starting_work_reveals_fixed_progress_panel(self):
         app = MigrationApp.__new__(MigrationApp)
+        app._progress_clock_id = 0
         app.cancel_event = threading.Event()
         app.running = False
         app.start_button = SimpleNamespace(disabled=False)
@@ -57,7 +83,7 @@ class LiveProgressTests(unittest.TestCase):
         app.progress = SimpleNamespace(visible=False, value=0)
         app.transfer_time_text = SimpleNamespace(visible=True)
         app.status_text = SimpleNamespace(value="")
-        app.page = SimpleNamespace(update=Mock())
+        app.page = SimpleNamespace(update=Mock(), run_task=Mock())
         app._log = Mock()
 
         app._begin("Preparando...")
@@ -67,6 +93,7 @@ class LiveProgressTests(unittest.TestCase):
         self.assertTrue(app.progress.visible)
         self.assertIsNone(app.progress.value)
         self.assertEqual(app.status_text.value, "Preparando...")
+        app.page.run_task.assert_called_once_with(app._progress_clock, 1)
 
 
 class StartupElevationTests(unittest.TestCase):

@@ -51,6 +51,12 @@ class MigrationApp:
         self._active_operation = None
         self._exit_confirmation_open = False
         self._pending_log_messages = []
+        self._progress_clock_id = 0
+        self._operation_started_at = None
+        self._estimated_copy_seconds = None
+        self._remaining_at_update = None
+        self._remaining_updated_at = None
+        self._copy_elapsed_at_update = None
         self.file_picker = ft.FilePicker()
         self.page.services.append(self.file_picker)
         self.method = None
@@ -465,12 +471,12 @@ class MigrationApp:
             size=13,
             color=ft.Colors.BLUE_GREY_700,
         )
-        self.progress = ft.ProgressBar(visible=False, bar_height=5)
+        self.progress = ft.ProgressBar(visible=True, value=0, bar_height=5)
         self.transfer_time_text = ft.Text(
-            "",
+            "Duración total aprox.: — | transcurrido: 0 s | restante aprox.: —",
             size=11,
             color=ft.Colors.BLUE_GREY_700,
-            visible=False,
+            visible=True,
         )
         self.start_button = ft.FilledButton(
             content="Crear informe y copiar",
@@ -511,25 +517,26 @@ class MigrationApp:
             ),
             ft.Icons.PENDING_ACTIONS,
         )
-        self.progress_card.visible = False
+        self.progress_card.visible = True
         self.progress_region = ft.Container(
             content=self.progress_card,
             padding=ft.Padding(left=18, right=18, top=4, bottom=4),
-            visible=False,
+            visible=True,
         )
         self.log_text = ft.TextField(
             value="El registro de actividad y el resumen final aparecerán aquí.",
             multiline=True,
             read_only=True,
-            min_lines=4,
-            max_lines=4,
+            min_lines=12,
+            max_lines=12,
+            expand=True,
             text_size=12,
             border_color=ft.Colors.BLUE_GREY_200,
         )
         self.log_card = self._card(
             "Actividad y resultado",
             "Registro detallado de la tarea.",
-            ft.Container(content=self.log_text, height=112),
+            ft.Container(content=self.log_text, height=260),
             ft.Icons.FACT_CHECK,
         )
 
@@ -590,6 +597,7 @@ class MigrationApp:
                                 self.log_card,
                             ],
                             spacing=8,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             scroll=ft.ScrollMode.AUTO,
                         ),
                         padding=ft.Padding(left=18, right=18, top=6, bottom=12),
@@ -597,6 +605,7 @@ class MigrationApp:
                     ),
                 ],
                 spacing=0,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 expand=True,
             )
         )
@@ -1412,6 +1421,15 @@ class MigrationApp:
     def _begin(self, message):
         self.cancel_event.clear()
         self.running = True
+        self._operation_started_at = time.monotonic()
+        self._estimated_copy_seconds = None
+        self._remaining_at_update = None
+        self._remaining_updated_at = None
+        self._copy_elapsed_at_update = (
+            None if message.casefold().startswith("generando informe") else 0
+        )
+        self._progress_clock_id += 1
+        progress_clock_id = self._progress_clock_id
         self.start_button.disabled = True
         self.cancel_button.visible = True
         self.cancel_button.disabled = False
@@ -1420,10 +1438,12 @@ class MigrationApp:
         self.progress_card.visible = True
         self.progress.visible = True
         self.progress.value = None
-        self.transfer_time_text.visible = False
+        self.transfer_time_text.visible = True
         self.status_text.value = message
+        self._render_progress_clock(update=False)
         self._log(message)
         self.page.update()
+        self.page.run_task(self._progress_clock, progress_clock_id)
 
     def _backup_worker(
         self, source_root, profile_path, profile_name, destination,
@@ -1961,29 +1981,75 @@ class MigrationApp:
     def _transfer_progress(self, elapsed, estimate):
         self.page.run_task(self._update_transfer_progress, elapsed, estimate)
 
+    async def _progress_clock(self, clock_id):
+        while self.running and clock_id == self._progress_clock_id:
+            self._render_progress_clock()
+            await asyncio.sleep(1)
+
+    def _render_progress_clock(self, update=True):
+        now = time.monotonic()
+        elapsed = (
+            max(0, now - self._operation_started_at)
+            if self._operation_started_at is not None else 0
+        )
+        if self._remaining_at_update is None:
+            total_text = "calculando" if self._copy_elapsed_at_update is None else "no disponible"
+            remaining_text = total_text
+        else:
+            remaining = max(
+                0,
+                self._remaining_at_update
+                - max(0, now - (self._remaining_updated_at or now)),
+            )
+            total_text = self._format_duration(elapsed + remaining)
+            remaining_text = self._format_duration(remaining)
+
+        self.transfer_time_text.value = (
+            "Duración total aprox.: {} | transcurrido: {} | restante aprox.: {}".format(
+                total_text,
+                self._format_duration(elapsed),
+                remaining_text,
+            )
+        )
+
+        if (
+            self._estimated_copy_seconds is not None
+            and self._estimated_copy_seconds > 0
+            and self._copy_elapsed_at_update is not None
+        ):
+            copy_elapsed = self._copy_elapsed_at_update + max(
+                0, now - (self._remaining_updated_at or now),
+            )
+            time_progress = min(
+                0.99,
+                copy_elapsed / self._estimated_copy_seconds,
+            )
+            current_progress = self.progress.value
+            self.progress.value = max(
+                float(current_progress) if current_progress is not None else 0,
+                time_progress,
+            )
+        if update:
+            self.page.update()
+
     def _step_progress(self, message, value=None):
         self.page.run_task(self._update_step_progress, message, value)
 
     async def _update_step_progress(self, message, value):
         self.status_text.value = str(message)
         self.progress.value = value
-        self.page.update()
+        self._render_progress_clock()
 
     async def _update_transfer_progress(self, elapsed, estimate):
-        elapsed_text = self._format_duration(elapsed)
-        if estimate is None:
-            self.transfer_time_text.value = (
-                "Duración prevista no disponible | transcurrido: {}".format(elapsed_text)
-            )
-        else:
-            self.transfer_time_text.value = (
-                "Tiempo previsto aprox.: {} | transcurrido: {}".format(
-                    self._format_duration(estimate),
-                    elapsed_text,
-                )
-            )
+        now = time.monotonic()
+        self._copy_elapsed_at_update = max(0, elapsed)
+        self._estimated_copy_seconds = estimate
+        self._remaining_at_update = (
+            max(0, estimate - elapsed) if estimate is not None else None
+        )
+        self._remaining_updated_at = now
         self.transfer_time_text.visible = True
-        self.page.update()
+        self._render_progress_clock()
 
     @staticmethod
     def _fatal_summary(source, destination, error, retry):
@@ -2028,12 +2094,22 @@ class MigrationApp:
             self._log("AVISO: no se pudo escribir el documento de diagnóstico: " + str(exc))
         summary.update(self.tracer.output_paths())
         self.running = False
+        self._progress_clock_id += 1
         self._active_operation = None
         self.start_button.disabled = False
         self.cancel_button.visible = False
         self.cancel_button.disabled = False
         self._active_transaction = None
-        self.progress.visible = False
+        completed = (
+            summary["estado"] in {"Completado", "Completado con avisos"}
+            or summary["estado"].startswith("Deshecho")
+        )
+        if self._remaining_at_update is None:
+            self._copy_elapsed_at_update = 0
+        if completed:
+            self.progress.value = 1.0
+            self._remaining_at_update = 0
+            self._remaining_updated_at = time.monotonic()
         if summary["estado"] == "Completado":
             self.status_text.value = "Proceso completado"
         elif summary["estado"] == "Completado con avisos":
@@ -2044,6 +2120,7 @@ class MigrationApp:
             self.status_text.value = summary["estado"]
         else:
             self.status_text.value = "Proceso finalizado con errores"
+        self._render_progress_clock(update=False)
         self._update_undo_availability()
         await self._append_log(
             "Trazado de pasos: " + summary["traza_diagnostico"]
