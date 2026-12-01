@@ -151,6 +151,49 @@ class StepTracerTests(unittest.TestCase):
         self.assertNotIn("ERROR:", document)
         self.assertEqual(document.count("Causa probable:"), 1)
 
+    def test_warning_step_removes_embedded_error_prefix_from_trace_and_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            token = tracer.begin_step(
+                "Consulta de Outlook",
+                operation="reg.exe query",
+                path=r"HKU\Offline\Software\Microsoft\Office\16.0\Outlook\Profiles",
+            )
+            tracer.end_step(
+                token,
+                "aviso",
+                detail="Código de salida: 1 | ERROR: clave no encontrada",
+                error="ERROR: clave no encontrada",
+                exit_code=1,
+            )
+            document = tracer.write_diagnostics().read_text(encoding="utf-8")
+            events = [
+                json.loads(line)
+                for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        warning_events = [event for event in events if event["status"] == "aviso"]
+        self.assertTrue(warning_events)
+        self.assertTrue(all(
+            "ERROR:" not in event["detail"]
+            and "ERROR:" not in event.get("error_original", "")
+            for event in warning_events
+        ))
+        self.assertNotIn("ERROR:", document)
+        self.assertIn("Aviso informativo:", document)
+
+    def test_diagnoses_expected_missing_browser_files_and_unmounted_volumes(self):
+        cases = (
+            ("archivo de perfil no encontrado", "puede ser normal"),
+            ("El volumen no tiene letra ni punto de acceso", "ruta de acceso directa"),
+            ("El volumen F: aparece conectado, pero no se pudo acceder a su raíz", "conectado"),
+        )
+        for message, expected in cases:
+            with self.subTest(message=message):
+                result = StepTracer.diagnose_failure(message=message)
+                self.assertIn(expected.casefold(), result["causa_probable"].casefold())
+                self.assertTrue(result["accion_sugerida"])
+
     def test_locked_file_diagnosis_suggests_apps_from_path(self):
         cases = (
             (r"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\History", "chrome.exe"),
@@ -273,6 +316,39 @@ class StepTracerTests(unittest.TestCase):
 
         self.assertIn("Acceso denegado", document)
         self.assertTrue(any(event.get("exit_code") == 5 for event in events))
+
+    def test_contextual_warning_suppresses_duplicate_subprocess_issue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            result = SimpleNamespace(
+                returncode=1,
+                stderr="The system was unable to find the specified registry key or value.",
+                stdout="",
+            )
+            with patch("migration_app.engine.subprocess.run", return_value=result):
+                tracer.run_subprocess(
+                    ["reg.exe", "query", r"HKU\Offline\Missing"],
+                    "Consulta de Outlook",
+                    path=r"HKU\Offline\Missing",
+                    status_for_result=lambda _result: "aviso",
+                    record_issue_for_result=lambda _result: False,
+                    capture_output=True,
+                    text=True,
+                )
+            tracer.record_issue(
+                "aviso",
+                "No se exportó la clave porque no existe en el hive consultado.",
+                step="Consulta de Outlook",
+                path=r"HKU\Offline\Missing",
+            )
+            document = tracer.write_diagnostics().read_text(encoding="utf-8")
+            events = [
+                json.loads(line)
+                for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(document.count("Avisos relevantes: 1"), 1)
+        self.assertEqual(len([event for event in events if event["status"] == "aviso"]), 2)
 
 
 if __name__ == "__main__":

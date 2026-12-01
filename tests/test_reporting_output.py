@@ -69,6 +69,38 @@ class HumanReadableReportTests(unittest.TestCase):
             125622902784,
         )
 
+    def test_connected_storage_uses_volume_placeholders_and_consolidated_access_warning(self):
+        returned_inventory = {
+            "volumenes": [{
+                "letra": "F:",
+                "etiqueta": "",
+                "total_bytes": None,
+                "libre_bytes": None,
+                "usado_bytes": None,
+            }],
+            "discos_fisicos": [],
+            "avisos": [
+                "El volumen F: aparece conectado, pero no se pudo acceder a su raíz. "
+                "Tampoco se pudo consultar el espacio total/libre.",
+            ],
+        }
+        scripts = []
+
+        def capture_script(script, **_kwargs):
+            scripts.append(script)
+            return returned_inventory
+
+        with (
+            patch("migration_app.reporting.os.name", "nt"),
+            patch("migration_app.reporting._powershell_json", side_effect=capture_script),
+        ):
+            inventory = _connected_storage_inventory()
+
+        self.assertEqual(inventory["volumenes"][0]["etiqueta"], "(sin etiqueta)")
+        self.assertEqual(len(inventory["avisos"]), 1)
+        self.assertIn("elseif ($null -eq $total -or $null -eq $free)", scripts[0])
+        self.assertIn("$volumeLabel = '(sin etiqueta)'", scripts[0])
+
     def test_writes_html_and_structured_text_without_changing_return_api(self):
         report = {
             "equipo": {

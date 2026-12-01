@@ -671,6 +671,33 @@ class CopyResilienceTests(unittest.TestCase):
         self.assertIn("archivo de perfil no encontrado", warning)
         self.assertFalse(engine.failures)
 
+    def test_browser_scan_ignores_firefox_background_tasks_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            appdata = profile / "AppData"
+            firefox = appdata / "Roaming" / "Mozilla" / "Firefox"
+            background = firefox / "Background Tasks Profiles"
+            background.mkdir(parents=True)
+            (firefox / "profiles.ini").write_text(
+                "[Profile0]\nPath=Background Tasks Profiles\n",
+                encoding="utf-8",
+            )
+            (background / "places.sqlite").write_bytes(b"background")
+            messages = []
+            engine = self._engine(
+                source, profile, root / "output", messages.append,
+            )
+
+            with patch.object(engine, "_robocopy"):
+                engine._copy_browser_data(appdata, root / "package")
+
+        warning = "\n".join(messages)
+        self.assertNotIn(str(background), warning)
+        self.assertNotIn("favicons.sqlite", warning)
+        self.assertNotIn("formhistory.sqlite", warning)
+
     def test_program_scan_skips_reparse_root_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D"
@@ -692,6 +719,7 @@ class CopyResilienceTests(unittest.TestCase):
             robocopy.assert_not_called()
             self.assertFalse(engine.failures)
             self.assertTrue(any("reanálisis" in message for message in messages))
+            self.assertEqual(len(engine.tracer._issues), 1)
 
     def test_unreadable_program_folder_is_a_warning_not_a_failure(self):
         with tempfile.TemporaryDirectory() as temporary:

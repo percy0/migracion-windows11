@@ -117,12 +117,18 @@ def _clean_warning_message(value):
         count=1,
         flags=re.IGNORECASE,
     )
-    was_error = bool(re.match(r"^\s*error\s*:", message, flags=re.IGNORECASE))
-    if was_error:
-        message = re.sub(
-            r"^\s*error\s*:\s*", "", message, count=1, flags=re.IGNORECASE,
-        )
-        message = "Aviso informativo: " + message
+    message = re.sub(
+        r"\berror\s*:\s*",
+        "Aviso informativo: ",
+        message,
+        flags=re.IGNORECASE,
+    )
+    message = re.sub(
+        r"^(?:aviso informativo:\s*){2,}",
+        "Aviso informativo: ",
+        message,
+        flags=re.IGNORECASE,
+    )
     message = re.split(
         r"\s+causa probable\s*:", message, maxsplit=1, flags=re.IGNORECASE,
     )[0]
@@ -325,6 +331,43 @@ class StepTracer:
         ) and any(marker in text for marker in ("registry", "registro", "clave", "value")):
             cause = "La clave de Registro no existe en esa versión de Office o no está en el hive consultado."
             action = "Comprueba el hive y la versión; se puede continuar sin exportar esa clave."
+        elif "archivo de perfil no encontrado" in text:
+            cause = (
+                "El perfil no contiene ese archivo; puede ser normal si el navegador "
+                "no lo ha creado o no se ha usado."
+            )
+            action = (
+                "Comprueba si el perfil se utiliza; si no, no hace falta corregir nada. "
+                "Si se esperaba ese dato, abre el navegador y vuelve a revisar el perfil."
+            )
+        elif any(
+            marker in text for marker in (
+                "no tiene letra ni punto de acceso",
+                "sin letra ni punto de acceso",
+                "no tiene letra asignada",
+            )
+        ):
+            cause = "El volumen está detectado, pero Windows no ofrece una ruta de acceso directa."
+            action = (
+                "Asigna una letra o un punto de montaje desde Administración de discos "
+                "si necesitas abrir o migrar ese volumen."
+            )
+        elif any(
+            marker in text for marker in (
+                "no se pudo acceder a su raíz",
+                "no se pudo comprobar el acceso",
+                "no accesible",
+                "no se pudo consultar el espacio total/libre",
+            )
+        ):
+            cause = (
+                "El volumen aparece conectado, pero su raíz o sus datos de espacio "
+                "no pudieron consultarse."
+            )
+            action = (
+                "Comprueba que el disco esté conectado y desbloqueado, y que la cuenta "
+                "tenga permisos; vuelve a consultar el inventario."
+            )
         elif len(path_text) >= 240 or "max_path" in text or "path too long" in text:
             cause = "La ruta se acerca o supera el límite tradicional de longitud de Windows."
             action = "Acorta la ruta de origen/destino o usa una unidad con una ruta base más corta."
@@ -456,8 +499,10 @@ class StepTracer:
                 }
         self.record(
             token["step"], status, token["operation"], token["path"],
-            detail=detail, duration_ms=duration_ms, diagnosis=diagnosis,
-            error=error, exit_code=exit_code,
+            detail=_clean_warning_message(detail) if status == "aviso" else detail,
+            duration_ms=duration_ms, diagnosis=diagnosis,
+            error=_clean_warning_message(error) if status == "aviso" and error is not None else error,
+            exit_code=exit_code,
         )
         self._local.step = token["previous_step"]
         self._local.path = token["previous_path"]
@@ -475,7 +520,7 @@ class StepTracer:
 
     def run_subprocess(
         self, command, step, path=None, nonzero_status="error",
-        status_for_result=None, **kwargs,
+        status_for_result=None, record_issue_for_result=None, **kwargs,
     ):
         operation = Path(str(command[0])).name
         token = self.begin_step(
@@ -500,6 +545,10 @@ class StepTracer:
             error=output or "Código de salida {}".format(result.returncode)
             if status != "ok" else None,
             exit_code=result.returncode,
+            record_issue=(
+                record_issue_for_result(result)
+                if record_issue_for_result is not None else True
+            ),
         )
         return result
 
@@ -1508,7 +1557,23 @@ class MigrationEngine:
                 error,
             )
 
+        def scan_is_reparse_point(path, include_missing=False):
+            try:
+                attributes = getattr(
+                    os.lstat(_windows_long_path(path)), "st_file_attributes", 0,
+                )
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                if include_missing:
+                    record_unreadable(path, exc, include_missing=True)
+                return None
+            except OSError as exc:
+                record_unreadable(path, exc)
+                return None
+            return bool(attributes & 0x400)
+
         def scan_is_dir(path, include_missing=False):
+            if scan_is_reparse_point(path, include_missing=include_missing) is not False:
+                return False
             try:
                 return stat.S_ISDIR(os.stat(_windows_long_path(path)).st_mode)
             except (FileNotFoundError, NotADirectoryError) as exc:
@@ -1518,16 +1583,6 @@ class MigrationEngine:
             except OSError as exc:
                 record_unreadable(path, exc)
                 return False
-
-        def scan_is_reparse_point(path):
-            try:
-                attributes = getattr(
-                    os.lstat(_windows_long_path(path)), "st_file_attributes", 0,
-                )
-            except OSError as exc:
-                record_unreadable(path, exc, include_missing=True)
-                return True
-            return bool(attributes & 0x400)
 
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
                       excluded_paths=(), report_missing=False,
@@ -1545,10 +1600,10 @@ class MigrationEngine:
                 _path_key(item)
                 for item in excluded_paths
             }
+            if scan_is_reparse_point(path, include_missing=report_missing) is not False:
+                return 0
             try:
                 details = os.stat(_windows_long_path(path))
-                if scan_is_reparse_point(path):
-                    return 0
                 path_is_file = stat.S_ISREG(details.st_mode)
                 path_is_dir = stat.S_ISDIR(details.st_mode)
             except (FileNotFoundError, NotADirectoryError) as exc:
@@ -1573,7 +1628,7 @@ class MigrationEngine:
                         if name.casefold() not in excluded_names
                         and not name.casefold().startswith("migracion_")
                         and _path_key(Path(current) / name) not in excluded
-                        and not scan_is_reparse_point(Path(current) / name)
+                        and scan_is_reparse_point(Path(current) / name) is False
                     ]
                     candidates.extend(
                         Path(current) / name for name in names
@@ -1594,7 +1649,7 @@ class MigrationEngine:
                         continue
                     if is_locked_system_file(item):
                         continue
-                    if scan_is_reparse_point(item):
+                    if scan_is_reparse_point(item) is not False:
                         continue
                     if allowed_names is not None and item.name.casefold() not in allowed_names:
                         continue
@@ -1799,8 +1854,8 @@ class MigrationEngine:
             "no_automatizado_y_alternativas",
             list(NO_AUTOMATIZADO_ALTERNATIVAS),
         )
-        self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
-        self.log("AVISO: " + FIREFOX_CREDENTIAL_NOTICE)
+        self.log("Información: " + CHROMIUM_CREDENTIAL_NOTICE)
+        self.log("Información: " + FIREFOX_CREDENTIAL_NOTICE)
 
     def _copy_all(self, report):
         progress_total = len(COPY_BLOCKS) + 1
@@ -2416,6 +2471,11 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             try:
+                if item.name.casefold() in {
+                    "program files", "program files (x86)",
+                    "archivos de programa", "archivos de programa (x86)",
+                }:
+                    continue
                 details = os.lstat(_windows_long_path(item))
                 if _is_reparse_point(item, details):
                     self.tracer.record_issue(
@@ -2467,6 +2527,13 @@ class MigrationEngine:
                 examples.append("{} ({})".format(path, error))
 
         for root in roots:
+            if (
+                root.name.casefold() in {
+                    "archivos de programa", "archivos de programa (x86)",
+                }
+                and (self.source_root / "Program Files").exists()
+            ):
+                continue
             try:
                 root_details = os.lstat(_windows_long_path(root))
             except (FileNotFoundError, NotADirectoryError):
@@ -2482,7 +2549,7 @@ class MigrationEngine:
                     path=root,
                     operation="reparse point",
                 )
-                self.log("AVISO: se omitió una unión o punto de reanálisis de Program Files: " + str(root))
+                self.log("Se omitió una unión o punto de reanálisis de Program Files: " + str(root))
                 continue
             try:
                 root_mode = os.stat(_windows_long_path(root)).st_mode
@@ -2498,6 +2565,14 @@ class MigrationEngine:
                         "se omitieron elementos inaccesibles; consulte inventario.json.",
                     )
                     return
+                lower = folder.name.casefold()
+                if (
+                    lower in PROGRAM_EXCLUDES
+                    or lower.startswith("windows ")
+                    or lower.startswith("microsoft ")
+                    or lower.startswith("migracion_")
+                ):
+                    continue
                 try:
                     folder_details = os.lstat(_windows_long_path(folder))
                     if _is_reparse_point(folder, folder_details):
@@ -2508,9 +2583,8 @@ class MigrationEngine:
                             path=folder,
                             operation="reparse point",
                         )
-                        self.log("AVISO: omitido punto de reanálisis de Program Files: " + str(folder))
+                        self.log("Omitido punto de reanálisis de Program Files: " + str(folder))
                         continue
-                    lower = folder.name.casefold()
                     folder_mode = os.stat(_windows_long_path(folder)).st_mode
                     if (
                         stat.S_ISDIR(folder_mode)
@@ -2714,6 +2788,8 @@ class MigrationEngine:
                     child = current_path / name
                     if name.casefold() in FIREFOX_CACHE_DIRECTORIES:
                         continue
+                    if name.casefold() == "background tasks profiles":
+                        continue
                     if name.casefold().startswith("migracion_"):
                         record_scan_issue(child, "paquete de migración previo omitido")
                         continue
@@ -2753,9 +2829,9 @@ class MigrationEngine:
                             "archivo de perfil Firefox no encontrado",
                         )
             if not firefox_profiles:
-                record_scan_issue(
-                    firefox_root,
-                    "no se encontraron perfiles Firefox compatibles",
+                self.log(
+                    "Firefox: no se encontraron perfiles compatibles; "
+                    "se omitió la copia."
                 )
         self.log("Firefox: {} archivo(s) de perfil copiados.".format(firefox_copied))
         if scan_issue_count[0]:
@@ -2811,6 +2887,7 @@ class MigrationEngine:
                     "ok" if result.returncode == 0 else
                     "aviso" if _registry_key_missing(result) else "error"
                 ),
+                record_issue_for_result=lambda result: not _registry_key_missing(result),
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -2821,8 +2898,12 @@ class MigrationEngine:
                 missing_key = _registry_key_missing(query)
                 if missing_key:
                     self._record_warning(
-                        "No se exportó la clave de Outlook {} porque no está disponible: {}"
-                        .format(key, reason or "la clave no existe en el hive consultado.")
+                        "No se exportó la clave de Outlook {} porque no está presente "
+                        "en el hive o versión de Office consultados. {}".format(
+                            key,
+                            _clean_warning_message(reason)
+                            if reason else "Aviso informativo: clave no encontrada.",
+                        )
                     )
                     continue
                 failure = self._failure(
@@ -2848,6 +2929,9 @@ class MigrationEngine:
                     "aviso" if self.offline or _registry_key_missing(command_result)
                     else "error"
                 ),
+                record_issue_for_result=lambda command_result: (
+                    not _registry_key_missing(command_result)
+                ),
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -2857,8 +2941,10 @@ class MigrationEngine:
                 reason = result.stderr.strip() or result.stdout.strip() or "reg export devolvió error."
                 if _registry_key_missing(result):
                     self._record_warning(
-                        "No se exportó la clave de Outlook {} porque no está disponible: {}"
-                        .format(key, reason)
+                        "No se exportó la clave de Outlook {} porque no está presente "
+                        "en el hive o versión de Office consultados. {}".format(
+                            key, _clean_warning_message(reason),
+                        )
                     )
                     remove_partial_export(output)
                     continue

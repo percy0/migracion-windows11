@@ -887,13 +887,20 @@ foreach ($volume in $logicalRows) {
   $free = if ($null -ne $volume.FreeSpace) { [long]$volume.FreeSpace } else { $null }
   $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max([long]0, [long]($total - $free)) } else { $null }
   $state = if ($isAccessible) { 'Accesible' } else { 'No accesible' }
-  if (-not $isAccessible) { $warnings += "El volumen $letter aparece conectado, pero no se pudo acceder a su raíz." }
-  if ($null -eq $total -or $null -eq $free) {
+  if (-not $isAccessible) {
+    $warning = "El volumen $letter aparece conectado, pero no se pudo acceder a su raíz."
+    if ($null -eq $total -or $null -eq $free) {
+      $warning += " Tampoco se pudo consultar el espacio total/libre."
+    }
+    $warnings += $warning
+  } elseif ($null -eq $total -or $null -eq $free) {
     $warnings += "No se pudo consultar el espacio total/libre del volumen $letter."
   }
+  $volumeLabel = [string]$volume.VolumeName
+  if ([string]::IsNullOrWhiteSpace($volumeLabel)) { $volumeLabel = '(sin etiqueta)' }
   $volumes += [pscustomobject]@{
     letra = $letter
-    etiqueta = [string]$volume.VolumeName
+    etiqueta = $volumeLabel
     sistema_archivos = [string]$volume.FileSystem
     tipo = $driveType
     perfiles_windows = $profiles
@@ -934,9 +941,11 @@ try {
     elseif ($volumeType -eq 'Removable') { $volumeType = 'Extraíble/USB' }
     elseif ($volumeType -eq 'Network') { $volumeType = 'Red' }
     elseif ($volumeType -match '^(CDRom|CD-ROM|Optical)$') { $volumeType = 'Óptico' }
+    $volumeLabel = [string]$volume.FileSystemLabel
+    if ([string]::IsNullOrWhiteSpace($volumeLabel)) { $volumeLabel = '(sin etiqueta)' }
     $volumes += [pscustomobject]@{
       letra = ''
-      etiqueta = [string]$volume.FileSystemLabel
+      etiqueta = $volumeLabel
       sistema_archivos = [string]$volume.FileSystem
       tipo = $volumeType
       perfiles_windows = @($profiles | Select-Object -Unique)
@@ -947,9 +956,9 @@ try {
       estado = $state
     }
     if ($accessPaths.Count -eq 0) {
-      $warnings += "El volumen '$($volume.FileSystemLabel)' no tiene letra ni punto de acceso; no se puede abrir directamente."
+      $warnings += "El volumen '$volumeLabel' no tiene letra ni punto de acceso; no se puede abrir directamente."
     } else {
-      $warnings += "El volumen '$($volume.FileSystemLabel)' no tiene letra asignada; revise sus puntos de acceso."
+      $warnings += "El volumen '$volumeLabel' no tiene letra asignada; revise sus puntos de acceso."
     }
   }
 } catch {
@@ -963,6 +972,9 @@ $result = [pscustomobject]@{
 """
     inventory = _powershell_json(script, timeout=60)
     for volume in inventory.get("volumenes", []):
+        label = volume.get("etiqueta")
+        if label is None or not str(label).strip():
+            volume["etiqueta"] = "(sin etiqueta)"
         total = volume.get("total_bytes")
         free = volume.get("libre_bytes")
         if total is None or free is None:
