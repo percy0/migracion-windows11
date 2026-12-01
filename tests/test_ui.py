@@ -27,6 +27,25 @@ def _mock_step_tracer():
     return tracer
 
 
+class LiveProgressTests(unittest.TestCase):
+    def test_worker_progress_is_dispatched_to_ui_event_loop_and_updates_controls(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.page = SimpleNamespace(run_task=Mock())
+        app.status_text = SimpleNamespace(value="")
+        app.progress = SimpleNamespace(value=None)
+        app.page.update = Mock()
+
+        app._step_progress("Copiando bloque: Perfil…", 0.6)
+
+        callback, message, value = app.page.run_task.call_args.args
+        self.assertEqual(callback, app._update_step_progress)
+        self.assertEqual((message, value), ("Copiando bloque: Perfil…", 0.6))
+        asyncio.run(app._update_step_progress(message, value))
+        self.assertEqual(app.status_text.value, message)
+        self.assertEqual(app.progress.value, 0.6)
+        app.page.update.assert_called_once_with()
+
+
 class StartupElevationTests(unittest.TestCase):
     def test_windows_admin_starts_flet_without_relaunching(self):
         tracer = _mock_step_tracer()

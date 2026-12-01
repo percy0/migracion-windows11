@@ -1413,12 +1413,14 @@ def _render_report_value(value):
 
 
 def _format_storage_size(value):
-    if value is None:
+    if value is None or value == "":
         return "No disponible"
     try:
         amount = max(0, int(value))
     except (TypeError, ValueError):
-        return str(value)
+        if isinstance(value, (dict, list, tuple)):
+            return _storage_text(value)
+        return str(value).strip() or "No disponible"
     if amount < 1024:
         return "{} B".format(amount)
     amount = float(amount)
@@ -1429,10 +1431,26 @@ def _format_storage_size(value):
 
 
 def _storage_text(value):
-    if value is None or value == "":
+    if value is None:
         return "No disponible"
+    if isinstance(value, str):
+        return value.strip() or "No disponible"
     if isinstance(value, (list, tuple)):
-        return ", ".join(str(item) for item in value) if value else "No detectado"
+        return (
+            ", ".join(
+                _storage_text(item) for item in value
+                if item is not None and str(item).strip()
+            )
+            or "No detectado"
+        )
+    if isinstance(value, dict):
+        if not value:
+            return "No detectado"
+        return "; ".join(
+            "{}: {}".format(key, _storage_text(item))
+            for key, item in value.items()
+            if item is not None and str(item).strip()
+        ) or "No detectado"
     return str(value)
 
 

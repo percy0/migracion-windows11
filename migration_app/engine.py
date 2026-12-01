@@ -106,6 +106,7 @@ class StepTracer:
         self._local = threading.local()
         self._issues = []
         self._issue_keys = set()
+        self._last_diagnostic_counts = None
         self._output_errors = []
         self._closed = False
         self.source_root = None
@@ -282,6 +283,9 @@ class StepTracer:
                 "not found", "was not found",
                 "no se encuentra", "no se encontró", "no se encontro",
                 "no pudo encontrar", "no se pudo encontrar",
+                "no ha podido encontrar", "no se ha podido encontrar",
+                "no se pudo localizar", "no existe la clave",
+                "the system was unable to find",
             )
         ) and any(marker in text for marker in ("registry", "registro", "clave", "value")):
             cause = "La clave de Registro no existe en esa versión de Office o no está en el hive consultado."
@@ -385,23 +389,25 @@ class StepTracer:
 
     def end_step(
         self, token, status="ok", detail="", error=None, exit_code=None,
+        record_issue=True,
     ):
         duration_ms = round((time.monotonic() - token["started"]) * 1000, 3)
         diagnosis = None
         if status in {"aviso", "error"}:
-            issue = self.record_issue(
-                status,
-                str(error) if error is not None else detail or token["step"],
-                step=token["step"],
-                path=token["path"],
-                error=error,
-                operation=token["operation"],
-                exit_code=exit_code,
-            )
-            diagnosis = {
-                "causa_probable": issue["causa_probable"],
-                "accion_sugerida": issue["accion_sugerida"],
-            }
+            if record_issue:
+                issue = self.record_issue(
+                    status,
+                    str(error) if error is not None else detail or token["step"],
+                    step=token["step"],
+                    path=token["path"],
+                    error=error,
+                    operation=token["operation"],
+                    exit_code=exit_code,
+                )
+                diagnosis = {
+                    "causa_probable": issue["causa_probable"],
+                    "accion_sugerida": issue["accion_sugerida"],
+                }
         self.record(
             token["step"], status, token["operation"], token["path"],
             detail=detail, duration_ms=duration_ms, diagnosis=diagnosis,
@@ -489,6 +495,15 @@ class StepTracer:
     def write_diagnostics(self):
         errors = [issue for issue in self._issues if issue["estado"] == "error"]
         warnings = [issue for issue in self._issues if issue["estado"] == "aviso"]
+        counts = (len(errors), len(warnings))
+        if counts != self._last_diagnostic_counts:
+            self.record(
+                "Conteo final del diagnóstico",
+                "ok",
+                operation="diagnostic_summary",
+                detail="Fallos detectados: {}; avisos relevantes: {}.".format(*counts),
+            )
+            self._last_diagnostic_counts = counts
         lines = [
             "DIAGNÓSTICO AUTOMÁTICO DE FALLOS Y AVISOS",
             "=" * 44,
@@ -569,6 +584,89 @@ class StepTracer:
                 for issue in self._issues
             ]
 
+    def synchronize_summary(self, summary):
+        failures = list(summary.get("fallos", []))
+        warnings = list(summary.get("avisos", []))
+
+        def normalize_message(value):
+            value = str(value or "").strip()
+            if value.casefold().startswith("aviso:"):
+                value = value[6:].strip()
+            return value.casefold()
+
+        def matches(issue, item, status):
+            if issue["estado"] != status:
+                return False
+            issue_path = str(issue.get("ruta") or "").casefold()
+            item_path = str(item.get("ruta") or "").casefold()
+            if issue_path and item_path:
+                return issue_path == item_path
+            issue_step = str(issue.get("paso") or "").casefold()
+            item_step = str(item.get("bloque") or "").casefold()
+            original = str(issue.get("error_original") or "").casefold()
+            cause = str(item.get("causa") or item.get("error_original") or "").casefold()
+            return bool(
+                issue_step and item_step and issue_step == item_step
+                or original and cause and (original in cause or cause in original)
+            )
+
+        issues = self.issues()
+        for failure in failures:
+            if not any(matches(issue, failure, "error") for issue in issues):
+                self.record_issue(
+                    "error",
+                    failure.get("causa", "Fallo sin descripción."),
+                    step=failure.get("bloque", "Operación"),
+                    path=failure.get("ruta"),
+                )
+                issues = self.issues()
+        for warning in warnings:
+            if not any(
+                issue["estado"] == "aviso"
+                and normalize_message(issue["error_original"]) == normalize_message(warning)
+                for issue in issues
+            ):
+                self.record_issue(
+                    "aviso",
+                    str(warning),
+                    step="Resumen del traspaso",
+                )
+                issues = self.issues()
+
+        reconciled_failures = []
+        used_failures = set()
+        for issue in issues:
+            if issue["estado"] != "error":
+                continue
+            match_index = next((
+                index for index, failure in enumerate(failures)
+                if index not in used_failures and matches(issue, failure, "error")
+            ), None)
+            existing = failures[match_index] if match_index is not None else {}
+            if match_index is not None:
+                used_failures.add(match_index)
+            reconciled_failures.append({
+                **existing,
+                "bloque": existing.get("bloque") or issue["paso"],
+                "ruta": existing.get("ruta") or issue.get("ruta", ""),
+                "causa": existing.get("causa") or issue["error_original"],
+                "reintento": existing.get("reintento") or issue["accion_sugerida"],
+                "causa_probable": issue["causa_probable"],
+                "accion_sugerida": issue["accion_sugerida"],
+            })
+
+        summary["fallos"] = reconciled_failures
+        summary["avisos"] = list(dict.fromkeys(
+            "{} Causa probable: {} Acción sugerida: {}".format(
+                issue["error_original"],
+                issue["causa_probable"],
+                issue["accion_sugerida"],
+            )
+            for issue in issues if issue["estado"] == "aviso"
+        ))
+        if reconciled_failures and summary.get("estado") != "Cancelado":
+            summary["estado"] = "Fallido"
+
 
 def _registry_key_missing(result):
     output = " ".join(
@@ -583,6 +681,10 @@ def _registry_key_missing(result):
             "not found", "was not found",
             "no se encuentra", "no se encontró", "no se encontro",
             "no pudo encontrar", "no se pudo encontrar",
+            "no ha podido encontrar", "no se ha podido encontrar",
+            "no se pudo localizar", "no existe la clave",
+            "el sistema no ha podido encontrar",
+            "the system was unable to find",
         )
     )
 
@@ -750,12 +852,9 @@ def unlock_profile_folder(profile_path, log, tracer=None):
 
 
 def _is_reparse_point(path, details=None):
-    try:
-        if details is None:
-            details = os.lstat(_windows_long_path(path))
-        attributes = getattr(details, "st_file_attributes", 0)
-    except OSError:
-        return True
+    if details is None:
+        details = os.lstat(_windows_long_path(path))
+    attributes = getattr(details, "st_file_attributes", 0)
     return bool(attributes & 0x400)
 
 
@@ -1003,7 +1102,7 @@ class MigrationEngine:
     def __init__(
         self, source_root, profile_path, profile_name, destination, offline, blocks,
         cert_password, log, open_password_manager=False, progress=None,
-        cancel_event=None, tracer=None,
+        cancel_event=None, tracer=None, status_callback=None,
     ):
         self.source_root = Path(source_root)
         self.profile_path = Path(profile_path)
@@ -1018,6 +1117,7 @@ class MigrationEngine:
         self._log_callback = log
         self.log = self._log_with_diagnostics
         self.progress = progress
+        self.status_callback = status_callback
         self.cancel_event = cancel_event
         self.failures = []
         self.block_results = []
@@ -1047,6 +1147,10 @@ class MigrationEngine:
             )
         self._log_callback(message)
 
+    def _notify_status(self, message, progress_value=None):
+        if self.status_callback is not None:
+            self.status_callback(message, progress_value)
+
     def check_capacity_fits(self, required_bytes):
         """Comprueba si required_bytes + margen caben en el disco de destino."""
         needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
@@ -1062,7 +1166,21 @@ class MigrationEngine:
         try:
             summary = self._execute_inner()
         except Exception as exc:
-            self.tracer.end_step(token, "error", str(exc), error=exc)
+            existing_error = any(
+                issue["estado"] == "error"
+                and (
+                    str(exc).casefold() in issue["error_original"].casefold()
+                    or issue["error_original"].casefold() in str(exc).casefold()
+                )
+                for issue in self.tracer.issues()
+            )
+            self.tracer.end_step(
+                token,
+                "error",
+                str(exc),
+                error=exc,
+                record_issue=not existing_error,
+            )
             self._write_diagnostics_safely()
             raise
         self.tracer.end_step(token, detail="Proceso de extracción finalizado.")
@@ -1145,6 +1263,7 @@ class MigrationEngine:
             return report
 
     def _execute_inner(self):
+        self._notify_status("Comprobando permisos y preparando el perfil de origen…")
         with self.tracer.step(
             "Comprobación de privilegios",
             operation="is_admin",
@@ -1206,6 +1325,7 @@ class MigrationEngine:
         ):
             self._prepare_profile_access()
 
+        self._notify_status("Generando el informe e inventariando el equipo…")
         report = self._generate_report(report_dir)
         self.block_results.append({
             "bloque": "Informe del equipo",
@@ -1217,6 +1337,7 @@ class MigrationEngine:
             ),
         })
 
+        self._notify_status("Estimando el tamaño y comprobando el espacio disponible…")
         self.log("Calculando tamaño a traspasar y comprobando espacio libre en destino…")
         with self.tracer.step(
             "Estimación del tamaño y espacio disponible",
@@ -1273,6 +1394,8 @@ class MigrationEngine:
             )
         self.transfer_started = time.monotonic()
         self._report_progress()
+
+        self._notify_status("Preparando la copia de datos…")
         self._copy_all(report)
         elapsed = time.monotonic() - self.transfer_started
         self._report_progress()
@@ -1638,6 +1761,7 @@ class MigrationEngine:
         self.log("AVISO: " + FIREFOX_CREDENTIAL_NOTICE)
 
     def _copy_all(self, report):
+        progress_total = len(COPY_BLOCKS) + 1
         with self.tracer.step(
             "Generación del inventario de programas",
             operation="inventario.json",
@@ -1662,8 +1786,17 @@ class MigrationEngine:
                     "detalle": "Desactivado en las opciones antes de ejecutar.",
                 })
                 self.log(label + ": omitido por selección.")
+                self._notify_status(
+                    label + ": omitido.",
+                    (index + 1) / progress_total,
+                )
                 continue
+            self._notify_status("Copiando bloque: " + label + "…")
             self._run_block(label, actions[key], key=key)
+            self._notify_status(
+                label + ": " + self.block_results[-1]["estado"] + ".",
+                (index + 1) / progress_total,
+            )
             if self.cancel_event and self.cancel_event.is_set():
                 if self.block_results and self.block_results[-1]["bloque"] == label:
                     self.block_results[-1]["estado"] = "Cancelado"
@@ -1674,11 +1807,16 @@ class MigrationEngine:
                 return
         if self.cancel_event and self.cancel_event.is_set():
             return
+        self._notify_status("Generando scripts de restauración…")
         scripts_result = self._run_block(
             "Scripts de restauración",
             lambda: create_support_scripts(self.destination, report, self.profile_name),
             detail="Scripts .bat, .ps1 y configuración creados en 06_Scripts_Windows11.",
             key="scripts",
+        )
+        self._notify_status(
+            "Scripts de restauración: " + scripts_result["estado"] + ".",
+            1.0,
         )
         if scripts_result["estado"] == "Completado":
             self.log("Scripts de restauración y remapeo guardados en 06_Scripts_Windows11.")
@@ -1764,30 +1902,32 @@ class MigrationEngine:
                 source=self.source_root,
             )
             self.failures.append(failure)
-            self.log("ERROR en " + label + ": " + str(exc))
+            self.log("Falló el bloque " + label + ": " + str(exc))
             result = {"bloque": label, "clave": key, "estado": "Fallido", "detalle": str(exc)}
         self.tracer.end_step(
             token,
             "error" if result["estado"] == "Fallido" else "ok",
             detail=result["detalle"],
+            record_issue=result["estado"] != "Fallido",
         )
         self.block_results.append(result)
         self.log(label + ": " + result["estado"] + ".")
         return result
 
-    def _failure(self, block, reason, retry, source=None):
+    def _failure(self, block, reason, retry, source=None, record_issue=True):
         diagnosis = self.tracer.diagnose_failure(
             message=reason,
             path=source,
             operation=block,
         )
-        self.tracer.record_issue(
-            "error",
-            reason,
-            step=block,
-            path=source,
-            operation=block,
-        )
+        if record_issue:
+            self.tracer.record_issue(
+                "error",
+                reason,
+                step=block,
+                path=source,
+                operation=block,
+            )
         return {
             "bloque": block,
             "ruta": str(source) if source is not None else "",
@@ -1806,7 +1946,7 @@ class MigrationEngine:
             source=path,
         )
         self.failures.append(failure)
-        self.log("ERROR de permisos al leer {}: {}".format(path, error))
+        self.log("Acceso denegado al leer {}: {}".format(path, error))
 
     def _request_profile_unlock(self):
         if self.offline and not self._profile_unlock_attempted:
@@ -1891,16 +2031,6 @@ class MigrationEngine:
         warnings = list(dict.fromkeys(
             report.get("limitaciones", []) + self.preparation_warnings,
         ))
-        for issue in self.tracer.issues():
-            if issue["estado"] != "aviso":
-                continue
-            warning = "{} Causa probable: {} Acción sugerida: {}".format(
-                issue["error_original"],
-                issue["causa_probable"],
-                issue["accion_sugerida"],
-            )
-            if warning not in warnings:
-                warnings.append(warning)
         cancelled = bool(self.cancel_event and self.cancel_event.is_set())
         if cancelled:
             warnings.append(
@@ -1914,7 +2044,7 @@ class MigrationEngine:
             result["bloque"] for result in self.block_results
             if result.get("estado") == "Fallido"
         ]
-        return {
+        summary = {
             "estado": (
                 "Cancelado" if cancelled else
                 "Fallido" if self.failures else
@@ -1932,19 +2062,26 @@ class MigrationEngine:
                     NO_AUTOMATIZADO_ALTERNATIVAS,
                 )
             ),
-            "recomendacion_general": (
-                "La copia se detuvo de forma segura. Conserve o elimine manualmente el paquete parcial "
-                "en el destino; los datos de origen permanecen intactos."
-                if cancelled else
-                "Para reintentar, vuelva a iniciar con el mismo origen y destino, "
-                "desactive los bloques completados y active únicamente: {}. "
-                "Robocopy conserva los archivos ya copiados y puede continuar la copia.".format(
-                    ", ".join(failed_blocks) or "la tarea que aparece como fallida",
-                )
-                if self.failures else
-                "No se detectaron fallos. Conserve juntos el informe, los datos y la carpeta de scripts."
-            ),
+            "recomendacion_general": "",
         }
+        self.tracer.synchronize_summary(summary)
+        failed_blocks.extend(
+            failure["bloque"] for failure in summary["fallos"]
+            if failure.get("bloque") and failure["bloque"] not in failed_blocks
+        )
+        summary["recomendacion_general"] = (
+            "La copia se detuvo de forma segura. Conserve o elimine manualmente el paquete parcial "
+            "en el destino; los datos de origen permanecen intactos."
+            if cancelled else
+            "Para reintentar, vuelva a iniciar con el mismo origen y destino, "
+            "desactive los bloques completados y active únicamente: {}. "
+            "Robocopy conserva los archivos ya copiados y puede continuar la copia.".format(
+                ", ".join(failed_blocks) or "la tarea que aparece como fallida",
+            )
+            if summary["fallos"] else
+            "No se detectaron fallos. Conserve juntos el informe, los datos y la carpeta de scripts."
+        )
+        return summary
 
     def _write_summary(self, summary, report_dir):
         json_path = report_dir / "RESUMEN_TRASPASO.json"
@@ -1969,6 +2106,7 @@ class MigrationEngine:
             lines.append("- {}: {}".format(block["bloque"], block["estado"]))
             lines.append("  " + block["detalle"])
         lines.extend(["", "FALLOS Y SOLUCIONES", "-------------------"])
+        lines.append("Fallos detectados: {}".format(len(summary["fallos"])))
         if summary["fallos"]:
             for failure in summary["fallos"]:
                 lines.extend([
@@ -1990,6 +2128,7 @@ class MigrationEngine:
             )
         )
         lines.extend(["", "AVISOS", "------"])
+        lines.append("Avisos relevantes: {}".format(len(summary["avisos"])))
         lines.extend("- " + warning for warning in summary["avisos"])
         lines.extend(["", "RECOMENDACIÓN", "--------------", summary["recomendacion_general"], ""])
         text_path.write_text("\n".join(lines), encoding="utf-8")
@@ -2145,6 +2284,7 @@ class MigrationEngine:
                         self.current_block,
                     ),
                     source=source,
+                    record_issue=False,
                 ))
                 self.tracer.end_step(
                     trace_token,
@@ -2153,7 +2293,7 @@ class MigrationEngine:
                     error=reason,
                     exit_code=code,
                 )
-                self.log("ERROR Robocopy (" + str(code) + ") en " + str(source))
+                self.log("Robocopy devolvió un código de error ({}) en {}".format(code, source))
             else:
                 stats["completadas"] += 1
                 code_detail = ROBOCOPY_CODE_DESCRIPTIONS.get(
@@ -2188,8 +2328,9 @@ class MigrationEngine:
                     self.current_block,
                 ),
                 source=source,
+                record_issue=False,
             ))
-            self.log("ERROR al ejecutar Robocopy: " + str(exc))
+            self.log("No se pudo iniciar Robocopy: " + str(exc))
         finally:
             if process is not None:
                 try:
@@ -2233,8 +2374,8 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             try:
-                os.lstat(_windows_long_path(item))
-                if _is_reparse_point(item):
+                details = os.lstat(_windows_long_path(item))
+                if _is_reparse_point(item, details):
                     self.tracer.record_issue(
                         "aviso",
                         "Se omitió un punto de reanálisis para evitar seguir una unión.",
@@ -2260,7 +2401,7 @@ class MigrationEngine:
                 if _path_key(item_path) == _path_key(self.destination):
                     self.log("Omitida la carpeta de destino.")
                     continue
-                item_mode = os.stat(_windows_long_path(item)).st_mode
+                item_mode = details.st_mode
                 if stat.S_ISDIR(item_mode):
                     self._robocopy(item_path, target / item.name)
                 elif stat.S_ISREG(item_mode):
@@ -2285,13 +2426,13 @@ class MigrationEngine:
 
         for root in roots:
             try:
-                os.lstat(_windows_long_path(root))
+                root_details = os.lstat(_windows_long_path(root))
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError as exc:
                 record_unreadable(root, exc)
                 continue
-            if _is_reparse_point(root):
+            if _is_reparse_point(root, root_details):
                 self.tracer.record_issue(
                     "aviso",
                     "Se omite la raíz de Program Files por ser un punto de reanálisis.",
@@ -2316,8 +2457,8 @@ class MigrationEngine:
                     )
                     return
                 try:
-                    os.lstat(_windows_long_path(folder))
-                    if _is_reparse_point(folder):
+                    folder_details = os.lstat(_windows_long_path(folder))
+                    if _is_reparse_point(folder, folder_details):
                         self.tracer.record_issue(
                             "aviso",
                             "Se omite una carpeta de Program Files por ser un punto de reanálisis.",
@@ -2350,7 +2491,8 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             try:
-                if _is_reparse_point(item):
+                details = os.lstat(_windows_long_path(item))
+                if _is_reparse_point(item, details):
                     self.log("Omitido punto de reanálisis: " + str(item))
                     continue
                 lower = item.name.casefold()
@@ -2359,12 +2501,14 @@ class MigrationEngine:
                 if self._path_inside_destination(item):
                     self.log("Omitida la carpeta de destino dentro del perfil: " + str(item))
                     continue
-                if item.is_dir():
+                if stat.S_ISDIR(details.st_mode):
                     self._robocopy(item, target / item.name)
-                elif item.is_file():
+                elif stat.S_ISREG(details.st_mode):
                     self._robocopy(item.parent, target, files=[item.name])
             except PermissionError as exc:
                 self._record_permission_failure(item, exc)
+            except OSError as exc:
+                self._record_preparation_warning(item, exc)
 
     def _copy_appdata(self):
         appdata = self.profile_path / "AppData"
@@ -2633,12 +2777,25 @@ class MigrationEngine:
             if query.returncode:
                 reason = query.stderr.strip() or query.stdout.strip()
                 missing_key = _registry_key_missing(query)
-                if self.offline or missing_key:
+                if missing_key:
                     self._record_warning(
                         "No se exportó la clave de Outlook {} porque no está disponible: {}"
                         .format(key, reason or "la clave no existe en el hive consultado.")
                     )
                     continue
+                failure = self._failure(
+                    self.current_block,
+                    "No se pudo consultar la clave de registro {}: {}".format(
+                        key, reason or "reg query devolvió error.",
+                    ),
+                    "Compruebe el acceso al hive montado, ejecute como Administrador y "
+                    "revise que Outlook esté cerrado; después reintente el bloque.",
+                    source=registry_path,
+                    record_issue=False,
+                )
+                self.failures.append(failure)
+                self.log("Falló la consulta de la clave de Outlook {}: {}".format(key, reason))
+                continue
             output = registry_dir / filename
             result = self.tracer.run_subprocess(
                 ["reg.exe", "export", registry_path, _windows_long_path(output), "/y"],
@@ -2656,7 +2813,7 @@ class MigrationEngine:
             )
             if result.returncode:
                 reason = result.stderr.strip() or result.stdout.strip() or "reg export devolvió error."
-                if self.offline or _registry_key_missing(result):
+                if _registry_key_missing(result):
                     self._record_warning(
                         "No se exportó la clave de Outlook {} porque no está disponible: {}"
                         .format(key, reason)
@@ -2669,8 +2826,9 @@ class MigrationEngine:
                     "Ejecute como administrador, cierre Outlook y repita solo el bloque "
                     "«Outlook y certificados»; el perfil puede requerir reautenticación en Windows 11.",
                     source=output,
+                    record_issue=False,
                 ))
-                self.log("Perfil de Outlook no exportado (" + key + "): " + reason)
+                self.log("Falló la exportación del perfil de Outlook (" + key + "): " + reason)
                 remove_partial_export(output)
             elif self.offline:
                 mount_prefix = ("HKEY_USERS\\TraspasoOffline_" + str(os.getpid())).encode("utf-16le")

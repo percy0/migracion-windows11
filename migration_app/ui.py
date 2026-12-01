@@ -1413,6 +1413,7 @@ class MigrationApp:
         self.cancel_button.disabled = False
         self.undo_button.disabled = True
         self.progress.visible = True
+        self.progress.value = None
         self.transfer_time_text.visible = False
         self.status_text.value = message
         self._log(message)
@@ -1437,6 +1438,7 @@ class MigrationApp:
                 self._transfer_progress,
                 self.cancel_event,
                 tracer=self.tracer,
+                status_callback=self._step_progress,
             )
             summary = engine.execute()
             summary["operacion"] = "backup"
@@ -1953,6 +1955,14 @@ class MigrationApp:
     def _transfer_progress(self, elapsed, estimate):
         self.page.run_task(self._update_transfer_progress, elapsed, estimate)
 
+    def _step_progress(self, message, value=None):
+        self.page.run_task(self._update_step_progress, message, value)
+
+    async def _update_step_progress(self, message, value):
+        self.status_text.value = str(message)
+        self.progress.value = value
+        self.page.update()
+
     async def _update_transfer_progress(self, elapsed, estimate):
         elapsed_text = self._format_duration(elapsed)
         if estimate is None:
@@ -2005,6 +2015,7 @@ class MigrationApp:
                 failure["accion_sugerida"] = (
                     failure.get("reintento") or issue["accion_sugerida"]
                 )
+        self.tracer.synchronize_summary(summary)
         try:
             self.tracer.write_diagnostics()
         except OSError as exc:

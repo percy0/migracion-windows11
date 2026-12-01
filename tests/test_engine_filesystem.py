@@ -748,6 +748,34 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertFalse(engine.failures)
             self.assertTrue(any(message.startswith("AVISO:") for message in messages))
 
+    def test_outlook_registry_access_denied_remains_a_blocking_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            engine = self._engine(
+                Path(temporary), profile, Path(temporary) / "output",
+            )
+            result = SimpleNamespace(
+                returncode=5,
+                stdout="",
+                stderr="ERROR: Access is denied.",
+            )
+            report = {
+                "perfiles_correo": {
+                    "outlook": [{"registro": r"Software\Microsoft\Office\16.0\Outlook\Profiles"}],
+                },
+            }
+
+            with patch("migration_app.engine.subprocess.run", return_value=result):
+                engine._copy_outlook(report)
+
+            self.assertEqual(len(engine.failures), 1)
+            self.assertIn("no se pudo consultar", engine.failures[0]["causa"].casefold())
+            self.assertEqual(
+                len([issue for issue in engine.tracer.issues() if issue["estado"] == "error"]),
+                1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
