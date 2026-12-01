@@ -115,7 +115,7 @@ def unlock_profile_folder(profile_path, log):
     targets.extend(
         (profile_path / name, True) for name in PROFILE_UNLOCK_FOLDERS
     )
-    username = os.environ.get("USERNAME", "").strip()
+    username = (os.environ.get("USERNAME") or "").strip()
     commands_succeeded = True
     for target, recursive in targets:
         if is_locked_system_file(target):
@@ -125,8 +125,10 @@ def unlock_profile_folder(profile_path, log):
         except FileNotFoundError:
             continue
         except PermissionError:
-            if target != profile_path:
-                continue
+            log(
+                "AVISO: acceso restringido al comprobar {}; se intentará actualizar "
+                "los permisos y se continuará con el resto del perfil.".format(target)
+            )
             attributes = 0
         except OSError as exc:
             log("AVISO: no se pudo comprobar la carpeta de usuario {}: {}".format(
@@ -142,6 +144,10 @@ def unlock_profile_folder(profile_path, log):
             except FileNotFoundError:
                 continue
             except PermissionError:
+                log(
+                    "AVISO: acceso restringido al inspeccionar {}; se continuará con el "
+                    "intento de desbloqueo y con el resto del perfil.".format(target)
+                )
                 details = None
             except OSError as exc:
                 log("AVISO: no se pudo comprobar la carpeta de usuario {}: {}".format(
@@ -338,7 +344,7 @@ def relaunch_as_admin():
             None, "runas", executable, params, cwd, 1,
         )
         return int(rc) > 32
-    except OSError:
+    except (AttributeError, OSError):
         return False
 
 
