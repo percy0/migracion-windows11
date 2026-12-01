@@ -142,20 +142,27 @@ class ExitConfirmationTests(unittest.TestCase):
     def test_confirming_exit_closes_the_window(self):
         closed = False
         dialog_popped = False
+        events = []
 
         async def close_window():
             nonlocal closed
+            events.append("close")
             closed = True
 
         def pop_dialog():
             nonlocal dialog_popped
             dialog_popped = True
 
+        def update_window(window):
+            events.append(("update", window))
+
         app = MigrationApp.__new__(MigrationApp)
         app._exit_confirmation_open = True
+        window = SimpleNamespace(prevent_close=True, close=close_window)
         app.page = SimpleNamespace(
             pop_dialog=pop_dialog,
-            window=SimpleNamespace(prevent_close=True, close=close_window),
+            update=update_window,
+            window=window,
         )
 
         asyncio.run(app._close_application(None))
@@ -164,3 +171,4 @@ class ExitConfirmationTests(unittest.TestCase):
         self.assertTrue(dialog_popped)
         self.assertFalse(app.page.window.prevent_close)
         self.assertTrue(closed)
+        self.assertEqual(events, [("update", window), "close"])

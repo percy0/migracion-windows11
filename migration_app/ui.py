@@ -55,10 +55,10 @@ class MigrationApp:
         self.page.theme = ft.Theme(color_scheme_seed=ft.Colors.INDIGO, use_material3=True)
         self.page.bgcolor = ft.Colors.GREY_50
         self.page.padding = 0
-        self.page.window.width = 1080
-        self.page.window.height = 860
+        self.page.window.width = 1000
+        self.page.window.height = 720
         self.page.window.min_width = 760
-        self.page.window.min_height = 680
+        self.page.window.min_height = 600
         self.page.window.prevent_close = True
         self.page.window.on_event = self._on_window_event
 
@@ -476,6 +476,15 @@ class MigrationApp:
             on_click=self._confirm_undo,
             visible=False,
         )
+        self.action_buttons = ft.Row(
+            controls=[
+                self.start_button,
+                self.cancel_button,
+                self.undo_button,
+            ],
+            alignment=ft.MainAxisAlignment.END,
+            wrap=True,
+        )
         self.log_list = ft.ListView(
             controls=[
                 ft.Text(
@@ -496,9 +505,6 @@ class MigrationApp:
                     ft.Row(
                         controls=[
                             self.status_text,
-                            self.start_button,
-                            self.cancel_button,
-                            self.undo_button,
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         wrap=True,
@@ -561,9 +567,10 @@ class MigrationApp:
                                 self.docking_card,
                                 self.intermediate_card,
                                 self.network_card,
-                                self.backup_options,
                                 self.browser_options_card,
+                                self.backup_options,
                                 self.restore_card,
+                                self.action_buttons,
                                 self.log_card,
                             ],
                             spacing=8,
@@ -1719,6 +1726,7 @@ class MigrationApp:
         self._exit_confirmation_open = False
         self.page.pop_dialog()
         self.page.window.prevent_close = False
+        self.page.update(self.page.window)
         await self.page.window.close()
 
     @staticmethod
