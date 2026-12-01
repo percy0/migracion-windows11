@@ -124,6 +124,33 @@ class StepTracerTests(unittest.TestCase):
             for event in events
         ))
 
+    def test_warning_summary_is_idempotent_clean_and_counted_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            tracer.record_issue(
+                "aviso",
+                "AVISO: ERROR: The system was unable to find the specified registry key or value.",
+                step="Consulta de Outlook",
+                path=r"HKU\Offline\Software\Microsoft\Office\16.0\Outlook\Profiles",
+            )
+            summary = {
+                "estado": "Completado",
+                "fallos": [],
+                "avisos": [
+                    "Aviso informativo: The system was unable to find the specified registry key or value.",
+                ],
+            }
+
+            tracer.synchronize_summary(summary)
+            tracer.synchronize_summary(summary)
+            document = tracer.write_diagnostics().read_text(encoding="utf-8")
+
+        self.assertEqual(len(summary["avisos"]), 1)
+        self.assertEqual(document.count("Avisos relevantes: 1"), 1)
+        self.assertNotIn("AVISO — Resumen del traspaso", document)
+        self.assertNotIn("ERROR:", document)
+        self.assertEqual(document.count("Causa probable:"), 1)
+
     def test_locked_file_diagnosis_suggests_apps_from_path(self):
         cases = (
             (r"C:\Users\Alice\AppData\Local\Google\Chrome\User Data\Default\History", "chrome.exe"),

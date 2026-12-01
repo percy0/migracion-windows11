@@ -12,6 +12,7 @@ from migration_app.reporting import (
     PASSWORD_NOTE,
     _credential_metadata,
     _credential_inventory_online,
+    _connected_storage_inventory,
     _offline_certificate_files,
     _powershell,
     _format_storage_size,
@@ -45,6 +46,28 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertEqual(_storage_text([]), "No detectado")
         self.assertEqual(_storage_text("  "), "No disponible")
         self.assertEqual(_format_storage_size({}), "No detectado")
+
+    def test_connected_storage_recalculates_used_bytes_from_total_and_free(self):
+        mocked_inventory = {
+            "volumenes": [{
+                "letra": "C:",
+                "total_bytes": 958956302336,
+                "libre_bytes": 833333399552,
+                "usado_bytes": {},
+            }],
+            "discos_fisicos": [],
+            "avisos": [],
+        }
+        with (
+            patch("migration_app.reporting.os.name", "nt"),
+            patch("migration_app.reporting._powershell_json", return_value=mocked_inventory),
+        ):
+            inventory = _connected_storage_inventory()
+
+        self.assertEqual(
+            inventory["volumenes"][0]["usado_bytes"],
+            125622902784,
+        )
 
     def test_writes_html_and_structured_text_without_changing_return_api(self):
         report = {
