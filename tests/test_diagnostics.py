@@ -7,7 +7,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from migration_app.engine import MigrationEngine, StepTracer
+from migration_app.engine import (
+    MigrationEngine,
+    StepTracer,
+    _is_reparse_point,
+    _registry_key_missing,
+)
 
 
 class StepTracerTests(unittest.TestCase):
@@ -35,7 +40,7 @@ class StepTracerTests(unittest.TestCase):
                     step="Copia de perfil",
                     path="D:\\Users\\Alice\\Documents",
                 )
-            diagnostics = tracer.write_diagnostics()
+                diagnostics = tracer.write_diagnostics()
             events = [
                 json.loads(line)
                 for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
@@ -72,6 +77,52 @@ class StepTracerTests(unittest.TestCase):
                 )
                 self.assertIn(expected.casefold(), result["causa_probable"].casefold())
                 self.assertTrue(result["accion_sugerida"])
+
+    def test_localized_missing_registry_key_is_not_a_real_failure(self):
+        result = SimpleNamespace(
+            returncode=1,
+            stderr="El sistema no ha podido encontrar la clave o el valor del Registro especificados.",
+            stdout="",
+        )
+
+        self.assertTrue(_registry_key_missing(result))
+
+    def test_permission_error_is_not_misclassified_as_reparse_point(self):
+        with patch("migration_app.engine.os.lstat", side_effect=PermissionError(5, "Access is denied")):
+            with self.assertRaises(PermissionError):
+                _is_reparse_point("D:\\Archivos de programa")
+
+    def test_summary_and_diagnostic_share_real_error_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            tracer.record_issue(
+                "error",
+                "reg.exe query: Access is denied",
+                step="Consulta de Outlook",
+                path=r"HKU\Offline\Software\Microsoft\Office\16.0\Outlook\Profiles",
+            )
+            summary = {
+                "estado": "Completado",
+                "fallos": [],
+                "avisos": [],
+            }
+
+            tracer.synchronize_summary(summary)
+            document = tracer.write_diagnostics().read_text(encoding="utf-8")
+            events = [
+                json.loads(line)
+                for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(summary["estado"], "Fallido")
+        self.assertEqual(len(summary["fallos"]), 1)
+        self.assertIn("Fallos detectados: 1", document)
+        self.assertNotIn("No se detectaron fallos.", document)
+        self.assertTrue(any(
+            event["operation"] == "diagnostic_summary"
+            and "Fallos detectados: 1" in event["detail"]
+            for event in events
+        ))
 
     def test_locked_file_diagnosis_suggests_apps_from_path(self):
         cases = (

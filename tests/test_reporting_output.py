@@ -14,6 +14,8 @@ from migration_app.reporting import (
     _credential_inventory_online,
     _offline_certificate_files,
     _powershell,
+    _format_storage_size,
+    _storage_text,
     _thunderbird_profiles,
     build_report,
     write_report,
@@ -38,6 +40,12 @@ class PowerShellEncodingTests(unittest.TestCase):
 
 
 class HumanReadableReportTests(unittest.TestCase):
+    def test_empty_storage_metadata_uses_readable_placeholders(self):
+        self.assertEqual(_storage_text({}), "No detectado")
+        self.assertEqual(_storage_text([]), "No detectado")
+        self.assertEqual(_storage_text("  "), "No disponible")
+        self.assertEqual(_format_storage_size({}), "No detectado")
+
     def test_writes_html_and_structured_text_without_changing_return_api(self):
         report = {
             "equipo": {
