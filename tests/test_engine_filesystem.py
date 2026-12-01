@@ -1,12 +1,15 @@
+import ctypes
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 
 from migration_app.engine import (
     MigrationEngine,
     is_locked_system_file,
+    relaunch_as_admin,
     unlock_profile_folder,
     valid_profile_path,
 )
@@ -15,6 +18,18 @@ from migration_app.reporting import (
     _offline_os_and_system,
     _thunderbird_profiles,
 )
+
+
+class AdminRelaunchTests(unittest.TestCase):
+    def test_relaunch_returns_false_if_windows_shell_api_is_unavailable(self):
+        shell32 = SimpleNamespace(
+            ShellExecuteW=Mock(side_effect=AttributeError("ShellExecuteW unavailable")),
+        )
+        with (
+            patch("migration_app.engine.is_admin", return_value=False),
+            patch.object(ctypes, "windll", SimpleNamespace(shell32=shell32), create=True),
+        ):
+            self.assertFalse(relaunch_as_admin())
 
 
 class LockedSystemFileTests(unittest.TestCase):
@@ -120,7 +135,10 @@ class LockedSystemFileTests(unittest.TestCase):
                 commands.append(command)
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-            with patch("migration_app.engine.subprocess.run", side_effect=successful_command):
+            with (
+                patch.dict(os.environ, {"USERNAME": "current-user"}),
+                patch("migration_app.engine.subprocess.run", side_effect=successful_command),
+            ):
                 self.assertTrue(unlock_profile_folder(profile, lambda _message: None))
 
             targets = {
@@ -134,6 +152,52 @@ class LockedSystemFileTests(unittest.TestCase):
             )
             self.assertIn("*S-1-5-32-544:RX", root_acl)
             self.assertNotIn("/T", root_acl)
+            self.assertTrue(any(
+                command[0] == "icacls.exe"
+                and command[1] == str(profile)
+                and "current-user:RX" in command
+                for command in commands
+            ))
+
+    def test_unlock_warns_on_restricted_known_folder_and_continues(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "D" / "Users" / "Alice"
+            documents = profile / "Documents"
+            documents.mkdir(parents=True)
+            log_messages = []
+            commands = []
+            real_lstat = os.lstat
+            real_stat = Path.stat
+
+            def deny_documents_lstat(path):
+                if Path(path) == documents:
+                    raise PermissionError(5, "Access is denied", str(path))
+                return real_lstat(path)
+
+            def deny_documents_stat(path, *args, **kwargs):
+                if path == documents:
+                    raise PermissionError(5, "Access is denied", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            def successful_command(command, **_kwargs):
+                commands.append(command)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with (
+                patch("migration_app.engine.os.lstat", side_effect=deny_documents_lstat),
+                patch.object(Path, "stat", deny_documents_stat),
+                patch("migration_app.engine.subprocess.run", side_effect=successful_command),
+            ):
+                self.assertTrue(unlock_profile_folder(profile, log_messages.append))
+
+            self.assertTrue(any(
+                "Documents" in message and "AVISO:" in message
+                for message in log_messages
+            ))
+            self.assertTrue(any(
+                str(documents) in command
+                for command in commands
+            ))
 
 
 class OfflineInventoryPermissionTests(unittest.TestCase):
