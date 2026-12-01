@@ -1,6 +1,7 @@
 """Interfaz moderna de escritorio con Flet."""
 
 import asyncio
+import copy
 import json
 import os
 import platform
@@ -356,8 +357,8 @@ class MigrationApp:
             expand=True,
         )
         self.pfx_note = ft.Text(
-            "Chrome/Edge/Brave: use CSV o sincronización para las contraseñas. Firefox copia "
-            "logins.json y key4.db cifrados, sin descifrarlos.",
+            "Chrome/Edge/Brave: se omiten Login Data, Cookies y cachés; use CSV o sincronización. "
+            "Firefox: se omiten logins.json y key4.db; use Firefox Sync o gestione las claves manualmente.",
             size=12,
             color=ft.Colors.BLUE_GREY_600,
         )
@@ -1250,7 +1251,7 @@ class MigrationApp:
         else:
             self._start_backup()
 
-    def _start_backup(self):
+    def _start_backup(self, previous_summary=None):
         validation_token = self.tracer.begin_step(
             "Validación de parámetros de extracción",
             operation="_start_backup",
@@ -1348,7 +1349,7 @@ class MigrationApp:
         )
         self._begin("Generando informe y copiando datos…")
         self._active_operation = "backup"
-        self.page.run_thread(self._backup_worker, *params)
+        self.page.run_thread(self._backup_worker, *params, previous_summary)
 
     def _start_restore(self):
         validation_token = self.tracer.begin_step(
@@ -1419,8 +1420,9 @@ class MigrationApp:
 
     def _backup_worker(
         self, source_root, profile_path, profile_name, destination,
-        offline, blocks, cert_password, open_password_manager,
+        offline, blocks, cert_password, open_password_manager, previous_summary=None,
     ):
+        engine = None
         try:
             engine = MigrationEngine(
                 source_root,
@@ -1463,8 +1465,83 @@ class MigrationApp:
                 self._log(
                     "AVISO: no se pudo guardar el diagnóstico: {}".format(diagnostic_error)
                 )
+        if previous_summary is not None:
+            summary = self._merge_retry_summary(previous_summary, summary)
+            if engine is not None and engine.tracer.report_dir is not None:
+                try:
+                    engine._write_summary(summary, engine.tracer.report_dir)
+                except OSError as exc:
+                    self._log("AVISO: no se pudo actualizar el resumen del reintento: " + str(exc))
         summary.update(self.tracer.output_paths())
         self._finish(summary)
+
+    @staticmethod
+    def _merge_retry_summary(previous_summary, current_summary):
+        previous_blocks = copy.deepcopy(previous_summary.get("bloques", []))
+        current_blocks = copy.deepcopy(current_summary.get("bloques", []))
+        retry_keys = {
+            block.get("clave")
+            for block in previous_blocks
+            if block.get("estado") == "Fallido" and block.get("clave")
+        }
+        current_by_identity = {
+            block.get("clave") or "label:" + block.get("bloque", ""): block
+            for block in current_blocks
+        }
+        merged_blocks = []
+        seen = set()
+        for previous in previous_blocks:
+            identity = previous.get("clave") or "label:" + previous.get("bloque", "")
+            current = current_by_identity.get(identity)
+            if previous.get("clave") in retry_keys or previous.get("estado") == "Fallido":
+                merged = current or previous
+            elif previous.get("estado") in {"Completado", "Completado con avisos", "Omitido"}:
+                merged = previous
+            else:
+                merged = current or previous
+            merged_blocks.append(merged)
+            seen.add(identity)
+        for current in current_blocks:
+            identity = current.get("clave") or "label:" + current.get("bloque", "")
+            if identity not in seen:
+                merged_blocks.append(current)
+                seen.add(identity)
+
+        current_block_states = {
+            block.get("bloque"): block.get("estado") for block in current_blocks
+        }
+        current_failures = copy.deepcopy(current_summary.get("fallos", []))
+        current_failure_names = {failure.get("bloque") for failure in current_failures}
+        merged_failures = [
+            failure for failure in copy.deepcopy(previous_summary.get("fallos", []))
+            if current_block_states.get(failure.get("bloque")) in (
+                None, "Fallido", "Cancelado", "Omitido",
+            )
+            and failure.get("bloque") not in current_failure_names
+        ]
+        merged_failures.extend(current_failures)
+
+        merged = copy.deepcopy(current_summary)
+        merged["bloques"] = merged_blocks
+        merged["fallos"] = merged_failures
+        merged["avisos"] = list(dict.fromkeys(
+            previous_summary.get("avisos", []) + current_summary.get("avisos", [])
+        ))
+        if merged_failures:
+            merged["estado"] = "Fallido"
+            failed_names = sorted({
+                failure.get("bloque", "bloque sin nombre")
+                for failure in merged_failures
+            })
+            merged["recomendacion_general"] = (
+                "Quedan bloques fallidos: {}. Reintente únicamente esos bloques y "
+                "conserve los archivos ya copiados.".format(", ".join(failed_names))
+            )
+        elif any(block.get("estado") == "Cancelado" for block in merged_blocks):
+            merged["estado"] = "Cancelado"
+        else:
+            merged["estado"] = "Completado"
+        return merged
 
     def _restore_worker(
         self, package: Path, target_profile: Path,
@@ -1472,6 +1549,9 @@ class MigrationApp:
     ):
         start = time.monotonic()
         runtime_script = None
+        runtime_directory = None
+        process = None
+        process_cleanup_warnings = []
         try:
             self._log(
                 "Se abrirá PowerShell para el avance, las solicitudes de certificados y "
@@ -1614,11 +1694,43 @@ class MigrationApp:
                 "Cierre aplicaciones que bloqueen archivos y vuelva a iniciar la restauración.",
             )
         finally:
+            if process is not None:
+                if process.poll() is None:
+                    self.cancel_event.set()
+                    if runtime_directory is not None:
+                        try:
+                            (runtime_directory / "cancel.requested").touch(exist_ok=True)
+                        except OSError as exc:
+                            process_cleanup_warnings.append(
+                                "No se pudo solicitar la cancelación cooperativa de PowerShell: {}"
+                                .format(exc)
+                            )
+                try:
+                    process.wait()
+                except OSError as exc:
+                    process_cleanup_warnings.append(
+                        "No se pudo esperar la finalización de PowerShell: {}".format(exc)
+                    )
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                        except OSError as terminate_error:
+                            process_cleanup_warnings.append(
+                                "No se pudo terminar PowerShell tras el error de espera: {}"
+                                .format(terminate_error)
+                            )
             if runtime_script and runtime_script.exists():
                 try:
                     runtime_script.unlink()
                 except OSError as exc:
                     self._log("No se pudo retirar el script temporal de restauración: " + str(exc))
+        if process_cleanup_warnings:
+            summary.setdefault("avisos", []).extend(process_cleanup_warnings)
         self._finish(summary)
 
     def _confirm_undo_from_summary(self, _event, profile):
@@ -2124,7 +2236,7 @@ class MigrationApp:
         }
         for key, checkbox in self.block_checks.items():
             checkbox.value = key in failed_keys
-        self._start_backup()
+        self._start_backup(previous_summary=summary)
 
     def _show_error(self, message):
         issue = self.tracer.record_issue(

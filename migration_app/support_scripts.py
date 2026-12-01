@@ -5,6 +5,39 @@ import re
 from pathlib import Path
 
 
+CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
+FIREFOX_PROFILE_FILES = frozenset({
+    "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
+})
+FIREFOX_CACHE_DIRECTORIES = frozenset({
+    "cache", "cache2", "offlinecache", "startupcache", "crashes", "thumbnails",
+    "shadercache", "shader-cache",
+})
+CHROMIUM_CACHE_DIRECTORIES = frozenset({
+    "cache", "code cache", "gpu cache", "shadercache", "grshadercache",
+    "dawncache", "crashpad", "cachestorage",
+})
+
+
+def _is_supported_browser_package_file(browser, relative_path):
+    parts = tuple(part.casefold() for part in relative_path.parts)
+    if browser in {"Chrome", "Edge", "Brave"}:
+        return (
+            len(parts) == 2
+            and parts[-1] in {name.casefold() for name in CHROMIUM_PROFILE_FILES}
+            and not any(part in CHROMIUM_CACHE_DIRECTORIES for part in parts[:-1])
+        )
+    if browser != "Firefox":
+        return False
+    if len(parts) == 1:
+        return parts[0] == "profiles.ini"
+    return (
+        len(parts) >= 2
+        and parts[-1] in FIREFOX_PROFILE_FILES
+        and not any(part in FIREFOX_CACHE_DIRECTORIES for part in parts[:-1])
+    )
+
+
 RESTORE_PS = r'''param(
   [string]$TargetProfile = $env:USERPROFILE,
   [string]$TransactionId = '',
@@ -265,6 +298,24 @@ try {
   if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
   exit 1
 }
+$credentialInventory = $config.credenciales_windows
+if ($null -eq $credentialInventory) {
+  Write-Host 'Este paquete no incluye inventario de Credential Manager.'
+} elseif ($credentialInventory.estado -eq 'Consultado') {
+  $savedCredentials = @($credentialInventory.elementos)
+  if ($savedCredentials.Count -eq 0) {
+    Write-Host 'Credential Manager: no se detectaron credenciales guardadas en el usuario de origen.'
+  } else {
+    Write-Host 'Destinos con credenciales guardadas en el usuario de origen (sin contraseñas):'
+    foreach ($credential in $savedCredentials) {
+      $credentialUser = if ($credential.usuario) { $credential.usuario } else { '(no indicado)' }
+      Write-Host " - $($credential.destino) | Tipo: $($credential.tipo) | Usuario: $credentialUser"
+    }
+    Write-Host 'Revise estos destinos y vuelva a autenticarse en Windows 11; las contraseñas no se transfieren.'
+  }
+} else {
+  Write-Host "Inventario de Credential Manager: $($credentialInventory.nota)"
+}
 Write-Host "Restaurando datos en $TargetProfile (Modo duplicados: $script:ConflictMode)"
 $lockedApps = @(Get-Process -Name chrome, msedge, brave, firefox, outlook, thunderbird, winword, excel, powerpnt -ErrorAction SilentlyContinue)
 if ($lockedApps.Count -gt 0) {
@@ -348,20 +399,60 @@ if ($config.navegadores) {
   $browserEntries = @($config.navegadores.PSObject.Properties)
 }
 $browserDataConfigured = $browserMarkers.Count -gt 0 -or $browserEntries.Count -gt 0
+if ($browserDataConfigured) {
+  Write-Host 'Chrome, Edge y Brave: se restauran marcadores, historial, favicons, Web Data y Preferences; se excluyen Login Data (-wal/-journal), Cookies y cachés.'
+  Write-Host 'Firefox: se restauran profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; se excluyen logins.json, key4.db y cachés.'
+  Write-Host 'Las contraseñas Chromium requieren exportación CSV o sincronización; para Firefox, use Firefox Sync o gestione las claves manualmente.'
+}
 $browserProcesses = @()
 if ($browserDataConfigured) {
   $browserProcesses = @(Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue)
 }
+$chromiumProfileFiles = @('Bookmarks', 'History', 'Favicons', 'Web Data', 'Preferences')
+$firefoxProfileFiles = @('places.sqlite', 'favicons.sqlite', 'formhistory.sqlite', 'prefs.js')
+$browserAllowedFiles = @{
+  Chrome = $chromiumProfileFiles
+  Edge = $chromiumProfileFiles
+  Brave = $chromiumProfileFiles
+  Firefox = @('profiles.ini') + $firefoxProfileFiles
+}
+$browserCacheDirectories = @(
+  'Cache', 'Cache2', 'OfflineCache', 'StartupCache', 'Crashes', 'Thumbnails',
+  'ShaderCache', 'Shader-Cache', 'Code Cache', 'GPUCache', 'GrShaderCache',
+  'DawnCache', 'Crashpad', 'CacheStorage'
+)
 $restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $restoreBrowserProfiles = $true
 if ($browserProcesses.Count -gt 0) {
   $runningNames = ($browserProcesses | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
-  Add-RestoreWarning "Cierra los navegadores abiertos ($runningNames) y vuelve a ejecutar para restaurar sus perfiles. Se omiten los datos de navegadores."
+  Add-RestoreWarning "Cierra los navegadores abiertos ($runningNames) y vuelve a ejecutar. No se escribirán archivos de perfil de navegador en esta ejecución."
   $restoreBrowserProfiles = $false
 }
 if ($restoreBrowserProfiles) {
   foreach ($item in $browserMarkers) {
     if (Test-RestoreCancellation) { break }
+    $markerSourceName = [IO.Path]::GetFileName([string]$item.origen)
+    $markerRelativePath = [string]$item.destino_relativo
+    $markerParts = @($markerRelativePath -split '[\\/]')
+    $markerTargetName = [IO.Path]::GetFileName($markerRelativePath)
+    $safeMarkerNames = $chromiumProfileFiles + $firefoxProfileFiles + @('profiles.ini')
+    $safeMarker = (
+      $safeMarkerNames -contains $markerSourceName -and
+      $safeMarkerNames -contains $markerTargetName -and
+      $markerSourceName -ieq $markerTargetName
+    )
+    if ($safeMarker -and $markerParts.Count -gt 1) {
+      foreach ($part in $markerParts[0..($markerParts.Count - 2)]) {
+        if ($browserCacheDirectories -contains $part) {
+          $safeMarker = $false
+          break
+        }
+      }
+    }
+    if (-not $safeMarker) {
+      Add-RestoreWarning "Se omitió un marcador de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
+      continue
+    }
     $source = Join-Path $root $item.origen
     $base = if ($item.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
     $target = Join-Path $base $item.destino_relativo
@@ -380,10 +471,46 @@ if ($restoreBrowserProfiles) {
   }
   foreach ($browserEntry in $browserEntries) {
     $browser = $browserEntry.Value
+    $browserName = [string]$browserEntry.Name
+    if (-not $browserAllowedFiles.ContainsKey($browserName)) {
+      Add-RestoreWarning "Se omitió el navegador no reconocido en el paquete: $browserName"
+      continue
+    }
     $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
     $targetRoot = Join-Path $base $browser.destino_raiz
     foreach ($item in $browser.archivos) {
       if (Test-RestoreCancellation) { break }
+      $relativePath = [string]$item.destino_relativo
+      $relativeParts = @($relativePath -split '[\\/]')
+      $fileName = [IO.Path]::GetFileName($relativePath)
+      $sourceName = [IO.Path]::GetFileName([string]$item.origen)
+      $allowedPath = $false
+      if ($browserName -eq 'Firefox') {
+        $allowedPath = (
+          $sourceName -ieq $fileName -and (
+            ($fileName -ieq 'profiles.ini' -and $relativeParts.Count -eq 1) -or
+            ($firefoxProfileFiles -contains $fileName -and $relativeParts.Count -ge 2)
+          )
+        )
+      } else {
+        $allowedPath = (
+          $sourceName -ieq $fileName -and
+          $browserAllowedFiles[$browserName] -contains $fileName -and
+          $relativeParts.Count -eq 2
+        )
+      }
+      if ($allowedPath -and $relativeParts.Count -gt 1) {
+        foreach ($part in $relativeParts[0..($relativeParts.Count - 2)]) {
+          if ($browserCacheDirectories -contains $part) {
+            $allowedPath = $false
+            break
+          }
+        }
+      }
+      if (-not $allowedPath) {
+        Add-RestoreWarning "Se omitió un archivo de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
+        continue
+      }
       $source = Join-Path $root $item.origen
       if (Test-Path -LiteralPath $source -PathType Leaf) {
         $target = Join-Path $targetRoot $item.destino_relativo
@@ -568,7 +695,7 @@ foreach ($reg in $config.registros_outlook) {
 if ($registryHiveToUnload) {
   & reg.exe unload $registryHiveToUnload | Out-Null
   if ($LASTEXITCODE -ne 0) {
-    Add-RestoreWarning "No se pudo descargar el registro temporal del usuario seleccionado."
+    Add-RestoreWarning "No se pudo descargar la clave $registryHiveToUnload (código $LASTEXITCODE). Si sigue montada, ejecute manualmente: reg.exe unload $registryHiveToUnload"
   }
 }
 foreach ($item in $config.archivos_outlook) {
@@ -648,6 +775,26 @@ if ($script:WarningCount -gt 0) { exit 1 } else { exit 0 }
 
 NETWORK_PS = r'''$ErrorActionPreference = 'Continue'
 $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'red_config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$credentialInventory = $config.credenciales_windows
+if ($null -eq $credentialInventory) {
+  Write-Host 'Este paquete no incluye inventario de Credential Manager.'
+} elseif ($credentialInventory.estado -eq 'Consultado') {
+  $savedCredentials = @($credentialInventory.elementos)
+  if ($savedCredentials.Count -eq 0) {
+    Write-Host 'Credential Manager: no se detectaron credenciales guardadas en el usuario de origen.'
+  } else {
+    Write-Host 'Destinos con credenciales guardadas en el usuario de origen (sin contraseñas):'
+    foreach ($credential in $savedCredentials) {
+      $credentialUser = if ($credential.usuario) { $credential.usuario } else { '(no indicado)' }
+      Write-Host " - $($credential.destino) | Tipo: $($credential.tipo) | Usuario: $credentialUser"
+    }
+    Write-Host 'Revise estos destinos y vuelva a autenticarse en Windows 11; las contraseñas no se transfieren.'
+    Write-Host 'Los destinos anteriores son los nombres exactos registrados por Windows.'
+    Write-Host 'Compare cada destino con las unidades mapeadas y los recursos compartidos del informe; vuelva a autenticarse en los que utilice.'
+  }
+} else {
+  Write-Host "Inventario de Credential Manager: $($credentialInventory.nota)"
+}
 foreach ($item in $config.unidades) {
   if ($item.letra -match '^[A-Za-z]:$' -and $item.ruta_unc -like '\\*') {
     & net.exe use $item.letra $item.ruta_unc '/persistent:yes'
@@ -818,18 +965,17 @@ def create_support_scripts(destination, report, profile_name):
             browser_dir = browser_root / browser
             if not browser_dir.exists():
                 continue
-            files = [
-                {
+            files = []
+            for item in browser_dir.rglob("*"):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                relative_path = item.relative_to(browser_dir)
+                if not _is_supported_browser_package_file(browser, relative_path):
+                    continue
+                files.append({
                     "origen": str(item.relative_to(destination)),
-                    "destino_relativo": str(item.relative_to(browser_dir)),
-                }
-                for item in browser_dir.rglob("*")
-                if item.is_file()
-                and (
-                    browser == "Firefox"
-                    or not item.name.casefold().startswith(("login data", "cookies"))
-                )
-            ]
+                    "destino_relativo": str(relative_path),
+                })
             if files:
                 browser_data[browser] = {
                     "base": base,
@@ -853,6 +999,7 @@ def create_support_scripts(destination, report, profile_name):
         "archivos_outlook": outlook_data,
         "registros_outlook": outlook_exports,
         "certificados_pfx": certs,
+        "credenciales_windows": report.get("credenciales_windows", {}),
     }
     (scripts_dir / "restauracion_config.json").write_text(
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -866,6 +1013,7 @@ def create_support_scripts(destination, report, profile_name):
     network = {
         "unidades": report.get("red", {}).get("unidades_mapeadas", []),
         "recursos_compartidos": report.get("recursos_compartidos", []),
+        "credenciales_windows": report.get("credenciales_windows", {}),
     }
     (scripts_dir / "red_config.json").write_text(
         json.dumps(network, ensure_ascii=False, indent=2), encoding="utf-8"

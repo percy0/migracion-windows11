@@ -1,6 +1,8 @@
 """Equipo y perfil de origen: inventario no secreto en formato JSON."""
 
+import base64
 import configparser
+import ctypes
 import html
 import json
 import os
@@ -9,6 +11,7 @@ import re
 import stat
 import subprocess
 import winreg
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
@@ -27,15 +30,17 @@ def _windows_long_path(path, force=False):
 
 PASSWORD_NOTE = (
     "Chrome, Edge y Brave: no se copian Login Data ni Cookies porque su protección "
-    "DPAPI está ligada al equipo de origen. Para migrar esas contraseñas, use la "
-    "sincronización o exportación CSV oficial desde el navegador de origen y proteja "
-    "el archivo exportado. Firefox: se copian logins.json y key4.db como archivos "
-    "cifrados del perfil, sin descifrarlos; su disponibilidad puede depender de la "
-    "contraseña primaria de Firefox. No se inspecciona el SAM ni se migran tokens."
+    "DPAPI está ligada al equipo de origen; también se excluyen variantes -wal/-journal "
+    "y cachés. Para migrar contraseñas Chromium, use la sincronización o exportación CSV "
+    "oficial desde el navegador de origen y proteja el archivo exportado. Firefox: no se "
+    "copian logins.json ni key4.db porque las claves no se pueden descifrar fiablemente "
+    "en otro equipo/perfil; use Firefox Sync o gestione las claves manualmente. "
+    "No se inspecciona el SAM ni se migran tokens."
 )
 NO_AUTOMATIZADO_ALTERNATIVAS = (
     "Contraseñas de Chrome, Edge y Brave: DPAPI las vincula al equipo de origen. "
-    "Expórtelas e impórtelas mediante el CSV oficial del navegador o use sincronización.",
+    "Expórtelas e impórtelas mediante el CSV oficial del navegador o use sincronización. "
+    "Firefox: logins.json y key4.db se excluyen; use Firefox Sync o gestione las claves manualmente.",
     "Contraseñas y tokens de correo, y rutas MAPI binarias de Outlook: pueden requerir "
     "autenticación de nuevo. Si cambia el nombre de usuario o la ruta, reasigne los archivos "
     ".pst en Outlook > Archivos de datos.",
@@ -50,12 +55,45 @@ NO_AUTOMATIZADO_ALTERNATIVAS = (
     r"Descubrimiento de red con net view: firewall o permisos pueden impedir listar recursos. "
     r"Escriba directamente la ruta UNC, por ejemplo \\equipo\recurso.",
 )
+_CREDENTIAL_TYPE_NAMES = {
+    1: "Genérica",
+    2: "Contraseña de dominio",
+    3: "Certificado de dominio",
+    4: "Contraseña visible de dominio",
+    5: "Certificado genérico",
+    6: "Dominio extendido",
+}
+CRED_ENUMERATE_ALL_CREDENTIALS = 0x1
+
+
+def _credential_metadata(credential):
+    return {
+        "destino": str(credential.TargetName or ""),
+        "tipo": _CREDENTIAL_TYPE_NAMES.get(
+            int(credential.Type), "Desconocido",
+        ),
+        "tipo_id": int(credential.Type),
+        "usuario": str(credential.UserName or ""),
+    }
 
 
 def _powershell(script, timeout=45):
     executable = "powershell.exe"
+    script = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        + script
+    )
+    encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     completed = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        [
+            executable,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded_script,
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -279,14 +317,23 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                               (result.stderr.strip() or result.stdout.strip()))
             else:
                 mounts[name] = mount
-        software_root = (
-            winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, mounts["software"])
-            if "software" in mounts else None
-        )
-        system_root = (
-            winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, mounts["system"])
-            if "system" in mounts else None
-        )
+        handle_stack = ExitStack()
+        software_root = None
+        system_root = None
+        try:
+            if "software" in mounts:
+                software_root = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE, mounts["software"],
+                )
+                handle_stack.callback(software_root.Close)
+            if "system" in mounts:
+                system_root = winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE, mounts["system"],
+                )
+                handle_stack.callback(system_root.Close)
+        except OSError:
+            handle_stack.close()
+            raise
         try:
             if software_root is not None:
                 try:
@@ -483,10 +530,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                     except OSError:
                         pass
         finally:
-            if software_root is not None:
-                software_root.Close()
-            if system_root is not None:
-                system_root.Close()
+            handle_stack.close()
         if errors:
             output["limitaciones"] = errors
         return output
@@ -505,7 +549,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                     result = tracer.run_subprocess(
                         command,
                         "Descarga de hive del sistema",
-                        path=mount,
+                        path="HKLM\\" + mount,
                         nonzero_status="aviso",
                         capture_output=True,
                         text=True,
@@ -519,14 +563,29 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
             except OSError as exc:
+                detail = (
+                    "No se pudo descargar HKLM\\{}; si sigue montado, ejecute "
+                    "`reg unload HKLM\\{}` manualmente: {}".format(mount, mount, exc)
+                )
+                errors.append(detail)
+                output.setdefault("limitaciones", errors)
                 if log:
-                    log("AVISO: no se pudo descargar el hive offline {}: {}".format(
-                        mount, exc,
-                    ))
+                    log("AVISO: " + detail)
                 continue
-            if result.returncode and log:
-                log("AVISO: no se pudo descargar el hive offline " + mount + ": " +
-                    (result.stderr.strip() or result.stdout.strip()))
+            if result.returncode:
+                reason = result.stderr.strip() or result.stdout.strip() or (
+                    "reg unload devolvió código {}.".format(result.returncode)
+                )
+                detail = (
+                    "No se pudo descargar HKLM\\{}; si sigue montado, ejecute "
+                    "`reg unload HKLM\\{}` manualmente. Detalle: {}".format(
+                        mount, mount, reason,
+                    )
+                )
+                errors.append(detail)
+                output.setdefault("limitaciones", errors)
+                if log:
+                    log("AVISO: " + detail)
 
 
 def _thunderbird_profiles(profile_path, warnings=None):
@@ -684,8 +743,23 @@ $shares = @()
 try { $shares = @(Get-SmbShare -ErrorAction Stop | Where-Object { -not $_.Special } | ForEach-Object { [pscustomobject]@{nombre=$_.Name; ruta=$_.Path; descripcion=$_.Description} }) }
 catch { try { $shares = @(Get-WmiObject Win32_Share -ErrorAction Stop | Where-Object { $_.Type -eq 0 } | ForEach-Object { [pscustomobject]@{nombre=$_.Name; ruta=$_.Path; descripcion=$_.Description} }) } catch {} }
 $printers = @()
-try { $printers = @(Get-CimInstance Win32_Printer -ErrorAction Stop | ForEach-Object { [pscustomobject]@{nombre=$_.Name; predeterminada=[bool]$_.Default; compartida=[bool]$_.Shared; puerto=$_.PortName} }) }
-catch { try { $printers = @(Get-WmiObject Win32_Printer -ErrorAction Stop | ForEach-Object { [pscustomobject]@{nombre=$_.Name; predeterminada=[bool]$_.Default; compartida=[bool]$_.Shared; puerto=$_.PortName} }) } catch {} }
+try {
+  $printers = @(Get-CimInstance Win32_Printer -ErrorAction Stop | ForEach-Object {
+    $port = [string]$_.PortName
+    $connection = if ($_.Network -or $port.StartsWith('\\') -or $port -match '^WSD-') { 'Red' }
+      elseif ($port -match 'USB') { 'USB' } else { 'Local/puerto' }
+    [pscustomobject]@{nombre=$_.Name; predeterminada=[bool]$_.Default; compartida=[bool]$_.Shared; puerto=$port; tipo_conexion=$connection}
+  })
+} catch {
+  try {
+    $printers = @(Get-WmiObject Win32_Printer -ErrorAction Stop | ForEach-Object {
+      $port = [string]$_.PortName
+      $connection = if ($_.Network -or $port.StartsWith('\\') -or $port -match '^WSD-') { 'Red' }
+        elseif ($port -match 'USB') { 'USB' } else { 'Local/puerto' }
+      [pscustomobject]@{nombre=$_.Name; predeterminada=[bool]$_.Default; compartida=[bool]$_.Shared; puerto=$port; tipo_conexion=$connection}
+    })
+  } catch {}
+}
 $software = @()
 foreach ($root in @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')) {
   try { $software += @(Get-ItemProperty $root -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and $_.Publisher -notmatch 'Microsoft' } | ForEach-Object { [pscustomobject]@{nombre=$_.DisplayName; editor=$_.Publisher; version=$_.DisplayVersion; ruta=$_.InstallLocation} }) } catch {}
@@ -693,6 +767,284 @@ foreach ($root in @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*
 $result = [pscustomobject]@{ adaptadores=$adapters; unidades_red=$mapped; carpetas_compartidas=$shares; impresoras=$printers; programas_no_microsoft=$software }
 """
     return _powershell_json(script)
+
+
+def _connected_storage_inventory():
+    if os.name != "nt":
+        return {
+            "volumenes": [],
+            "discos_fisicos": [],
+            "avisos": ["El inventario detallado de discos solo está disponible en Windows."],
+        }
+
+    script = r"""
+$warnings = @()
+$physicalDisks = @()
+$partitions = @()
+$usbLetters = @()
+try {
+  $diskRows = @(Get-Disk -ErrorAction Stop)
+  $partitions = @(Get-Partition -ErrorAction Stop)
+  foreach ($disk in $diskRows) {
+    $diskPartitions = @($partitions | Where-Object { $_.DiskNumber -eq $disk.Number } | ForEach-Object {
+      $letter = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { '' }
+      $accessPaths = @($_.AccessPaths | Where-Object { $_ })
+      $partitionSize = if ($null -ne $_.Size) { [long]$_.Size } else { $null }
+      if (-not $letter -and $accessPaths.Count -eq 0) {
+        $warnings += "La partición $($_.PartitionNumber) del disco $($disk.Number) no tiene letra ni punto de acceso."
+      }
+      [pscustomobject]@{
+        numero = [int]$_.PartitionNumber
+        letra = $letter
+        'tamaño_bytes' = $partitionSize
+        tipo = [string]$_.Type
+        puntos_acceso = $accessPaths
+      }
+    })
+    if ($diskPartitions.Count -eq 0) {
+      $warnings += "El disco $($disk.Number) no tiene particiones detectables ni letras asociadas."
+    }
+    $letters = @($diskPartitions | Where-Object { $_.letra } | ForEach-Object { $_.letra })
+    if ([string]$disk.BusType -eq 'USB') { $usbLetters += $letters }
+    $diskSize = if ($null -ne $disk.Size) { [long]$disk.Size } else { $null }
+    $physicalDisks += [pscustomobject]@{
+      numero = [int]$disk.Number
+      modelo = [string]$disk.FriendlyName
+      tipo_interfaz = [string]$disk.BusType
+      'tamaño_bytes' = $diskSize
+      estado = (@($disk.OperationalStatus) -join ', ')
+      salud = [string]$disk.HealthStatus
+      letras = $letters
+      particiones = $diskPartitions
+    }
+  }
+} catch {
+  $warnings += "No se pudieron consultar discos y particiones con Get-Disk/Get-Partition: $($_.Exception.Message)"
+  try {
+    $physicalDisks = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop | ForEach-Object {
+      $size = if ($null -ne $_.Size) { [long]$_.Size } else { $null }
+      [pscustomobject]@{
+        numero = [int]$_.Index
+        modelo = [string]$_.Model
+        tipo_interfaz = [string]$_.InterfaceType
+        'tamaño_bytes' = $size
+        estado = [string]$_.Status
+        salud = 'No disponible'
+        letras = @()
+        particiones = @()
+      }
+    })
+    if ($physicalDisks.Count -gt 0) {
+      $warnings += 'Se consultaron los discos físicos mediante CIM, pero no se pudieron asociar sus particiones y letras.'
+    }
+  } catch {
+    $physicalDisks = @()
+    $warnings += "No se pudieron consultar discos físicos mediante CIM: $($_.Exception.Message)"
+  }
+}
+if ($physicalDisks.Count -eq 0) {
+  $warnings += 'No se detectaron discos físicos consultables.'
+}
+
+$volumes = @()
+$logicalRows = @()
+try {
+  $logicalRows = @(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop)
+} catch {
+  try {
+    $logicalRows = @(Get-WmiObject Win32_LogicalDisk -ErrorAction Stop)
+  } catch {
+    $warnings += "No se pudieron consultar volúmenes con letra: $($_.Exception.Message)"
+  }
+}
+foreach ($volume in $logicalRows) {
+  $letter = [string]$volume.DeviceID
+  $driveType = switch ([int]$volume.DriveType) {
+    2 { 'Extraíble/USB'; break }
+    3 { if ($usbLetters -contains $letter) { 'Extraíble/USB' } else { 'Fijo' }; break }
+    4 { 'Red'; break }
+    5 { 'Óptico'; break }
+    6 { 'RAM'; break }
+    default { 'Desconocido' }
+  }
+  $rootPath = "$letter\"
+  $isAccessible = $driveType -eq 'Red' -and $null -ne $volume.Size
+  if ($driveType -ne 'Red') {
+    try { $isAccessible = Test-Path -LiteralPath $rootPath -PathType Container -ErrorAction Stop }
+    catch { $warnings += "No se pudo comprobar el acceso a ${letter}: $($_.Exception.Message)" }
+  }
+  $profiles = @()
+  if ($isAccessible -and $driveType -ne 'Red') {
+    foreach ($folder in @('Users', 'Usuarios')) {
+      try {
+        if (Test-Path -LiteralPath (Join-Path $rootPath $folder) -PathType Container -ErrorAction Stop) {
+          $profiles += $folder
+        }
+      } catch {}
+    }
+  }
+  $total = if ($null -ne $volume.Size) { [long]$volume.Size } else { $null }
+  $free = if ($null -ne $volume.FreeSpace) { [long]$volume.FreeSpace } else { $null }
+  $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max(0, $total - $free) } else { $null }
+  $state = if ($isAccessible) { 'Accesible' } else { 'No accesible' }
+  if (-not $isAccessible) { $warnings += "El volumen $letter aparece conectado, pero no se pudo acceder a su raíz." }
+  if ($null -eq $total -or $null -eq $free) {
+    $warnings += "No se pudo consultar el espacio total/libre del volumen $letter."
+  }
+  $volumes += [pscustomobject]@{
+    letra = $letter
+    etiqueta = [string]$volume.VolumeName
+    sistema_archivos = [string]$volume.FileSystem
+    tipo = $driveType
+    perfiles_windows = $profiles
+    total_bytes = $total
+    libre_bytes = $free
+    usado_bytes = $used
+    puntos_acceso = @($rootPath)
+    estado = $state
+  }
+}
+
+try {
+  $volumeRows = @(Get-Volume -ErrorAction Stop)
+  foreach ($volume in $volumeRows) {
+    if ($volume.DriveLetter) { continue }
+    $volumePath = [string]$volume.Path
+    $matchedPartitions = @($partitions | Where-Object {
+      $volumePath -and @($_.AccessPaths) -contains $volumePath
+    })
+    $accessPaths = @($matchedPartitions | ForEach-Object { $_.AccessPaths } | Where-Object { $_ } | Select-Object -Unique)
+    if ($volumePath -and $accessPaths -notcontains $volumePath) { $accessPaths += $volumePath }
+    $profiles = @()
+    foreach ($accessPath in $accessPaths) {
+      foreach ($folder in @('Users', 'Usuarios')) {
+        try {
+          if (Test-Path -LiteralPath (Join-Path $accessPath $folder) -PathType Container -ErrorAction Stop) {
+            $profiles += $folder
+          }
+        } catch {}
+      }
+    }
+    $total = if ($null -ne $volume.Size) { [long]$volume.Size } else { $null }
+    $free = if ($null -ne $volume.SizeRemaining) { [long]$volume.SizeRemaining } else { $null }
+    $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max(0, $total - $free) } else { $null }
+    $state = if ($accessPaths.Count -gt 0) { 'Sin letra; punto de acceso disponible' } else { 'Sin letra ni punto de acceso' }
+    $volumeType = [string]$volume.DriveType
+    if ($volumeType -eq 'Fixed') { $volumeType = 'Fijo' }
+    elseif ($volumeType -eq 'Removable') { $volumeType = 'Extraíble/USB' }
+    elseif ($volumeType -eq 'Network') { $volumeType = 'Red' }
+    elseif ($volumeType -match '^(CDRom|CD-ROM|Optical)$') { $volumeType = 'Óptico' }
+    $volumes += [pscustomobject]@{
+      letra = ''
+      etiqueta = [string]$volume.FileSystemLabel
+      sistema_archivos = [string]$volume.FileSystem
+      tipo = $volumeType
+      perfiles_windows = @($profiles | Select-Object -Unique)
+      total_bytes = $total
+      libre_bytes = $free
+      usado_bytes = $used
+      puntos_acceso = $accessPaths
+      estado = $state
+    }
+    if ($accessPaths.Count -eq 0) {
+      $warnings += "El volumen '$($volume.FileSystemLabel)' no tiene letra ni punto de acceso; no se puede abrir directamente."
+    } else {
+      $warnings += "El volumen '$($volume.FileSystemLabel)' no tiene letra asignada; revise sus puntos de acceso."
+    }
+  }
+} catch {
+  $warnings += "No se pudieron consultar volúmenes sin letra con Get-Volume: $($_.Exception.Message)"
+}
+$result = [pscustomobject]@{
+  volumenes = @($volumes)
+  discos_fisicos = @($physicalDisks)
+  avisos = @($warnings | Select-Object -Unique)
+}
+"""
+    return _powershell_json(script, timeout=60)
+
+
+def _credential_inventory_online():
+    if os.name != "nt":
+        return {
+            "estado": "No disponible",
+            "usuario": os.environ.get("USERNAME", os.environ.get("USER", "")),
+            "elementos": [],
+            "nota": "Credential Manager solo se consulta desde Windows.",
+        }
+
+    from ctypes import wintypes
+
+    class CredentialW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD),
+            ("Type", wintypes.DWORD),
+            ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME),
+            ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", wintypes.LPBYTE),
+            ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD),
+            ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+
+    credentials_pointer = ctypes.POINTER(ctypes.POINTER(CredentialW))
+    count = wintypes.DWORD()
+    credentials = credentials_pointer()
+    advapi32 = ctypes.WinDLL("Advapi32.dll", use_last_error=True)
+    enumerate_credentials = advapi32.CredEnumerateW
+    enumerate_credentials.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(credentials_pointer),
+    ]
+    enumerate_credentials.restype = wintypes.BOOL
+    cred_free = advapi32.CredFree
+    cred_free.argtypes = [wintypes.LPVOID]
+    cred_free.restype = None
+
+    if not enumerate_credentials(
+        None,
+        CRED_ENUMERATE_ALL_CREDENTIALS,
+        ctypes.byref(count),
+        ctypes.byref(credentials),
+    ):
+        error_code = ctypes.get_last_error()
+        if error_code == 1168:
+            return {
+                "estado": "Consultado",
+                "usuario": os.environ.get("USERNAME", ""),
+                "elementos": [],
+                "nota": "No se encontraron credenciales registradas para el usuario actual.",
+            }
+        raise ctypes.WinError(error_code)
+
+    try:
+        elements = []
+        for index in range(count.value):
+            credential = credentials[index].contents
+            elements.append(_credential_metadata(credential))
+    finally:
+        if credentials:
+            cred_free(credentials)
+
+    elements.sort(key=lambda item: (item["destino"].casefold(), item["tipo_id"]))
+    note = (
+        "Se enumeraron metadatos de Credential Manager del usuario actual. "
+        "No se leyó ni guardó CredentialBlob ni ninguna contraseña."
+    )
+    if not elements:
+        note = "No se encontraron credenciales registradas para el usuario actual."
+    return {
+        "estado": "Consultado",
+        "usuario": os.environ.get("USERNAME", ""),
+        "elementos": elements,
+        "nota": note,
+    }
 
 
 def _office_inventory_online():
@@ -847,6 +1199,26 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
             "impresoras": [], "programas_no_microsoft": [],
             "error_consulta": str(exc),
         }
+    try:
+        storage = _connected_storage_inventory()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        storage = {
+            "volumenes": [],
+            "discos_fisicos": [],
+            "avisos": ["No se pudo consultar el almacenamiento conectado: " + str(exc)],
+        }
+    if not isinstance(storage, dict):
+        storage = {
+            "volumenes": [],
+            "discos_fisicos": [],
+            "avisos": ["La consulta de almacenamiento devolvió un formato no reconocido."],
+        }
+    for key in ("volumenes", "discos_fisicos", "avisos"):
+        value = storage.get(key)
+        if value is None:
+            storage[key] = []
+        elif not isinstance(value, list):
+            storage[key] = [value]
     if is_offline:
         office = (offline_system or {}).get("office", {
             "instalaciones": [],
@@ -860,6 +1232,31 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
         office = _office_inventory_online()
 
     limitations = [offline_error] if offline_error else []
+    limitations.extend(
+        "Almacenamiento conectado: " + str(warning)
+        for warning in storage["avisos"]
+    )
+    if is_offline:
+        credential_inventory = {
+            "estado": "No consultado",
+            "usuario": "",
+            "elementos": [],
+            "nota": (
+                "No se accede a Credential Manager del equipo conectado en modo offline; "
+                "las credenciales del disco de origen no están disponibles para este inventario."
+            ),
+        }
+    else:
+        try:
+            credential_inventory = _credential_inventory_online()
+        except OSError as exc:
+            credential_inventory = {
+                "estado": "No disponible",
+                "usuario": os.environ.get("USERNAME", ""),
+                "elementos": [],
+                "nota": "No se pudo consultar Credential Manager: " + str(exc),
+            }
+            limitations.append(credential_inventory["nota"])
     os_info = {
         "equipo": (offline_system or {}).get("equipo") if is_offline else platform.node(),
         "usuario_ejecucion": os.environ.get("USERNAME", os.environ.get("USER", "")),
@@ -913,16 +1310,40 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
             "La exportabilidad se comprueba para las claves privadas visibles al usuario "
             "actual; la exportación PFX requiere la contraseña indicada antes de copiar."
         )
+    printers = []
+    for item in windows.get("impresoras", []):
+        if not isinstance(item, dict):
+            printers.append(item)
+            continue
+        printer = dict(item)
+        if not printer.get("tipo_conexion"):
+            port = str(printer.get("puerto", "") or "")
+            if "no disponible" in port.casefold():
+                printer["tipo_conexion"] = "No disponible"
+            elif (
+                printer.get("compartida")
+                or port.startswith("\\\\")
+                or port.casefold().startswith("wsd-")
+            ):
+                printer["tipo_conexion"] = "Red"
+            elif "usb" in port.casefold():
+                printer["tipo_conexion"] = "USB"
+            else:
+                printer["tipo_conexion"] = "Local/puerto"
+        printers.append(printer)
+
     report = {
         "equipo": os_info,
         "red": {
             "adaptadores": windows.get("adaptadores", []),
             "unidades_mapeadas": windows.get("unidades_red", []),
         },
+        "almacenamiento": storage,
         "recursos_compartidos": windows.get("carpetas_compartidas", []),
-        "impresoras": windows.get("impresoras", []),
+        "impresoras": printers,
         "programas_no_microsoft": windows.get("programas_no_microsoft", []),
         "office": office,
+        "credenciales_windows": credential_inventory,
         "perfiles_correo": {
             "thunderbird": thunderbird,
             "outlook": outlook,
@@ -991,6 +1412,345 @@ def _render_report_value(value):
     return html.escape(str(value))
 
 
+def _format_storage_size(value):
+    if value is None:
+        return "No disponible"
+    try:
+        amount = max(0, int(value))
+    except (TypeError, ValueError):
+        return str(value)
+    if amount < 1024:
+        return "{} B".format(amount)
+    amount = float(amount)
+    for unit in ("KB", "MB", "GB", "TB"):
+        amount /= 1024
+        if amount < 1024 or unit == "TB":
+            return "{:.1f} {}".format(amount, unit)
+
+
+def _storage_text(value):
+    if value is None or value == "":
+        return "No disponible"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value) if value else "No detectado"
+    return str(value)
+
+
+def _volume_text_row(volume):
+    return [
+        _storage_text(volume.get("letra")) if volume.get("letra") else "(sin letra)",
+        _storage_text(volume.get("etiqueta")),
+        _storage_text(volume.get("sistema_archivos")),
+        _storage_text(volume.get("tipo")),
+        _storage_text(volume.get("perfiles_windows")),
+        _format_storage_size(volume.get("total_bytes")),
+        _format_storage_size(volume.get("libre_bytes")),
+        _format_storage_size(volume.get("usado_bytes")),
+        "{}; {}".format(
+            _storage_text(volume.get("estado")),
+            _storage_text(volume.get("puntos_acceso")),
+        ),
+    ]
+
+
+def _disk_partitions_text(disk):
+    partitions = disk.get("particiones", [])
+    entries = []
+    for partition in partitions:
+        letter = partition.get("letra") or "(sin letra)"
+        access_paths = _storage_text(partition.get("puntos_acceso"))
+        detail = "Partición {} {}".format(
+            _storage_text(partition.get("numero")), letter,
+        )
+        if partition.get("tipo"):
+            detail += " ({})".format(partition["tipo"])
+        if access_paths != "No detectado":
+            detail += " [{}]".format(access_paths)
+        entries.append(detail)
+    if entries:
+        return "; ".join(entries)
+    letters = disk.get("letras", [])
+    return _storage_text(letters) if letters else "No disponibles"
+
+
+def _format_storage_text(storage):
+    volumes = storage.get("volumenes", [])
+    disks = storage.get("discos_fisicos", [])
+    lines = [
+        "Unidades y volúmenes:",
+        "Letra | Etiqueta | Sistema de archivos | Tipo | Perfiles Windows | Total | Libre | Usado | Estado y acceso",
+        "-" * 150,
+    ]
+    if volumes:
+        for volume in volumes:
+            lines.append(" | ".join(_volume_text_row(volume)))
+    else:
+        lines.append("No se pudieron consultar volúmenes.")
+    lines.extend([
+        "",
+        "Discos físicos:",
+        "N.º | Modelo | Tipo/interfaz | Tamaño | Estado | Particiones/letras asociadas",
+        "-" * 110,
+    ])
+    if disks:
+        for disk in disks:
+            lines.append(" | ".join((
+                _storage_text(disk.get("numero")),
+                _storage_text(disk.get("modelo")),
+                _storage_text(disk.get("tipo_interfaz")),
+                _format_storage_size(disk.get("tamaño_bytes")),
+                "{}; salud: {}".format(
+                    _storage_text(disk.get("estado")),
+                    _storage_text(disk.get("salud")),
+                ),
+                _disk_partitions_text(disk),
+            )))
+    else:
+        lines.append("No se pudieron consultar discos físicos.")
+    warnings = storage.get("avisos", [])
+    lines.extend(["", "Avisos de almacenamiento:"])
+    if warnings:
+        lines.extend("- " + str(warning) for warning in warnings)
+    else:
+        lines.append("Sin avisos.")
+    return lines
+
+
+def _render_storage_table(headers, rows, empty_message):
+    if not rows:
+        return '<p class="empty">{}</p>'.format(html.escape(empty_message))
+    header_html = "".join(
+        "<th scope=\"col\">{}</th>".format(html.escape(str(header)))
+        for header in headers
+    )
+    row_html = []
+    for row in rows:
+        cells = "".join(
+            "<td>{}</td>".format(html.escape(str(value)))
+            for value in row
+        )
+        row_html.append("<tr>{}</tr>".format(cells))
+    return (
+        '<div class="table-wrap"><table class="data-table"><thead><tr>{}</tr></thead>'
+        "<tbody>{}</tbody></table></div>"
+    ).format(header_html, "".join(row_html))
+
+
+def _render_storage_tables(storage):
+    volume_rows = [_volume_text_row(volume) for volume in storage.get("volumenes", [])]
+    disk_rows = [
+        [
+            _storage_text(disk.get("numero")),
+            _storage_text(disk.get("modelo")),
+            _storage_text(disk.get("tipo_interfaz")),
+            _format_storage_size(disk.get("tamaño_bytes")),
+            "{}; salud: {}".format(
+                _storage_text(disk.get("estado")),
+                _storage_text(disk.get("salud")),
+            ),
+            _disk_partitions_text(disk),
+        ]
+        for disk in storage.get("discos_fisicos", [])
+    ]
+    sections = [
+        "<h3>Unidades y volúmenes</h3>",
+        _render_storage_table(
+            (
+                "Letra", "Etiqueta", "Sistema de archivos", "Tipo",
+                "Perfiles Windows", "Total", "Libre", "Usado", "Estado y acceso",
+            ),
+            volume_rows,
+            "No se pudieron consultar volúmenes.",
+        ),
+        "<h3>Discos físicos</h3>",
+        _render_storage_table(
+            ("N.º", "Modelo", "Tipo/interfaz", "Tamaño", "Estado", "Particiones/letras asociadas"),
+            disk_rows,
+            "No se pudieron consultar discos físicos.",
+        ),
+    ]
+    warnings = storage.get("avisos", [])
+    if warnings:
+        sections.append(
+            '<div class="notice"><strong>Avisos y limitaciones</strong><ul>{}</ul></div>'.format(
+                "".join(
+                    "<li>{}</li>".format(html.escape(str(warning)))
+                    for warning in warnings
+                )
+            )
+        )
+    else:
+        sections.append('<p class="empty">Sin avisos de almacenamiento.</p>')
+    return '<div class="storage-inventory">{}</div>'.format("".join(sections))
+
+
+def _manual_guide_steps(report):
+    credentials = report.get("credenciales_windows", {})
+    credential_items = credentials.get("elementos", [])
+    if credential_items:
+        credential_details = [
+            "Destino registrado: {} | tipo: {} | usuario: {}".format(
+                item.get("destino", "No indicado"),
+                item.get("tipo", "No indicado"),
+                item.get("usuario") or "No indicado",
+            )
+            for item in credential_items
+        ]
+    else:
+        credential_details = [
+            credentials.get(
+                "nota",
+                "No hay destinos de Credential Manager para revisar en este informe.",
+            )
+        ]
+
+    mapped_drives = report.get("red", {}).get("unidades_mapeadas", [])
+    network_details = [
+        "Unidad {} → {}".format(item.get("letra", "sin letra"), item.get("ruta_unc", "sin ruta"))
+        for item in mapped_drives
+    ]
+    for share in report.get("recursos_compartidos", []):
+        network_details.append(
+            "Carpeta compartida {} → {}".format(
+                share.get("nombre", "sin nombre"), share.get("ruta", "sin ruta"),
+            )
+        )
+    if not network_details:
+        network_details = ["No se detectaron unidades mapeadas ni carpetas compartidas locales."]
+
+    mail_profiles = report.get("perfiles_correo", {})
+    mail_details = []
+    for kind in ("outlook", "thunderbird"):
+        entries = mail_profiles.get(kind, [])
+        names = [
+            str(item.get("nombre") or item.get("perfil") or "Perfil detectado")
+            for item in entries
+        ]
+        mail_details.append(
+            "{}: {}".format(kind.capitalize(), ", ".join(names) if names else "sin perfiles detectados")
+        )
+
+    printers = report.get("impresoras", [])
+    printer_details = [
+        "{} ({})".format(
+            item.get("nombre", "Impresora"),
+            item.get("tipo_conexion", "tipo no disponible"),
+        )
+        for item in printers if isinstance(item, dict)
+    ]
+    if not printer_details:
+        printer_details = ["No se detectaron impresoras."]
+
+    programs = report.get("programas_no_microsoft", [])
+    program_names = [
+        str(item.get("nombre", "Programa"))
+        for item in programs if isinstance(item, dict)
+    ]
+    program_details = (
+        ["Programas detectados: " + ", ".join(program_names)]
+        if program_names else
+        ["Consulte 02_Programas_No_Microsoft\\inventario.json; no se detectaron programas en este inventario."]
+    )
+
+    return [
+        {
+            "titulo": "Navegadores: perfil sin claves",
+            "instrucciones": [
+                "Chrome, Edge y Brave restauran Bookmarks, History, Favicons, Web Data y Preferences. Login Data (incluidos -wal/-journal), Cookies y cachés se excluyen.",
+                "Firefox restaura profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; logins.json, key4.db y cachés se excluyen.",
+                "Para contraseñas Chromium, use la exportación CSV oficial protegida o sincronización. En Firefox, use Firefox Sync o gestione las claves manualmente.",
+            ],
+        },
+        {
+            "titulo": "Red, unidades y carpetas compartidas",
+            "instrucciones": [
+                "Vuelva a autenticarse en Windows 11 para cada destino de Credential Manager que necesite. El paquete no contiene contraseñas.",
+                "Compruebe las unidades de red, reconéctelas y recree las carpetas compartidas que requieran permisos de administrador.",
+                "Revise el tipo de conexión de cada impresora y vuelva a instalar o agregar las que falten.",
+            ] + credential_details + network_details + printer_details,
+        },
+        {
+            "titulo": "Correo, Outlook y archivos PST",
+            "instrucciones": [
+                "Inicie sesión de nuevo en sus cuentas de correo y compruebe el envío y recepción.",
+                "En Outlook, reasigne los archivos .pst desde Archivo > Configuración de la cuenta > Archivos de datos. Los archivos .ost normalmente se reconstruyen al sincronizar.",
+                "Revise los perfiles de correo detectados y complete manualmente los datos que requieran autenticación.",
+            ] + mail_details,
+        },
+        {
+            "titulo": "Certificados PFX",
+            "instrucciones": [
+                "Importe los archivos PFX necesarios en el almacén de usuario o equipo adecuado e introduzca su contraseña.",
+                "Los certificados o claves privadas del perfil offline que no se exportaron requieren el equipo/perfil original o una copia PFX previa.",
+                "No comparta la contraseña del PFX ni la incluya en el paquete.",
+            ],
+        },
+        {
+            "titulo": "Reinstalación de programas",
+            "instrucciones": [
+                "Reinstale los programas desde sus instaladores oficiales y valide licencias y preferencias.",
+                "Use 02_Programas_No_Microsoft\\inventario.json y el script sugerido de winget como referencia; las carpetas copiadas no sustituyen una instalación.",
+            ] + program_details,
+        },
+        {
+            "titulo": "Activación de Windows y Office",
+            "instrucciones": [
+                "Compruebe la activación de Windows mediante la licencia digital u OEM del dispositivo.",
+                "Abra Office e inicie sesión con la cuenta asociada a la licencia; complete la activación si se solicita.",
+                "Si la licencia no se reactiva automáticamente, contacte al administrador o proveedor de licencias.",
+            ],
+        },
+    ]
+
+
+def _write_manual_guide(report, report_dir):
+    steps = _manual_guide_steps(report)
+    text_lines = [
+        "GUÍA DE PASOS MANUALES PARA WINDOWS 11",
+        "=" * 40,
+        "Complete estas comprobaciones después de restaurar el paquete.",
+        "",
+    ]
+    for number, step in enumerate(steps, start=1):
+        text_lines.append("{}. {}".format(number, step["titulo"]))
+        text_lines.extend("   - " + instruction for instruction in step["instrucciones"])
+        text_lines.append("")
+    (report_dir / "GUIA_PASOS_MANUALES.txt").write_text(
+        "\n".join(text_lines), encoding="utf-8",
+    )
+
+    steps_html = []
+    for number, step in enumerate(steps, start=1):
+        instructions = "".join(
+            "<li>{}</li>".format(html.escape(instruction))
+            for instruction in step["instrucciones"]
+        )
+        steps_html.append(
+            '<li class="guide-step"><h2>{}. {}</h2><ul>{}</ul></li>'.format(
+                number,
+                html.escape(step["titulo"]),
+                instructions,
+            )
+        )
+    (report_dir / "GUIA_PASOS_MANUALES.html").write_text(
+        "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Guía de pasos manuales</title><style>"
+        "body{{font:16px/1.55 Segoe UI,Arial,sans-serif;background:#f3f6fa;color:#1d2733;"
+        "margin:0;padding:24px}}main{{max-width:1000px;margin:auto}}"
+        "header,.guide-step{{background:#fff;border:1px solid #dce3eb;border-radius:10px;"
+        "padding:20px 24px;margin:0 0 14px;box-shadow:0 2px 6px #1522380a}}"
+        "h1,h2{{color:#164a75;margin-top:0}}ol{{padding-left:28px}}"
+        ".guide-step{{padding-left:24px}}li{{margin:7px 0}}"
+        "@media print{{body{{background:#fff;padding:0}}header,.guide-step{{box-shadow:none;"
+        "break-inside:avoid}}}}</style></head><body><main>"
+        "<header><h1>Guía de pasos manuales</h1>"
+        "<p>Use esta lista para completar las tareas que Windows no puede transferir automáticamente.</p></header>"
+        "<ol>{}</ol></main></body></html>".format("".join(steps_html)),
+        encoding="utf-8",
+    )
+
+
 def write_report(report, report_dir):
     report_dir.mkdir(parents=True, exist_ok=True)
     json_path = report_dir / "INFORME_PC.json"
@@ -1014,7 +1774,19 @@ def write_report(report, report_dir):
     sections = [
         ("ADAPTADORES DE RED", report["red"]["adaptadores"]),
         ("UNIDADES DE RED MAPEADAS", report["red"]["unidades_mapeadas"]),
+        (
+            "DISCOS Y VOLÚMENES CONECTADOS",
+            report.get("almacenamiento", {}),
+        ),
         ("CARPETAS COMPARTIDAS LOCALES", report["recursos_compartidos"]),
+        (
+            "CREDENCIALES REGISTRADAS (SIN CONTRASEÑAS)",
+            [report.get("credenciales_windows", {
+                "estado": "No disponible",
+                "nota": "El informe no contiene inventario de Credential Manager.",
+                "elementos": [],
+            })],
+        ),
         ("IMPRESORAS", report["impresoras"]),
         ("PROGRAMAS NO MICROSOFT", report["programas_no_microsoft"]),
         ("OFFICE Y ACTIVACIÓN", [report["office"]]),
@@ -1029,7 +1801,9 @@ def write_report(report, report_dir):
     ]
     for title, items in sections:
         lines.extend([title, "-" * len(title)])
-        if not items:
+        if title == "DISCOS Y VOLÚMENES CONECTADOS":
+            lines.extend(_format_storage_text(items))
+        elif not items:
             lines.append("No se detectaron elementos.")
         else:
             for item in items:
@@ -1054,11 +1828,16 @@ def write_report(report, report_dir):
     )
     sections_html = []
     for title, items in sections:
+        if title == "DISCOS Y VOLÚMENES CONECTADOS":
+            contents = _render_storage_tables(items)
+        else:
+            contents = _render_report_value(items) if items else (
+                "<p class=\"empty\">No se detectaron elementos.</p>"
+            )
         sections_html.append(
             "<section><h2>{}</h2>{}</section>".format(
                 html.escape(title),
-                _render_report_value(items) if items else
-                "<p class=\"empty\">No se detectaron elementos.</p>",
+                contents,
             )
         )
     html_path.write_text(
@@ -1078,6 +1857,14 @@ def write_report(report, report_dir):
         "gap:12px;padding:8px 0;border-top:1px solid #e8edf2}}dt{{font-weight:600}}"
         "dd{{margin:0;overflow-wrap:anywhere}}ul{{margin:0;padding-left:22px}}"
         "li{{margin:5px 0}}.empty{{color:#64748b;font-style:italic;margin:0}}"
+        "h3{{margin:20px 0 10px;color:#285d82;font-size:16px}}"
+        ".table-wrap{{overflow-x:auto;margin:8px 0 18px}}.data-table{{width:100%;"
+        "border-collapse:collapse;font-size:13px;min-width:760px}}.data-table th,"
+        ".data-table td{{padding:8px 10px;text-align:left;vertical-align:top;"
+        "border:1px solid #dce3eb;overflow-wrap:anywhere}}.data-table th{{background:#164a75;"
+        "color:#fff}}.data-table tbody tr:nth-child(even){{background:#f3f6fa}}"
+        ".notice{{margin-top:14px;padding:12px 16px;background:#fff7e6;"
+        "border-left:4px solid #d99100;border-radius:4px}}"
         "@media print{{body{{background:#fff;padding:0}}header,section{{box-shadow:none;"
         "break-inside:avoid}}}}</style></head><body><main><header><h1>Informe de migración</h1>"
         "<div>Inventario del equipo de origen</div><div class=\"metadata\">{}</div></header>{}"
@@ -1088,4 +1875,5 @@ def write_report(report, report_dir):
         ),
         encoding="utf-8",
     )
+    _write_manual_guide(report, report_dir)
     return text_path, json_path

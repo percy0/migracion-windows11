@@ -1,13 +1,40 @@
+import base64
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from migration_app.reporting import (
+    NO_AUTOMATIZADO_ALTERNATIVAS,
+    PASSWORD_NOTE,
+    _credential_metadata,
+    _credential_inventory_online,
     _offline_certificate_files,
+    _powershell,
     _thunderbird_profiles,
+    build_report,
     write_report,
 )
+from migration_app.support_scripts import RESTORE_PS, create_support_scripts
+
+
+class PowerShellEncodingTests(unittest.TestCase):
+    def test_powershell_runner_preserves_unicode_in_encoded_script(self):
+        completed = SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        with patch("migration_app.reporting.subprocess.run", return_value=completed) as run:
+            output = _powershell("$result = 'tamaño';")
+
+        command = run.call_args.args[0]
+        encoded_script = command[command.index("-EncodedCommand") + 1]
+        decoded_script = base64.b64decode(encoded_script).decode("utf-16le")
+
+        self.assertEqual(output, "{}")
+        self.assertIn("[System.Text.UTF8Encoding]::new($false)", decoded_script)
+        self.assertIn("tamaño", decoded_script)
+        self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
 
 
 class HumanReadableReportTests(unittest.TestCase):
@@ -24,6 +51,11 @@ class HumanReadableReportTests(unittest.TestCase):
                 "fecha_informe": "2025-01-01",
             },
             "red": {"adaptadores": [], "unidades_mapeadas": []},
+            "almacenamiento": {
+                "volumenes": [],
+                "discos_fisicos": [],
+                "avisos": [],
+            },
             "recursos_compartidos": [],
             "impresoras": [],
             "programas_no_microsoft": [
@@ -43,6 +75,12 @@ class HumanReadableReportTests(unittest.TestCase):
             self.assertEqual(json_path.name, "INFORME_PC.json")
             text = text_path.read_text(encoding="utf-8")
             html = html_path.read_text(encoding="utf-8")
+            guide_text = (Path(temporary) / "GUIA_PASOS_MANUALES.txt").read_text(
+                encoding="utf-8",
+            )
+            guide_html = (Path(temporary) / "GUIA_PASOS_MANUALES.html").read_text(
+                encoding="utf-8",
+            )
 
         self.assertIn("nombre: Editor", text)
         self.assertIn("version: 1.0", text)
@@ -51,6 +89,118 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertIn("Equipo &lt;origen&gt;", html)
         self.assertIn("<h2>PROGRAMAS NO MICROSOFT</h2>", html)
         self.assertIn("C:\\Apps\\Editor", html)
+        self.assertIn("GUÍA DE PASOS MANUALES", guide_text)
+        self.assertIn("PST", guide_text)
+        self.assertIn("Certificados PFX", guide_html)
+        self.assertIn("Activación de Windows y Office", guide_html)
+
+    def test_connected_storage_is_reported_in_all_formats_with_manual_guides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            storage = {
+                "volumenes": [{
+                    "letra": "C:",
+                    "etiqueta": "System",
+                    "sistema_archivos": "NTFS",
+                    "tipo": "Fijo",
+                    "perfiles_windows": ["Users"],
+                    "total_bytes": 1073741824,
+                    "libre_bytes": 536870912,
+                    "usado_bytes": 536870912,
+                    "puntos_acceso": ["C:\\"],
+                    "estado": "Accesible",
+                }],
+                "discos_fisicos": [{
+                    "numero": 0,
+                    "modelo": "NVMe Sample",
+                    "tipo_interfaz": "NVMe",
+                    "tamaño_bytes": 1073741824,
+                    "estado": "Online",
+                    "salud": "Healthy",
+                    "letras": ["C:"],
+                    "particiones": [{
+                        "numero": 1,
+                        "letra": "C:",
+                        "tipo": "Basic",
+                        "puntos_acceso": ["C:\\"],
+                    }],
+                }],
+                "avisos": ["Volumen E: conectado sin acceso."],
+            }
+            with (
+                patch("migration_app.reporting._windows_inventory", return_value={
+                    "adaptadores": [],
+                    "unidades_red": [],
+                    "carpetas_compartidas": [],
+                    "impresoras": [{
+                        "nombre": "Office USB",
+                        "puerto": "USB001",
+                        "tipo_conexion": "USB",
+                    }],
+                    "programas_no_microsoft": [],
+                }),
+                patch("migration_app.reporting._connected_storage_inventory", return_value=storage),
+                patch("migration_app.reporting._office_inventory_online", return_value={}),
+                patch("migration_app.reporting._credential_inventory_online", return_value={
+                    "estado": "Consultado", "usuario": "Alice",
+                    "elementos": [], "nota": "Sin destinos registrados.",
+                }),
+                patch("migration_app.reporting._thunderbird_profiles", return_value=[]),
+                patch("migration_app.reporting._certificate_inventory", return_value=[]),
+                patch("migration_app.reporting.winreg.OpenKey", side_effect=OSError(2, "missing")),
+            ):
+                report = build_report(root, profile, "Alice", None, False)
+
+            report_dir = root / "00_Informe_Equipo"
+            text_path, json_path = write_report(report, report_dir)
+            html = (report_dir / "INFORME_PC.html").read_text(encoding="utf-8")
+            text = text_path.read_text(encoding="utf-8")
+            json_report = json.loads(json_path.read_text(encoding="utf-8"))
+            guide_html = (report_dir / "GUIA_PASOS_MANUALES.html").read_text(
+                encoding="utf-8",
+            )
+            guide_text = (report_dir / "GUIA_PASOS_MANUALES.txt").read_text(
+                encoding="utf-8",
+            )
+            guide_files_exist = all(
+                (report_dir / filename).is_file()
+                for filename in (
+                    "GUIA_PASOS_MANUALES.html",
+                    "GUIA_PASOS_MANUALES.txt",
+                )
+            )
+
+        for value in (
+            "C:", "System", "NTFS", "Fijo", "Users", "NVMe Sample", "NVMe",
+            "1.0 GB", "512.0 MB", "Online", "Partición 1 C:",
+            "Volumen E: conectado sin acceso.",
+        ):
+            self.assertIn(value, html)
+            self.assertIn(value, text)
+        self.assertIn("Office USB", html)
+        self.assertIn("USB", html)
+        self.assertEqual(
+            json_report["almacenamiento"]["volumenes"][0]["total_bytes"],
+            1073741824,
+        )
+        self.assertEqual(
+            json_report["almacenamiento"]["discos_fisicos"][0]["tipo_interfaz"],
+            "NVMe",
+        )
+        self.assertEqual(
+            json_report["almacenamiento"]["avisos"],
+            ["Volumen E: conectado sin acceso."],
+        )
+        self.assertTrue(any(
+            "Volumen E: conectado sin acceso." in limitation
+            for limitation in json_report["limitaciones"]
+        ))
+        self.assertIn("PFX", guide_html)
+        self.assertIn("PST", guide_text)
+        self.assertIn("Navegadores", guide_html)
+        self.assertTrue(guide_files_exist)
 
     def test_profile_and_certificate_read_errors_become_warnings(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -88,6 +238,241 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertEqual(len(warnings), 2)
         self.assertTrue(any("profiles.ini" in warning for warning in warnings))
         self.assertTrue(any("Certificates" in warning for warning in warnings))
+
+
+class CredentialInventoryTests(unittest.TestCase):
+    def test_metadata_extraction_never_includes_credential_blob(self):
+        class Credential:
+            TargetName = r"\\files01\finance"
+            Type = 2
+            UserName = "alice"
+
+            @property
+            def CredentialBlob(self):
+                raise AssertionError("CredentialBlob must not be accessed")
+
+        metadata = _credential_metadata(Credential())
+
+        self.assertEqual(metadata, {
+            "destino": r"\\files01\finance",
+            "tipo": "Contraseña de dominio",
+            "tipo_id": 2,
+            "usuario": "alice",
+        })
+        self.assertNotIn("CredentialBlob", metadata)
+        self.assertNotIn("password-must-not-be-read", repr(metadata))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Credential Manager API")
+    def test_native_inventory_requests_all_credentials_without_reading_blobs(self):
+        from unittest.mock import Mock
+
+        advapi32 = SimpleNamespace(
+            CredEnumerateW=Mock(return_value=1),
+            CredFree=Mock(),
+        )
+        with patch("migration_app.reporting.ctypes.WinDLL", return_value=advapi32):
+            inventory = _credential_inventory_online()
+
+        self.assertEqual(advapi32.CredEnumerateW.call_args.args[1], 1)
+        self.assertEqual(inventory["estado"], "Consultado")
+        self.assertEqual(inventory["elementos"], [])
+        advapi32.CredFree.assert_not_called()
+
+    def test_online_credential_inventory_is_written_to_report_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            credentials = {
+                "estado": "Consultado",
+                "usuario": "Alice",
+                "elementos": [{
+                    "destino": r"\\files01\finance",
+                    "tipo": "Contraseña de dominio",
+                    "tipo_id": 2,
+                    "usuario": "alice",
+                }],
+                "nota": "No se leyó ni guardó ninguna contraseña.",
+            }
+            with (
+                patch("migration_app.reporting._windows_inventory", return_value={
+                    "adaptadores": [], "unidades_red": [],
+                    "carpetas_compartidas": [], "impresoras": [],
+                    "programas_no_microsoft": [],
+                }),
+                patch("migration_app.reporting._office_inventory_online", return_value={}),
+                patch("migration_app.reporting._credential_inventory_online", return_value=credentials),
+                patch("migration_app.reporting._connected_storage_inventory", return_value={
+                    "volumenes": [], "discos_fisicos": [], "avisos": [],
+                }),
+                patch("migration_app.reporting._thunderbird_profiles", return_value=[]),
+                patch("migration_app.reporting._certificate_inventory", return_value=[]),
+                patch("migration_app.reporting.winreg.OpenKey", side_effect=OSError(2, "missing")),
+            ):
+                report = build_report(root, profile, "Alice", None, False)
+            text_path, json_path = write_report(report, root / "00_Informe_Equipo")
+            html = (root / "00_Informe_Equipo" / "INFORME_PC.html").read_text(
+                encoding="utf-8",
+            )
+            text = text_path.read_text(encoding="utf-8")
+            json_text = json_path.read_text(encoding="utf-8")
+
+        self.assertIn(r"\\files01\finance", text)
+        self.assertIn("Contraseña de dominio", text)
+        self.assertIn("alice", html)
+        self.assertIn("credenciales_windows", json_text)
+        self.assertNotIn("CredentialBlob", json_text)
+
+    def test_offline_report_does_not_query_current_credential_manager(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            with (
+                patch("migration_app.reporting._credential_inventory_online") as query,
+                patch("migration_app.reporting._thunderbird_profiles", return_value=[]),
+                patch("migration_app.reporting._offline_certificate_files", return_value=[]),
+                patch("migration_app.reporting._connected_storage_inventory", return_value={
+                    "volumenes": [], "discos_fisicos": [], "avisos": [],
+                }),
+            ):
+                report = build_report(
+                    Path(temporary), profile, "Alice", None, True,
+                    offline_system={"limitaciones": []},
+                )
+
+        query.assert_not_called()
+        self.assertEqual(report["credenciales_windows"]["estado"], "No consultado")
+        self.assertFalse(report["credenciales_windows"]["elementos"])
+
+    def test_support_scripts_include_credentials_to_review_without_passwords(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            credential_inventory = {
+                "estado": "Consultado",
+                "usuario": "Alice",
+                "elementos": [{
+                    "destino": r"\\files01\finance",
+                    "tipo": "Contraseña de dominio",
+                    "tipo_id": 2,
+                    "usuario": "alice",
+                }],
+                "nota": "No se leyó ni guardó ninguna contraseña.",
+            }
+            create_support_scripts(
+                destination,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                    "credenciales_windows": credential_inventory,
+                },
+                "Alice",
+            )
+            scripts = destination / "06_Scripts_Windows11"
+            restore_script = (scripts / "Restaurar_Windows11.ps1").read_text(
+                encoding="utf-8-sig",
+            )
+            network_script = (scripts / "Remapear_Red_Windows11.ps1").read_text(
+                encoding="utf-8-sig",
+            )
+            restore_config = json.loads(
+                (scripts / "restauracion_config.json").read_text(encoding="utf-8"),
+            )
+            network_config = json.loads(
+                (scripts / "red_config.json").read_text(encoding="utf-8"),
+            )
+
+        self.assertEqual(restore_config["credenciales_windows"], credential_inventory)
+        self.assertEqual(network_config["credenciales_windows"], credential_inventory)
+        self.assertIn("$credential.destino", restore_script)
+        self.assertIn("$credential.destino", network_script)
+        self.assertIn("las contraseñas no se transfieren", restore_script)
+        self.assertIn("las contraseñas no se transfieren", network_script)
+        self.assertIn("nombres exactos registrados por Windows", network_script)
+        self.assertNotIn("CredentialBlob", restore_config.__repr__())
+
+
+class BrowserProfilePolicyTests(unittest.TestCase):
+    def test_report_notes_do_not_claim_firefox_credentials_are_copied(self):
+        notes = " ".join((PASSWORD_NOTE, *NO_AUTOMATIZADO_ALTERNATIVAS))
+
+        self.assertIn("no se copian logins.json ni key4.db", notes)
+        self.assertIn("Firefox Sync", notes)
+        self.assertIn("exportación CSV", notes)
+        self.assertNotIn("Firefox: se copian logins.json", notes)
+
+    def test_support_package_and_restore_script_exclude_cross_pc_secrets(self):
+        chromium_safe = {
+            "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
+        }
+        firefox_safe = {
+            "profiles.ini", "places.sqlite", "favicons.sqlite",
+            "formhistory.sqlite", "prefs.js",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            browser_root = destination / "04_AppData" / "Alice" / "Navegadores"
+            for browser in ("Chrome", "Edge", "Brave"):
+                profile = browser_root / browser / "Default"
+                for filename in chromium_safe | {
+                    "Login Data", "Login Data-wal", "Login Data-journal",
+                    "Cookies", "Cookies-journal",
+                }:
+                    file_path = profile / filename
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    file_path.write_text(filename, encoding="utf-8")
+                cache_file = profile / "Cache" / "Bookmarks"
+                cache_file.parent.mkdir()
+                cache_file.write_text("cache", encoding="utf-8")
+
+            firefox_root = browser_root / "Firefox"
+            profile = firefox_root / "Profiles" / "abc.default-release"
+            profile.mkdir(parents=True)
+            for filename in firefox_safe:
+                file_path = (
+                    firefox_root / filename if filename == "profiles.ini"
+                    else profile / filename
+                )
+                file_path.write_text(filename, encoding="utf-8")
+            for filename in ("logins.json", "key4.db"):
+                (profile / filename).write_text("credential", encoding="utf-8")
+            cache_file = profile / "Cache2" / "places.sqlite"
+            cache_file.parent.mkdir()
+            cache_file.write_text("cache", encoding="utf-8")
+
+            create_support_scripts(
+                destination,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+            )
+            config = json.loads(
+                (destination / "06_Scripts_Windows11" / "restauracion_config.json")
+                .read_text(encoding="utf-8"),
+            )
+
+        browsers = config["navegadores"]
+        for browser in ("Chrome", "Edge", "Brave"):
+            names = {
+                Path(item["destino_relativo"]).name
+                for item in browsers[browser]["archivos"]
+            }
+            self.assertEqual(names, chromium_safe)
+        firefox_names = {
+            Path(item["destino_relativo"]).name
+            for item in browsers["Firefox"]["archivos"]
+        }
+        self.assertEqual(firefox_names, firefox_safe)
+        self.assertIn("Login Data (-wal/-journal)", RESTORE_PS)
+        self.assertIn("logins.json, key4.db", RESTORE_PS)
+        self.assertIn("No se escribirán archivos de perfil de navegador", RESTORE_PS)
+        self.assertLess(
+            RESTORE_PS.index("Get-Process -Name chrome, msedge, brave, firefox"),
+            RESTORE_PS.index("foreach ($browserEntry in $browserEntries)"),
+        )
 
 
 if __name__ == "__main__":

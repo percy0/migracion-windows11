@@ -10,6 +10,7 @@ from unittest.mock import ANY, Mock, patch
 from migration_app.engine import (
     MigrationEngine,
     is_locked_system_file,
+    offline_hive,
     relaunch_as_admin,
     unlock_profile_folder,
     valid_profile_path,
@@ -201,7 +202,90 @@ class LockedSystemFileTests(unittest.TestCase):
             ))
 
 
+class OfflineHiveCleanupTests(unittest.TestCase):
+    def test_user_hive_handle_closes_before_unload_and_logs_manual_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            (profile / "NTUSER.DAT").write_bytes(b"hive")
+            messages = []
+
+            class FakeKey:
+                closed = False
+
+                def Close(self):
+                    self.closed = True
+
+            key = FakeKey()
+
+            def run(command, **_kwargs):
+                if command[1] == "unload":
+                    self.assertTrue(key.closed)
+                    return SimpleNamespace(
+                        returncode=1, stderr="hive busy", stdout="",
+                    )
+                return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+            with (
+                patch("migration_app.reporting.winreg.OpenKey", return_value=key),
+                patch("migration_app.engine.subprocess.run", side_effect=run),
+            ):
+                with offline_hive(profile, messages.append) as (mounted, error):
+                    self.assertIs(mounted, key)
+                    self.assertIsNone(error)
+
+            self.assertTrue(key.closed)
+            warning = next(message for message in messages if "reg unload" in message)
+            self.assertIn("HKU\\TraspasoOffline_", warning)
+            self.assertIn("reg unload HKU\\TraspasoOffline_", warning)
+
+
 class OfflineInventoryPermissionTests(unittest.TestCase):
+    def test_partial_hive_open_closes_prior_handle_before_unload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "Windows" / "System32" / "config"
+            config.mkdir(parents=True)
+            (config / "SOFTWARE").write_bytes(b"software")
+            (config / "SYSTEM").write_bytes(b"system")
+            messages = []
+
+            class FakeKey:
+                closed = False
+
+                def Close(self):
+                    self.closed = True
+
+            software_key = FakeKey()
+            unload_commands = []
+
+            def open_key(_root, subkey):
+                if subkey.startswith("TraspasoSoftware"):
+                    return software_key
+                if subkey.startswith("TraspasoSystem"):
+                    raise OSError(5, "Access is denied")
+                raise AssertionError("Unexpected registry key: " + subkey)
+
+            def run(command, **_kwargs):
+                if command[1] == "unload":
+                    unload_commands.append(command[-1])
+                    self.assertTrue(software_key.closed)
+                    return SimpleNamespace(
+                        returncode=1, stderr="hive busy", stdout="",
+                    )
+                return SimpleNamespace(returncode=0, stderr="", stdout="")
+
+            with (
+                patch("migration_app.reporting.winreg.OpenKey", side_effect=open_key),
+                patch("migration_app.reporting.subprocess.run", side_effect=run),
+            ):
+                inventory = _offline_os_and_system(Path(temporary), messages.append)
+
+        self.assertEqual(len(unload_commands), 2)
+        self.assertTrue(all(command.startswith("HKLM\\Traspaso") for command in unload_commands))
+        limitations = "\n".join(inventory["limitaciones"])
+        self.assertIn("reg unload HKLM\\Traspaso", limitations)
+        self.assertTrue(any("reg unload HKLM\\Traspaso" in message for message in messages))
+
     def test_locked_hives_become_limitations_instead_of_raising(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D"
@@ -344,6 +428,57 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertFalse(engine.failures)
             self.assertTrue(any("cancelación" in message for message in messages))
 
+    def test_robocopy_codes_are_classified_in_block_results(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D" / "Documents"
+            source.mkdir(parents=True)
+            messages = []
+            engine = self._engine(
+                source.parent, source, Path(temporary) / "output", messages.append,
+            )
+
+            class FakeStdout:
+                closed = False
+
+                def __iter__(self):
+                    return iter(())
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProcess:
+                def __init__(self, code):
+                    self.stdout = FakeStdout()
+                    self.returncode = code
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            for code, expected_status, expected_detail in (
+                (1, "Completado", "1: se copiaron archivos"),
+                (8, "Fallido", "fallo real de Robocopy"),
+            ):
+                with self.subTest(code=code):
+                    engine.copy_stats = {}
+                    engine.failures = []
+                    engine.block_results = []
+                    process = FakeProcess(code)
+                    with patch("migration_app.engine.subprocess.Popen", return_value=process):
+                        result = engine._run_block(
+                            "Copia de prueba",
+                            lambda: engine._robocopy(
+                                source, Path(temporary) / "output" / "Documents",
+                            ),
+                            key="root",
+                        )
+
+                    self.assertEqual(result["estado"], expected_status)
+                    self.assertIn(expected_detail, result["detalle"])
+                    self.assertTrue(process.stdout.closed)
+
     def test_size_estimate_reports_winerror_three_during_walk(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D"
@@ -391,6 +526,150 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertTrue(any(str(firefox) in message and "3" in message for message in messages))
             self.assertTrue(any(str(profile) in message and "3" in message for message in messages))
             self.assertFalse(engine.failures)
+
+    def test_browser_and_outlook_scans_skip_reparse_points_and_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "D" / "Users" / "Alice"
+            firefox = profile / "AppData" / "Roaming" / "Mozilla" / "Firefox"
+            linked = firefox / "Linked"
+            output = firefox / "Output"
+            linked.mkdir(parents=True)
+            output.mkdir()
+            (linked / "places.sqlite").write_bytes(b"linked")
+            (linked / "mail.pst").write_bytes(b"linked")
+            (output / "places.sqlite").write_bytes(b"destination")
+            (output / "mail.pst").write_bytes(b"destination")
+            engine = self._engine(
+                profile.anchor, profile, output,
+            )
+
+            def reparse_point(path, _details=None):
+                return Path(path).name == "Linked"
+
+            with (
+                patch("migration_app.engine._is_reparse_point", side_effect=reparse_point) as reparse,
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_browser_data(
+                    profile / "AppData", Path(temporary) / "browser-output",
+                )
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            self.assertTrue(any(Path(call.args[0]).name == "Linked" for call in reparse.call_args_list))
+            robocopy.assert_not_called()
+            self.assertFalse(engine.failures)
+
+    def test_browser_copy_uses_only_cross_pc_safe_profile_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            appdata = profile / "AppData"
+            destination = root / "output"
+            chromium_names = (
+                "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
+                "Login Data", "Login Data-wal", "Login Data-journal", "Cookies",
+                "Cookies-journal",
+            )
+            expected_sources = set()
+
+            for relative_root in (
+                Path("Local/Google/Chrome/User Data"),
+                Path("Local/Microsoft/Edge/User Data"),
+                Path("Local/BraveSoftware/Brave-Browser/User Data"),
+            ):
+                browser_root = appdata / relative_root
+                browser_profile = browser_root / "Default"
+                for filename in chromium_names:
+                    file_path = browser_profile / filename
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    file_path.write_text(filename, encoding="utf-8")
+                    if filename in {
+                        "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
+                    }:
+                        expected_sources.add(file_path)
+                cache_file = browser_profile / "Cache" / "Bookmarks"
+                cache_file.parent.mkdir()
+                cache_file.write_text("cache", encoding="utf-8")
+
+            firefox_root = appdata / "Roaming" / "Mozilla" / "Firefox"
+            firefox_profile = firefox_root / "Profiles" / "abc.default-release"
+            firefox_profile.mkdir(parents=True)
+            profiles_ini = firefox_root / "profiles.ini"
+            profiles_ini.write_text("[Profile0]\nPath=Profiles/abc.default-release\n", encoding="utf-8")
+            expected_sources.add(profiles_ini)
+            for filename in (
+                "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
+                "logins.json", "key4.db",
+            ):
+                file_path = firefox_profile / filename
+                file_path.write_text(filename, encoding="utf-8")
+                if filename in {
+                    "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
+                }:
+                    expected_sources.add(file_path)
+            cache_file = firefox_profile / "Cache2" / "places.sqlite"
+            cache_file.parent.mkdir()
+            cache_file.write_text("cache", encoding="utf-8")
+
+            engine = self._engine(source, profile, destination)
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_browser_data(appdata, root / "package")
+                engine.blocks = {"appdata": True}
+                estimated_bytes = engine._estimate_copy_bytes()
+
+            copied_sources = {
+                Path(call.args[0]) / filename
+                for call in robocopy.call_args_list
+                for filename in call.kwargs["files"]
+            }
+            expected_bytes = sum(
+                source_file.stat().st_size for source_file in expected_sources
+            )
+
+        self.assertEqual(copied_sources, expected_sources)
+        self.assertEqual(estimated_bytes, expected_bytes)
+        self.assertFalse(engine.failures)
+
+    def test_browser_copy_warns_for_missing_and_locked_profile_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            appdata = profile / "AppData"
+            chromium_profile = (
+                appdata / "Local" / "Google" / "Chrome" / "User Data" / "Default"
+            )
+            chromium_profile.mkdir(parents=True)
+            (chromium_profile / "Bookmarks").write_bytes(b"bookmarks")
+            locked_file = chromium_profile / "History"
+            locked_file.write_bytes(b"history")
+            firefox_root = appdata / "Roaming" / "Mozilla" / "Firefox"
+            firefox_profile = firefox_root / "Profiles" / "default"
+            firefox_profile.mkdir(parents=True)
+            (firefox_profile / "places.sqlite").write_bytes(b"places")
+            messages = []
+            engine = self._engine(
+                source, profile, root / "output", messages.append,
+            )
+            real_lstat = os.lstat
+
+            def deny_history(path, *args, **kwargs):
+                if Path(path) == locked_file:
+                    raise OSError(32, "sharing violation", str(path))
+                return real_lstat(path, *args, **kwargs)
+
+            with (
+                patch("migration_app.engine.os.lstat", side_effect=deny_history),
+                patch.object(engine, "_robocopy"),
+            ):
+                engine._copy_browser_data(appdata, root / "package")
+
+        warning = "\n".join(messages)
+        self.assertIn(str(locked_file), warning)
+        self.assertIn("sharing violation", warning)
+        self.assertIn("archivo de perfil no encontrado", warning)
+        self.assertFalse(engine.failures)
 
     def test_program_scan_skips_reparse_root_without_blocking(self):
         with tempfile.TemporaryDirectory() as temporary:

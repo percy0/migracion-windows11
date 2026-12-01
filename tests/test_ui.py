@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from migration_app.ui import MigrationApp, run
+from migration_app.support_scripts import RESTORE_PS
 
 
 def _mock_step_tracer():
@@ -201,6 +202,157 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
             app._show_error.assert_not_called()
+
+
+class RetrySummaryTests(unittest.TestCase):
+    def test_retry_activates_only_failed_blocks_and_carries_previous_summary(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.page = SimpleNamespace(pop_dialog=Mock())
+        app.action = "backup"
+        app.block_checks = {
+            "root": SimpleNamespace(value=True),
+            "profile": SimpleNamespace(value=False),
+            "appdata": SimpleNamespace(value=True),
+        }
+        app._start_backup = Mock()
+        summary = {
+            "bloques": [
+                {"clave": "root", "estado": "Completado"},
+                {"clave": "profile", "estado": "Fallido"},
+            ],
+        }
+
+        app._retry_failed(summary)
+
+        self.assertEqual(
+            {key for key, control in app.block_checks.items() if control.value},
+            {"profile"},
+        )
+        app._start_backup.assert_called_once_with(previous_summary=summary)
+
+    def test_retry_summary_preserves_completed_blocks_and_replaces_failed_results(self):
+        previous = {
+            "estado": "Fallido",
+            "bloques": [
+                {"clave": "root", "bloque": "Raíz", "estado": "Completado", "detalle": "ya copiado"},
+                {"clave": "profile", "bloque": "Perfil", "estado": "Fallido", "detalle": "error anterior"},
+                {"clave": "appdata", "bloque": "AppData", "estado": "Fallido", "detalle": "error anterior 2"},
+            ],
+            "fallos": [
+                {"bloque": "Perfil", "causa": "error anterior"},
+                {"bloque": "AppData", "causa": "error anterior 2"},
+            ],
+            "avisos": ["aviso anterior"],
+        }
+        current = {
+            "estado": "Fallido",
+            "bloques": [
+                {"clave": "root", "bloque": "Raíz", "estado": "Omitido", "detalle": "no repetido"},
+                {"clave": "profile", "bloque": "Perfil", "estado": "Completado", "detalle": "reintento correcto"},
+                {"clave": "appdata", "bloque": "AppData", "estado": "Fallido", "detalle": "sigue fallando"},
+            ],
+            "fallos": [{"bloque": "AppData", "causa": "error nuevo"}],
+            "avisos": ["aviso nuevo"],
+        }
+
+        merged = MigrationApp._merge_retry_summary(previous, current)
+
+        blocks = {block["clave"]: block for block in merged["bloques"]}
+        self.assertEqual(blocks["root"]["estado"], "Completado")
+        self.assertEqual(blocks["root"]["detalle"], "ya copiado")
+        self.assertEqual(blocks["profile"]["detalle"], "reintento correcto")
+        self.assertEqual(blocks["appdata"]["estado"], "Fallido")
+        self.assertEqual(merged["fallos"], [{"bloque": "AppData", "causa": "error nuevo"}])
+        self.assertEqual(merged["estado"], "Fallido")
+        self.assertEqual(merged["avisos"], ["aviso anterior", "aviso nuevo"])
+
+    def test_backup_worker_persists_merged_retry_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = MagicMock()
+            engine.execute.return_value = {
+                "estado": "Completado",
+                "bloques": [
+                    {"clave": "root", "bloque": "Raíz", "estado": "Omitido"},
+                    {"clave": "profile", "bloque": "Perfil", "estado": "Completado"},
+                ],
+                "fallos": [],
+                "avisos": [],
+            }
+            engine.tracer.report_dir = Path(temporary)
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app.tracer = SimpleNamespace(output_paths=lambda: {})
+            app._log = Mock()
+            app._transfer_progress = Mock()
+            app._finish = Mock()
+            previous = {
+                "bloques": [
+                    {"clave": "root", "bloque": "Raíz", "estado": "Completado"},
+                    {"clave": "profile", "bloque": "Perfil", "estado": "Fallido"},
+                ],
+                "fallos": [{"bloque": "Perfil", "causa": "anterior"}],
+                "avisos": [],
+            }
+
+            with patch("migration_app.ui.MigrationEngine", return_value=engine):
+                app._backup_worker(
+                    Path("D:/"), Path("D:/Users/Alice"), "Alice",
+                    Path(temporary), True, {"profile": True}, "", False, previous,
+                )
+
+        engine._write_summary.assert_called_once()
+        persisted = engine._write_summary.call_args.args[0]
+        self.assertEqual(persisted["estado"], "Completado")
+        self.assertFalse(persisted["fallos"])
+        self.assertEqual(persisted["bloques"][0]["estado"], "Completado")
+        app._finish.assert_called_once_with(persisted)
+
+    def test_restore_unload_warning_includes_mount_and_manual_command(self):
+        self.assertIn("$registryHiveToUnload", RESTORE_PS)
+        self.assertIn("reg.exe unload $registryHiveToUnload", RESTORE_PS)
+
+    def test_restore_worker_requests_cooperative_stop_and_reaps_powershell(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target"
+            runtime = (
+                target / "AppData" / "Local" / "MigracionWindows11"
+                / "Transacciones" / "transaction"
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._active_transaction = {"directory": runtime}
+            app._active_operation = "restore"
+            app._log = Mock(side_effect=[None, RuntimeError("UI logging failed")])
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(output_paths=lambda: {})
+
+            class FakeProcess:
+                returncode = None
+                waited = False
+
+                def poll(self):
+                    return self.returncode
+
+                def wait(self, timeout=None):
+                    self.waited = True
+                    self.returncode = 3
+                    return self.returncode
+
+            process = FakeProcess()
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=process),
+                patch("migration_app.ui.time.sleep"),
+                patch("migration_app.ui.time.monotonic", side_effect=[100, 116]),
+            ):
+                app._restore_worker(
+                    root / "package", target, transaction_id="transaction",
+                )
+
+            self.assertTrue(process.waited)
+            self.assertTrue((runtime / "cancel.requested").exists())
+            self.assertTrue(app.cancel_event.is_set())
+            app._finish.assert_called_once()
 
 
 class ExitConfirmationTests(unittest.TestCase):
