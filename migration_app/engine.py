@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import shutil
 import stat
 import subprocess
@@ -11,12 +12,15 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
 from .reporting import (
     NO_AUTOMATIZADO_ALTERNATIVAS,
     _offline_os_and_system,
+    _windows_long_path,
     build_report,
     write_report,
 )
@@ -76,6 +80,466 @@ FIREFOX_PROFILE_FILES = {
 MIN_FREE_MARGIN_BYTES = 256 * 1024 * 1024
 
 
+class StepTracer:
+    """Escribe trazas JSONL y un resumen diagnóstico sin interferir con la migración."""
+
+    def __init__(self, trace_enabled=None):
+        self.trace_enabled = (
+            trace_enabled if trace_enabled is not None
+            else os.environ.get("TRASPASO_TRACE", "").casefold() in {"1", "true", "yes", "on"}
+        )
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._issues = []
+        self._issue_keys = set()
+        self._output_errors = []
+        self._closed = False
+        self.source_root = None
+        self.report_dir = None
+
+        explicit_path = os.environ.get("TRASPASO_TRACE_PATH")
+        session_id = "{}_{}".format(os.getpid(), time.time_ns())
+        fallback_root = (
+            Path(os.environ["LOCALAPPDATA"]) / "MigracionWindows11" / "Diagnosticos"
+            if os.environ.get("LOCALAPPDATA")
+            else Path(tempfile.gettempdir()) / "MigracionWindows11" / "Diagnosticos"
+        )
+        self.trace_path = (
+            Path(explicit_path) if explicit_path
+            else fallback_root / session_id / "traza_diagnostico.jsonl"
+        )
+        self._emergency_trace_path = (
+            Path(tempfile.gettempdir()) / "MigracionWindows11" / "Diagnosticos"
+            / session_id / "traza_diagnostico.jsonl"
+        )
+        self.diagnostic_path = self.trace_path.with_name("DIAGNOSTICO_FALLOS.txt")
+
+    @property
+    def current_step(self):
+        return getattr(self._local, "step", "Aplicación")
+
+    @property
+    def current_path(self):
+        return getattr(self._local, "path", None)
+
+    def set_source_root(self, source_root):
+        self.source_root = Path(source_root)
+
+    def set_report_dir(self, report_dir):
+        report_dir = Path(report_dir)
+        try:
+            report_dir.mkdir(parents=True, exist_ok=True)
+            destination = report_dir / "traza_diagnostico.jsonl"
+            if self.trace_path.resolve() != destination.resolve() and self.trace_path.exists():
+                with self.trace_path.open("rb") as source, destination.open("ab") as target:
+                    shutil.copyfileobj(source, target)
+                self.trace_path.unlink()
+            self.trace_path = destination
+            self.diagnostic_path = report_dir / "DIAGNOSTICO_FALLOS.txt"
+            self.report_dir = report_dir
+        except OSError as exc:
+            self._output_errors.append(
+                "No se pudo mover la traza a {}: {}".format(report_dir, exc)
+            )
+
+    def _append_event(self, event):
+        serialized = json.dumps(event, ensure_ascii=False) + "\n"
+        if self.trace_enabled:
+            try:
+                sys.stdout.write(serialized)
+                sys.stdout.flush()
+            except (OSError, ValueError) as exc:
+                self._output_errors.append(
+                    "No se pudo mostrar el evento de traza en stdout: {}".format(exc)
+                )
+        try:
+            trace_path = Path(_windows_long_path(self.trace_path))
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with trace_path.open("a", encoding="utf-8") as trace:
+                trace.write(serialized)
+        except OSError as exc:
+            self._output_errors.append(
+                "No se pudo escribir {}: {}".format(self.trace_path, exc)
+            )
+            if self.trace_path == self._emergency_trace_path:
+                return
+            previous = self.trace_path
+            try:
+                emergency = self._emergency_trace_path
+                emergency_path = Path(_windows_long_path(emergency))
+                emergency_path.parent.mkdir(parents=True, exist_ok=True)
+                previous_path = Path(_windows_long_path(previous))
+                if previous_path.exists():
+                    with previous_path.open("rb") as source, emergency_path.open("ab") as target:
+                        shutil.copyfileobj(source, target)
+                self.trace_path = emergency
+                self.diagnostic_path = emergency.with_name("DIAGNOSTICO_FALLOS.txt")
+                with emergency_path.open("a", encoding="utf-8") as trace:
+                    trace.write(serialized)
+            except OSError as fallback_error:
+                self._output_errors.append(
+                    "Tampoco se pudo escribir la traza de emergencia: {}".format(fallback_error)
+                )
+
+    def record(
+        self, step, status, operation=None, path=None, detail="", duration_ms=None,
+        diagnosis=None, error=None, exit_code=None,
+    ):
+        event = {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "step": str(step),
+            "operation": operation,
+            "status": status,
+            "duration_ms": duration_ms,
+            "path": str(path) if path is not None else None,
+            "detail": str(detail) if detail else "",
+        }
+        if diagnosis:
+            event["diagnostico"] = diagnosis
+        if exit_code is not None:
+            event["exit_code"] = exit_code
+        if error is not None:
+            event["error_original"] = str(error)
+            if self.trace_enabled and isinstance(error, BaseException):
+                event["traceback"] = "".join(
+                    traceback.format_exception(type(error), error, error.__traceback__)
+                )
+        with self._lock:
+            self._append_event(event)
+        return event
+
+    @staticmethod
+    def diagnose_failure(error=None, message="", path=None, operation=None, exit_code=None):
+        original = " ".join(
+            value for value in (str(error or ""), str(message or "")) if value
+        )
+        text = original.casefold()
+        path_text = str(path or "")
+        code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+        match = re.search(r"winerror\s+(\d+)", text, re.IGNORECASE)
+        if code is None and match:
+            code = int(match.group(1))
+
+        if "cancel" in text:
+            cause = "La operación se detuvo porque se solicitó su cancelación."
+            action = "Si faltan datos, vuelve a iniciar el bloque correspondiente."
+        elif code == 5 or isinstance(error, PermissionError) or any(
+            marker in text for marker in ("access is denied", "acceso denegado")
+        ):
+            cause = "Acceso denegado: la cuenta actual no puede leer o modificar la ruta."
+            action = "Comprueba la elevación y los permisos NTFS; cierra la aplicación si mantiene la ruta abierta."
+        elif code == 3:
+            cause = "Windows no encuentra la ruta; el volumen pudo desconectarse o la ruta cambiar."
+            action = "Reconecta el disco y verifica la ruta exacta antes de reintentar."
+        elif code == 32 or any(
+            marker in text for marker in (
+                "sharing violation", "archivo en uso", "archivo está siendo usado",
+                "archivo esta siendo usado", "archivo está siendo utilizado",
+            )
+        ):
+            cause = "Otro proceso mantiene el archivo abierto o bloqueado."
+            action = "Cierra la aplicación que usa el archivo y vuelve a ejecutar ese paso."
+        elif any(
+            marker in text for marker in (
+                "unable to find", "could not find", "cannot find",
+                "not found", "was not found",
+                "no se encuentra", "no se encontró", "no se encontro",
+                "no pudo encontrar", "no se pudo encontrar",
+            )
+        ) and any(marker in text for marker in ("registry", "registro", "clave", "value")):
+            cause = "La clave de Registro no existe en esa versión de Office o no está en el hive consultado."
+            action = "Comprueba el hive y la versión; se puede continuar sin exportar esa clave."
+        elif len(path_text) >= 240 or "max_path" in text or "path too long" in text:
+            cause = "La ruta se acerca o supera el límite tradicional de longitud de Windows."
+            action = "Acorta la ruta de origen/destino o usa una unidad con una ruta base más corta."
+        elif "migracion_" in path_text.casefold() and any(
+            marker in text for marker in ("paquete previo", "paquete anterior", "omitido")
+        ):
+            cause = "Se detectó un paquete previo dentro del origen y se omitió para no copiarlo otra vez."
+            action = "Mantén los paquetes anteriores fuera de la raíz que se está migrando."
+        elif any(
+            marker in (path_text + " " + text).casefold()
+            for marker in ("reparse", "junction", "punto de reanálisis", "unión")
+        ):
+            cause = "La ruta es un punto de reanálisis, enlace o unión que se omite para evitar recorridos inseguros."
+            action = "Comprueba el destino real de la unión y copia su contenido de forma explícita si corresponde."
+        elif exit_code is not None and exit_code != 0:
+            if str(operation or "").casefold().startswith("robocopy") and exit_code < 8:
+                cause = "Robocopy devolvió un código informativo (0-7), no un fallo de copia."
+                action = "No se requiere acción salvo que la interfaz indique archivos omitidos."
+            else:
+                cause = "El comando terminó con un código de salida distinto de cero."
+                action = "Revisa la salida del comando y los permisos/ruta; corrige la causa y reintenta el paso."
+        elif code == 2 or isinstance(error, FileNotFoundError):
+            cause = "El archivo o directorio ya no existe o no estaba disponible al recorrerlo."
+            action = "Confirma que el origen sigue conectado; si fue un archivo temporal, puede omitirse."
+        else:
+            cause = "No se pudo identificar una causa específica automáticamente."
+            action = "Revisa el error original, la ruta, los permisos y el espacio disponible."
+        return {"causa_probable": cause, "accion_sugerida": action}
+
+    def record_issue(
+        self, status, message, step=None, path=None, error=None, operation=None,
+        exit_code=None,
+    ):
+        step = step or self.current_step
+        path = path if path is not None else self.current_path
+        diagnosis = self.diagnose_failure(
+            error, message, path, operation, exit_code,
+        )
+        key = (
+            status, step, str(path or "").casefold(),
+            diagnosis["causa_probable"].casefold(),
+        )
+        with self._lock:
+            for issue in self._issues:
+                if issue["_key"] == key:
+                    return issue
+            issue = {
+                "_key": key,
+                "estado": status,
+                "paso": str(step),
+                "operacion": operation,
+                "ruta": str(path) if path is not None else "",
+                "error_original": str(error if error is not None else message),
+                **diagnosis,
+            }
+            self._issues.append(issue)
+            self.record(
+                step, status, operation, path,
+                detail=message, diagnosis=diagnosis, error=error,
+                exit_code=exit_code,
+            )
+            return issue
+
+    def begin_step(self, step, operation=None, path=None, detail=""):
+        previous_step = self.current_step
+        previous_path = self.current_path
+        path = path if path is not None else previous_path
+        token = {
+            "step": str(step),
+            "operation": operation,
+            "path": path,
+            "started": time.monotonic(),
+            "previous_step": previous_step,
+            "previous_path": previous_path,
+        }
+        self._local.step = token["step"]
+        self._local.path = path
+        self.record(step, "inicio", operation, path, detail=detail)
+        if path is not None and len(str(path)) >= 240:
+            self.record_issue(
+                "aviso",
+                "Ruta de {} con longitud de {} caracteres.".format(step, len(str(path))),
+                step=step,
+                path=path,
+            )
+        return token
+
+    def end_step(
+        self, token, status="ok", detail="", error=None, exit_code=None,
+    ):
+        duration_ms = round((time.monotonic() - token["started"]) * 1000, 3)
+        diagnosis = None
+        if status in {"aviso", "error"}:
+            issue = self.record_issue(
+                status,
+                str(error) if error is not None else detail or token["step"],
+                step=token["step"],
+                path=token["path"],
+                error=error,
+                operation=token["operation"],
+                exit_code=exit_code,
+            )
+            diagnosis = {
+                "causa_probable": issue["causa_probable"],
+                "accion_sugerida": issue["accion_sugerida"],
+            }
+        self.record(
+            token["step"], status, token["operation"], token["path"],
+            detail=detail, duration_ms=duration_ms, diagnosis=diagnosis,
+            error=error, exit_code=exit_code,
+        )
+        self._local.step = token["previous_step"]
+        self._local.path = token["previous_path"]
+
+    @contextmanager
+    def step(self, step, operation=None, path=None, detail=""):
+        token = self.begin_step(step, operation, path, detail)
+        try:
+            yield token
+        except Exception as exc:
+            self.end_step(token, "error", str(exc), error=exc)
+            raise
+        else:
+            self.end_step(token)
+
+    def run_subprocess(
+        self, command, step, path=None, nonzero_status="error",
+        status_for_result=None, **kwargs,
+    ):
+        operation = Path(str(command[0])).name
+        token = self.begin_step(
+            step, operation, path,
+            detail="Comando: {}".format(subprocess.list2cmdline([str(part) for part in command])),
+        )
+        try:
+            result = subprocess.run(command, **kwargs)
+        except OSError as exc:
+            self.end_step(token, "error", str(exc), error=exc)
+            raise
+        status = (
+            status_for_result(result) if status_for_result
+            else "ok" if result.returncode == 0 else nonzero_status
+        )
+        output = result.stderr.strip() or result.stdout.strip()
+        detail = "Código de salida: {}".format(result.returncode)
+        if output:
+            detail += " | " + output
+        self.end_step(
+            token, status, detail,
+            error=output or "Código de salida {}".format(result.returncode)
+            if status != "ok" else None,
+            exit_code=result.returncode,
+        )
+        return result
+
+    @staticmethod
+    def _write_text_atomically(path, contents):
+        path = Path(path)
+        long_path = Path(_windows_long_path(path))
+        long_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(long_path.parent),
+                prefix=long_path.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                temporary_path = Path(output.name)
+                output.write(contents)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(
+                _windows_long_path(temporary_path),
+                _windows_long_path(long_path),
+            )
+        except OSError as exc:
+            if temporary_path is not None:
+                try:
+                    Path(_windows_long_path(temporary_path)).unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    raise OSError(
+                        "{}; tampoco se pudo retirar el temporal {}: {}".format(
+                            exc, temporary_path, cleanup_error,
+                        )
+                    ) from exc
+            raise
+
+    def write_diagnostics(self):
+        errors = [issue for issue in self._issues if issue["estado"] == "error"]
+        warnings = [issue for issue in self._issues if issue["estado"] == "aviso"]
+        lines = [
+            "DIAGNÓSTICO AUTOMÁTICO DE FALLOS Y AVISOS",
+            "=" * 44,
+            "Traza detallada: {}".format(self.trace_path),
+            "",
+        ]
+        if errors:
+            lines.append("Fallos detectados: {}".format(len(errors)))
+        else:
+            lines.append("No se detectaron fallos.")
+        lines.append("Avisos relevantes: {}".format(len(warnings)))
+        for index, issue in enumerate(self._issues, 1):
+            lines.extend([
+                "",
+                "{}. {} — {}".format(index, issue["estado"].upper(), issue["paso"]),
+                "   Operación: {}".format(issue.get("operacion") or "no especificada"),
+                "   Ruta: {}".format(issue.get("ruta") or "no disponible"),
+                "   Error original: {}".format(issue["error_original"]),
+                "   Causa probable: {}".format(issue["causa_probable"]),
+                "   Acción sugerida: {}".format(issue["accion_sugerida"]),
+            ])
+        for output_error in self._output_errors:
+            lines.extend(["", "AVISO DE SALIDA DE DIAGNÓSTICO: " + output_error])
+        lines.append("")
+        try:
+            self._write_text_atomically(self.diagnostic_path, "\n".join(lines))
+        except OSError as exc:
+            self._output_errors.append(
+                "No se pudo escribir {}: {}".format(self.diagnostic_path, exc)
+            )
+            emergency_trace = self._emergency_trace_path
+            emergency_diagnostic = emergency_trace.with_name("DIAGNOSTICO_FALLOS.txt")
+            try:
+                current_trace = Path(_windows_long_path(self.trace_path))
+                fallback_trace = Path(_windows_long_path(emergency_trace))
+                if current_trace != fallback_trace and current_trace.exists():
+                    fallback_trace.parent.mkdir(parents=True, exist_ok=True)
+                    with current_trace.open("rb") as source, fallback_trace.open("ab") as target:
+                        shutil.copyfileobj(source, target)
+                self.trace_path = emergency_trace
+                self.diagnostic_path = emergency_diagnostic
+                lines[2] = "Traza detallada: {}".format(self.trace_path)
+                lines.extend([
+                    "",
+                    "AVISO DE SALIDA DE DIAGNÓSTICO: {}".format(self._output_errors[-1]),
+                ])
+                self._write_text_atomically(self.diagnostic_path, "\n".join(lines))
+            except OSError as fallback_error:
+                self._output_errors.append(
+                    "Tampoco se pudo escribir el diagnóstico de emergencia: {}".format(
+                        fallback_error,
+                    )
+                )
+                try:
+                    sys.stderr.write(self._output_errors[-1] + "\n")
+                    sys.stderr.flush()
+                except (OSError, ValueError):
+                    pass
+                raise OSError(self._output_errors[-1]) from fallback_error
+        return self.diagnostic_path
+
+    def finalize(self):
+        if not self._closed:
+            self.record("Cierre de la aplicación", "ok", detail="La aplicación terminó.")
+            self._closed = True
+        return self.write_diagnostics()
+
+    def output_paths(self):
+        return {
+            "traza_diagnostico": str(self.trace_path),
+            "diagnostico_fallos": str(self.diagnostic_path),
+        }
+
+    def issues(self):
+        with self._lock:
+            return [
+                {key: value for key, value in issue.items() if key != "_key"}
+                for issue in self._issues
+            ]
+
+
+def _registry_key_missing(result):
+    output = " ".join(
+        value for value in (
+            getattr(result, "stderr", "") or "",
+            getattr(result, "stdout", "") or "",
+        ) if value
+    ).casefold()
+    return any(
+        marker in output for marker in (
+            "unable to find", "could not find", "cannot find",
+            "not found", "was not found",
+            "no se encuentra", "no se encontró", "no se encontro",
+            "no pudo encontrar", "no se pudo encontrar",
+        )
+    )
+
+
 class MigrationError(Exception):
     pass
 
@@ -100,7 +564,29 @@ def is_locked_system_file(path):
     )
 
 
-def unlock_profile_folder(profile_path, log):
+def _is_missing_path_error(error):
+    return (
+        isinstance(error, (FileNotFoundError, NotADirectoryError))
+        or getattr(error, "winerror", None) == 3
+        or getattr(error, "errno", None) == 2
+    )
+
+
+def _strip_windows_long_path(path):
+    value = os.fspath(path)
+    if value[:8].casefold() == "\\\\?\\unc\\":
+        return "\\\\" + value[8:]
+    if value.startswith("\\\\?\\"):
+        return value[4:]
+    return value
+
+
+def _path_key(path):
+    value = _strip_windows_long_path(path)
+    return os.path.normcase(os.path.abspath(value))
+
+
+def unlock_profile_folder(profile_path, log, tracer=None):
     """Concede lectura administrativa solo al perfil offline y carpetas de usuario conocidas."""
     profile_path = Path(profile_path)
     if (
@@ -176,14 +662,27 @@ def unlock_profile_folder(profile_path, log):
 
         for command in [takeown] + icacls_cmds:
             try:
-                result = subprocess.run(
-                    command,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
-                )
+                if tracer is not None:
+                    result = tracer.run_subprocess(
+                        command,
+                        "Preparación de permisos del perfil",
+                        path=target,
+                        nonzero_status="aviso",
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=False,
+                    )
+                else:
+                    result = subprocess.run(
+                        command,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=False,
+                    )
             except OSError as exc:
                 log("AVISO: no se pudo ejecutar {} para {}: {}".format(
                     Path(command[0]).stem, target, exc,
@@ -205,7 +704,7 @@ def unlock_profile_folder(profile_path, log):
 
 def _is_reparse_point(path):
     try:
-        attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+        attributes = getattr(os.lstat(_windows_long_path(path)), "st_file_attributes", 0)
     except OSError:
         return True
     return bool(attributes & 0x400)
@@ -366,7 +865,7 @@ def get_free_space_bytes(target_path):
 
 
 @contextmanager
-def offline_hive(profile_path, log):
+def offline_hive(profile_path, log, tracer=None):
     hive = profile_path / "NTUSER.DAT"
     try:
         hive_exists = stat.S_ISREG(hive.stat().st_mode)
@@ -383,11 +882,23 @@ def offline_hive(profile_path, log):
         return
     mount = "TraspasoOffline_" + str(os.getpid())
     try:
-        result = subprocess.run(
-            ["reg.exe", "load", "HKU\\" + mount, str(hive)],
-            capture_output=True, text=True, errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        command = ["reg.exe", "load", "HKU\\" + mount, str(hive)]
+        if tracer is not None:
+            result = tracer.run_subprocess(
+                command,
+                "Carga del hive offline",
+                path=hive,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            result = subprocess.run(
+                command,
+                capture_output=True, text=True, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
     except OSError as exc:
         detail = "No se pudo cargar NTUSER.DAT: " + str(exc)
         log("AVISO: " + detail)
@@ -408,11 +919,24 @@ def offline_hive(profile_path, log):
             root.Close()
     finally:
         try:
-            unload = subprocess.run(
-                ["reg.exe", "unload", "HKU\\" + mount],
-                capture_output=True, text=True, errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            command = ["reg.exe", "unload", "HKU\\" + mount]
+            if tracer is not None:
+                unload = tracer.run_subprocess(
+                    command,
+                    "Descarga del hive offline",
+                    path=hive,
+                    nonzero_status="aviso",
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                unload = subprocess.run(
+                    command,
+                    capture_output=True, text=True, errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
         except OSError as exc:
             log("AVISO: no se pudo descargar el hive offline: " + str(exc))
             unload = None
@@ -427,7 +951,7 @@ class MigrationEngine:
     def __init__(
         self, source_root, profile_path, profile_name, destination, offline, blocks,
         cert_password, log, open_password_manager=False, progress=None,
-        cancel_event=None,
+        cancel_event=None, tracer=None,
     ):
         self.source_root = Path(source_root)
         self.profile_path = Path(profile_path)
@@ -437,7 +961,10 @@ class MigrationEngine:
         self.blocks = blocks
         self.cert_password = cert_password
         self.open_password_manager = open_password_manager
-        self.log = log
+        self.tracer = tracer or StepTracer()
+        self.tracer.set_source_root(self.source_root)
+        self._log_callback = log
+        self.log = self._log_with_diagnostics
         self.progress = progress
         self.cancel_event = cancel_event
         self.failures = []
@@ -449,6 +976,25 @@ class MigrationEngine:
         self.preparation_warnings = []
         self._profile_unlock_attempted = False
 
+    def _log_with_diagnostics(self, message):
+        message = str(message)
+        normalized = message.lstrip().casefold()
+        if (
+            normalized.startswith(("aviso:", "error"))
+            and "causa probable:" not in normalized
+        ):
+            status = "error" if normalized.startswith("error") else "aviso"
+            issue = self.tracer.record_issue(
+                status,
+                message,
+                step=self.tracer.current_step,
+                path=self.tracer.current_path,
+            )
+            message += "\nCausa probable: {} Acción sugerida: {}".format(
+                issue["causa_probable"], issue["accion_sugerida"],
+            )
+        self._log_callback(message)
+
     def check_capacity_fits(self, required_bytes):
         """Comprueba si required_bytes + margen caben en el disco de destino."""
         needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
@@ -456,11 +1002,117 @@ class MigrationEngine:
         return free_bytes >= needed, free_bytes, needed
 
     def execute(self):
-        if not is_admin():
-            raise MigrationError(
+        token = self.tracer.begin_step(
+            "Ejecución de migración",
+            operation="MigrationEngine.execute",
+            path=self.destination,
+        )
+        try:
+            summary = self._execute_inner()
+        except Exception as exc:
+            self.tracer.end_step(token, "error", str(exc), error=exc)
+            self._write_diagnostics_safely()
+            raise
+        self.tracer.end_step(token, detail="Proceso de extracción finalizado.")
+        self._write_diagnostics_safely()
+        summary.update(self.tracer.output_paths())
+        if self.tracer.report_dir is not None:
+            self._write_summary(summary, self.tracer.report_dir)
+        return summary
+
+    def _write_diagnostics_safely(self):
+        try:
+            self.tracer.write_diagnostics()
+        except OSError as exc:
+            self._log_callback(
+                "AVISO: no se pudo guardar el documento de diagnóstico: {}".format(exc)
+            )
+
+    def _generate_report(self, report_dir):
+        with self.tracer.step(
+            "Generación del informe del equipo",
+            operation="build_report/write_report",
+            path=report_dir,
+        ):
+            self.log(
+                "PASO 0: recopilando inventario. No comenzará la copia hasta guardar TXT y JSON."
+            )
+            if self.offline:
+                with offline_hive(
+                    self.profile_path, self.log, tracer=self.tracer,
+                ) as (registry_root, offline_error):
+                    with self.tracer.step(
+                        "Inventario del sistema offline",
+                        operation="_offline_os_and_system",
+                        path=self.source_root,
+                    ):
+                        offline_system = _offline_os_and_system(
+                            self.source_root, self.log, registry_root,
+                            tracer=self.tracer,
+                        )
+                    with self.tracer.step(
+                        "Construcción del informe",
+                        operation="build_report",
+                        path=self.source_root,
+                    ):
+                        report = build_report(
+                            self.source_root, self.profile_path, self.profile_name,
+                            registry_root, True, offline_error, offline_system,
+                        )
+                    self._add_browser_credential_notice(report)
+                    with self.tracer.step(
+                        "Escritura de informes",
+                        operation="write_report",
+                        path=report_dir,
+                    ):
+                        write_report(report, report_dir)
+            else:
+                import winreg
+                with self.tracer.step(
+                    "Construcción del informe",
+                    operation="build_report",
+                    path=self.source_root,
+                ):
+                    report = build_report(
+                        self.source_root, self.profile_path, self.profile_name,
+                        winreg.HKEY_CURRENT_USER, False,
+                    )
+                self._add_browser_credential_notice(report)
+                with self.tracer.step(
+                    "Escritura de informes",
+                    operation="write_report",
+                    path=report_dir,
+                ):
+                    write_report(report, report_dir)
+            self.log(
+                "Informes guardados: INFORME_PC.html (lectura fácil), "
+                "INFORME_PC.txt e INFORME_PC.json."
+            )
+            return report
+
+    def _execute_inner(self):
+        with self.tracer.step(
+            "Comprobación de privilegios",
+            operation="is_admin",
+        ):
+            admin = is_admin()
+        if not admin:
+            error = MigrationError(
                 "La aplicación debe ejecutarse como administrador para acceder a perfiles, "
                 "hives del Registro y permisos NTFS."
             )
+            self.tracer.record_issue(
+                "error",
+                str(error),
+                step="Comprobación de privilegios",
+                operation="is_admin",
+            )
+            raise error
+        source_token = self.tracer.begin_step(
+            "Comprobación de unidad de origen",
+            operation="stat",
+            path=self.source_root,
+        )
         try:
             source_is_dir = stat.S_ISDIR(self.source_root.stat().st_mode)
         except FileNotFoundError:
@@ -469,7 +1121,11 @@ class MigrationEngine:
             self.log("AVISO: no se pudo comprobar la unidad de origen: " + str(exc))
             source_is_dir = False
         if not source_is_dir:
+            self.tracer.end_step(
+                source_token, "error", "La raíz no existe o no está accesible.",
+            )
             raise MigrationError("La raíz de origen no existe o no está accesible.")
+        self.tracer.end_step(source_token)
         try:
             source_resolved = self.source_root.resolve()
             destination_resolved = self.destination.resolve()
@@ -480,46 +1136,44 @@ class MigrationEngine:
                     raise MigrationError("El destino no puede estar dentro del disco de origen.")
         except ValueError:
             pass
-        self.destination.mkdir(parents=True, exist_ok=True)
-        report_dir = self.destination / "00_Informe_Equipo"
-        report_dir.mkdir(parents=True, exist_ok=True)
-        self._prepare_profile_access()
+        with self.tracer.step(
+            "Preparación del destino",
+            operation="mkdir",
+            path=self.destination,
+        ):
+            self.destination.mkdir(parents=True, exist_ok=True)
+            report_dir = self.destination / "00_Informe_Equipo"
+            report_dir.mkdir(parents=True, exist_ok=True)
+        self.tracer.set_report_dir(report_dir)
+        with self.tracer.step(
+            "Preparación del perfil offline",
+            operation="unlock_profile_folder",
+            path=self.profile_path,
+        ):
+            self._prepare_profile_access()
 
-        self.log("PASO 0: recopilando inventario. No comenzará la copia hasta guardar TXT y JSON.")
-        if self.offline:
-            with offline_hive(self.profile_path, self.log) as (registry_root, offline_error):
-                offline_system = _offline_os_and_system(
-                    self.source_root, self.log, registry_root,
-                )
-                report = build_report(
-                    self.source_root, self.profile_path, self.profile_name,
-                    registry_root, True, offline_error, offline_system,
-                )
-                self._add_browser_credential_notice(report)
-                write_report(report, report_dir)
-                self.log("Informe completo guardado: INFORME_PC.txt e INFORME_PC.json.")
-        else:
-            import winreg
-            report = build_report(
-                self.source_root, self.profile_path, self.profile_name,
-                winreg.HKEY_CURRENT_USER, False,
-            )
-            self._add_browser_credential_notice(report)
-            write_report(report, report_dir)
-            self.log("Informe completo guardado: INFORME_PC.txt e INFORME_PC.json.")
+        report = self._generate_report(report_dir)
         self.block_results.append({
             "bloque": "Informe del equipo",
             "estado": "Completado",
-            "detalle": "INFORME_PC.txt e INFORME_PC.json guardados antes de iniciar las copias.",
+            "detalle": (
+                "INFORME_PC.html, INFORME_PC.txt e INFORME_PC.json guardados "
+                "antes de iniciar las copias."
+            ),
         })
 
         self.log("Calculando tamaño a traspasar y comprobando espacio libre en destino…")
-        try:
-            total_bytes = self._estimate_copy_bytes()
-        except OSError as exc:
-            total_bytes = 0
-            self._record_preparation_warning(self.source_root, exc)
-            self.log("AVISO: no se pudo medir el tamaño de los datos: " + str(exc))
+        with self.tracer.step(
+            "Estimación del tamaño y espacio disponible",
+            operation="_estimate_copy_bytes",
+            path=self.source_root,
+        ):
+            try:
+                total_bytes = self._estimate_copy_bytes()
+            except OSError as exc:
+                total_bytes = 0
+                self._record_preparation_warning(self.source_root, exc)
+                self.log("AVISO: no se pudo medir el tamaño de los datos: " + str(exc))
 
         fits, free_bytes, needed_bytes = self.check_capacity_fits(total_bytes)
         self.log(
@@ -543,7 +1197,12 @@ class MigrationEngine:
             report["limitaciones"] = list(dict.fromkeys(
                 report.get("limitaciones", []) + self.preparation_warnings,
             ))
-            write_report(report, report_dir)
+            with self.tracer.step(
+                "Actualización del informe con avisos",
+                operation="write_report",
+                path=report_dir,
+            ):
+                write_report(report, report_dir)
 
         write_speed = self._measure_destination_write_speed() if total_bytes else None
         if total_bytes and write_speed:
@@ -599,45 +1258,60 @@ class MigrationEngine:
 
     def _estimate_copy_bytes(self):
         unreadable = [0]
+        unreadable_examples = []
+        walk_errors = []
+
+        def record_unreadable(path, error, include_missing=False):
+            if _is_missing_path_error(error):
+                if not include_missing:
+                    return
+            unreadable[0] += 1
+            if len(unreadable_examples) < 3:
+                unreadable_examples.append("{} ({})".format(path, error))
 
         def record_walk_error(error):
-            unreadable[0] += 1
+            path = getattr(error, "filename", None) or self.source_root
+            walk_errors.append((path, error))
             if self.offline and isinstance(error, PermissionError):
                 try:
-                    relative = Path(error.filename).relative_to(self.profile_path)
+                    relative = Path(
+                        _strip_windows_long_path(error.filename)
+                    ).relative_to(Path(_strip_windows_long_path(self.profile_path)))
                 except (TypeError, ValueError):
                     relative = ()
                 if relative and relative[0].casefold() in {
                     name.casefold() for name in PROFILE_UNLOCK_FOLDERS
                 }:
                     self._request_profile_unlock()
-            self._record_preparation_warning(
-                getattr(error, "filename", None) or self.source_root,
+            record_unreadable(
+                path,
                 error,
             )
 
-        def scan_is_dir(path):
+        def scan_is_dir(path, include_missing=False):
             try:
-                return stat.S_ISDIR(Path(path).stat().st_mode)
-            except FileNotFoundError:
+                return stat.S_ISDIR(os.stat(_windows_long_path(path)).st_mode)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                if include_missing:
+                    record_unreadable(path, exc, include_missing=True)
                 return False
             except OSError as exc:
-                unreadable[0] += 1
-                self._record_preparation_warning(path, exc)
+                record_unreadable(path, exc)
                 return False
 
         def scan_is_reparse_point(path):
             try:
-                attributes = getattr(os.lstat(path), "st_file_attributes", 0)
+                attributes = getattr(
+                    os.lstat(_windows_long_path(path)), "st_file_attributes", 0,
+                )
             except OSError as exc:
-                unreadable[0] += 1
-                self._record_preparation_warning(path, exc)
+                record_unreadable(path, exc, include_missing=True)
                 return True
             return bool(attributes & 0x400)
 
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
-                      excluded_paths=()):
-            path = Path(path)
+                      excluded_paths=(), report_missing=False):
+            path = Path(_windows_long_path(path))
             excluded_names = {name.casefold() for name in excluded_dirs}
             allowed_names = (
                 {name.casefold() for name in file_names} if file_names is not None else None
@@ -647,35 +1321,37 @@ class MigrationEngine:
                 if extensions is not None else None
             )
             excluded = {
-                os.path.normcase(os.path.abspath(str(item)))
+                _path_key(item)
                 for item in excluded_paths
             }
             if is_locked_system_file(path):
                 return 0
             try:
-                details = path.stat()
+                details = os.stat(_windows_long_path(path))
                 if scan_is_reparse_point(path):
                     return 0
                 path_is_file = stat.S_ISREG(details.st_mode)
                 path_is_dir = stat.S_ISDIR(details.st_mode)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                if report_missing:
+                    record_unreadable(path, exc, include_missing=True)
                 return 0
             except OSError as exc:
-                unreadable[0] += 1
-                self._record_preparation_warning(path, exc)
+                record_unreadable(path, exc)
                 return 0
             if path_is_file:
                 candidates = [path]
             elif path_is_dir:
                 candidates = []
                 for current, dirs, names in os.walk(
-                    path,
+                    _windows_long_path(path, force=True),
                     onerror=record_walk_error,
                 ):
                     dirs[:] = [
                         name for name in dirs
                         if name.casefold() not in excluded_names
-                        and os.path.normcase(os.path.abspath(str(Path(current) / name))) not in excluded
+                        and not name.casefold().startswith("migracion_")
+                        and _path_key(Path(current) / name) not in excluded
                         and not is_locked_system_file(Path(current) / name)
                         and not scan_is_reparse_point(Path(current) / name)
                     ]
@@ -688,7 +1364,7 @@ class MigrationEngine:
             size = 0
             for item in candidates:
                 try:
-                    if os.path.normcase(os.path.abspath(str(item))) in excluded:
+                    if _path_key(item) in excluded:
                         continue
                     if is_locked_system_file(item):
                         continue
@@ -698,20 +1374,32 @@ class MigrationEngine:
                         continue
                     if allowed_extensions is not None and item.suffix.casefold() not in allowed_extensions:
                         continue
-                    size += item.stat().st_size
+                    size += os.stat(_windows_long_path(item)).st_size
                 except OSError as exc:
-                    unreadable[0] += 1
-                    self._record_preparation_warning(item, exc)
+                    record_unreadable(item, exc, include_missing=True)
             return size
 
         total = 0
         if self.blocks.get("root"):
             for item in self._iterdir(self.source_root, warn_only=True):
+                if item.name.casefold().startswith("migracion_"):
+                    self.tracer.record_issue(
+                        "aviso",
+                        "Paquete previo omitido durante la estimación.",
+                        step="Estimación del tamaño y espacio disponible",
+                        path=item,
+                        operation="skip previous package",
+                    )
+                    continue
                 if (
                     not is_locked_system_file(item)
                     and item.name.casefold() not in ROOT_EXCLUDES
                 ):
-                    total += tree_size(item, excluded_paths=(self.destination,))
+                    total += tree_size(
+                        item,
+                        excluded_paths=(self.destination,),
+                        report_missing=True,
+                    )
 
         if self.blocks.get("programs"):
             for root_name in (
@@ -724,19 +1412,28 @@ class MigrationEngine:
                 for folder in self._iterdir(root, warn_only=True):
                     lower = folder.name.casefold()
                     if (
-                        scan_is_dir(folder)
+                        scan_is_dir(folder, include_missing=True)
                         and not is_locked_system_file(folder)
                         and lower not in PROGRAM_EXCLUDES
                         and not lower.startswith("windows ")
                         and not lower.startswith("microsoft ")
+                        and not lower.startswith("migracion_")
                     ):
-                        total += tree_size(folder, excluded_paths=(self.destination,))
+                        total += tree_size(
+                            folder,
+                            excluded_paths=(self.destination,),
+                            report_missing=True,
+                        )
 
         if self.blocks.get("profile"):
             for item in self._iterdir(self.profile_path, warn_only=True):
                 lower = item.name.casefold()
                 if not is_locked_system_file(item) and lower not in PROFILE_STANDARD:
-                    total += tree_size(item, excluded_paths=(self.destination,))
+                    total += tree_size(
+                        item,
+                        excluded_paths=(self.destination,),
+                        report_missing=True,
+                    )
 
         if self.blocks.get("appdata"):
             appdata = self.profile_path / "AppData"
@@ -770,11 +1467,12 @@ class MigrationEngine:
             ):
                 if scan_is_dir(browser_root):
                     for profile in self._iterdir(browser_root, warn_only=True):
-                        if scan_is_dir(profile):
+                        if scan_is_dir(profile, include_missing=True):
                             total += tree_size(
                                 profile,
                                 file_names=CHROMIUM_PROFILE_FILES,
                                 excluded_paths=(self.destination,),
+                                report_missing=True,
                             )
             firefox_root = appdata / "Roaming/Mozilla/Firefox"
             total += tree_size(
@@ -793,9 +1491,26 @@ class MigrationEngine:
                 excluded_dirs=outlook_excluded,
                 extensions={".pst", ".ost"},
                 excluded_paths=(self.destination,),
+                report_missing=True,
             )
 
+        if walk_errors:
+            self._record_warning_summary(
+                "Estimación del tamaño",
+                len(walk_errors),
+                [
+                    "{} ({})".format(path, error)
+                    for path, error in walk_errors[:3]
+                ],
+                "se omitieron rutas durante os.walk; revise los errores originales indicados.",
+            )
         if unreadable[0]:
+            self._record_warning_summary(
+                "Estimación del tamaño",
+                unreadable[0],
+                unreadable_examples,
+                "no se pudieron leer algunos elementos durante el cálculo.",
+            )
             self.log(
                 "AVISO: {} elemento(s) no se pudieron medir; la previsión puede variar."
                 .format(unreadable[0])
@@ -848,7 +1563,12 @@ class MigrationEngine:
         self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
 
     def _copy_all(self, report):
-        self._write_program_inventory(report)
+        with self.tracer.step(
+            "Generación del inventario de programas",
+            operation="inventario.json",
+            path=self.destination / "02_Programas_No_Microsoft" / "inventario.json",
+        ):
+            self._write_program_inventory(report)
         actions = {
             "root": self._copy_root,
             "programs": self._copy_programs,
@@ -916,6 +1636,11 @@ class MigrationEngine:
         self.current_block = label
         failures_before = len(self.failures)
         stats_before = self.copy_stats.get(label, {"completadas": 0, "fallidas": 0}).copy()
+        token = self.tracer.begin_step(
+            "Copia del bloque: " + label,
+            operation=key or label,
+            path=self.source_root,
+        )
         try:
             action()
             failure_count = len(self.failures) - failures_before
@@ -950,17 +1675,34 @@ class MigrationEngine:
             self.failures.append(failure)
             self.log("ERROR en " + label + ": " + str(exc))
             result = {"bloque": label, "clave": key, "estado": "Fallido", "detalle": str(exc)}
+        self.tracer.end_step(
+            token,
+            "error" if result["estado"] == "Fallido" else "ok",
+            detail=result["detalle"],
+        )
         self.block_results.append(result)
         self.log(label + ": " + result["estado"] + ".")
         return result
 
-    @staticmethod
-    def _failure(block, reason, retry, source=None):
+    def _failure(self, block, reason, retry, source=None):
+        diagnosis = self.tracer.diagnose_failure(
+            message=reason,
+            path=source,
+            operation=block,
+        )
+        self.tracer.record_issue(
+            "error",
+            reason,
+            step=block,
+            path=source,
+            operation=block,
+        )
         return {
             "bloque": block,
             "ruta": str(source) if source is not None else "",
             "causa": reason,
             "reintento": retry,
+            **diagnosis,
         }
 
     def _record_permission_failure(self, path, error):
@@ -978,7 +1720,7 @@ class MigrationEngine:
     def _request_profile_unlock(self):
         if self.offline and not self._profile_unlock_attempted:
             self._profile_unlock_attempted = True
-            unlock_profile_folder(self.profile_path, self.log)
+            unlock_profile_folder(self.profile_path, self.log, self.tracer)
 
     def _prepare_profile_access(self):
         if not self.offline:
@@ -1006,19 +1748,30 @@ class MigrationEngine:
 
     def _record_preparation_warning(self, path, error):
         warning = "Se omitió la ruta {} durante el inventario: {}".format(path, error)
+        self._record_warning(warning)
+
+    def _record_warning(self, warning):
         if warning not in self.preparation_warnings:
             self.preparation_warnings.append(warning)
             self.log("AVISO: " + warning)
 
+    def _record_warning_summary(self, category, count, examples, detail):
+        if not count:
+            return
+        message = "{}: se omitieron {} ruta(s). {}".format(category, count, detail)
+        if examples:
+            message += " Ejemplos: " + ", ".join(examples) + "."
+        self._record_warning(message)
+
     def _iterdir(self, path, warn_only=False):
         path = Path(path)
         try:
-            entries = list(path.iterdir())
+            entries = list(Path(_windows_long_path(path)).iterdir())
         except PermissionError as exc:
             if self.offline and path == self.profile_path:
                 self._request_profile_unlock()
                 try:
-                    entries = list(path.iterdir())
+                    entries = list(Path(_windows_long_path(path)).iterdir())
                 except OSError as retry_exc:
                     self._record_preparation_warning(path, retry_exc)
                     if not warn_only and isinstance(retry_exc, PermissionError):
@@ -1032,6 +1785,8 @@ class MigrationEngine:
         except (FileNotFoundError, NotADirectoryError):
             return
         except OSError as exc:
+            if _is_missing_path_error(exc):
+                return
             self._record_preparation_warning(path, exc)
             return
 
@@ -1045,6 +1800,16 @@ class MigrationEngine:
         warnings = list(dict.fromkeys(
             report.get("limitaciones", []) + self.preparation_warnings,
         ))
+        for issue in self.tracer.issues():
+            if issue["estado"] != "aviso":
+                continue
+            warning = "{} Causa probable: {} Acción sugerida: {}".format(
+                issue["error_original"],
+                issue["causa_probable"],
+                issue["accion_sugerida"],
+            )
+            if warning not in warnings:
+                warnings.append(warning)
         cancelled = bool(self.cancel_event and self.cancel_event.is_set())
         if cancelled:
             warnings.append(
@@ -1095,6 +1860,7 @@ class MigrationEngine:
         text_path = report_dir / "RESUMEN_TRASPASO.txt"
         summary["informe_txt"] = str(text_path)
         summary["informe_json"] = str(json_path)
+        summary.update(self.tracer.output_paths())
         json_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         lines = [
             "RESUMEN DEL TRASPASO",
@@ -1102,6 +1868,8 @@ class MigrationEngine:
             "Estado: " + summary["estado"],
             "Origen: " + summary["origen"],
             "Destino: " + summary["destino"],
+            "Traza de diagnóstico: " + summary["traza_diagnostico"],
+            "Documento de fallos: " + summary["diagnostico_fallos"],
             "",
             "RESULTADO POR BLOQUE",
             "--------------------",
@@ -1116,7 +1884,9 @@ class MigrationEngine:
                     "- Bloque: " + failure["bloque"],
                     "  Ruta: " + failure.get("ruta", ""),
                     "  Causa: " + failure["causa"],
+                    "  Causa probable: " + failure.get("causa_probable", ""),
                     "  Reintento: " + failure["reintento"],
+                    "  Acción sugerida: " + failure.get("accion_sugerida", ""),
                 ])
         else:
             lines.append("No se detectaron fallos.")
@@ -1141,38 +1911,61 @@ class MigrationEngine:
             self.log("Omitido archivo del sistema o hive del Registro: " + str(source))
             return
         try:
-            source_is_dir = source.is_dir()
+            source_is_dir = stat.S_ISDIR(os.stat(_windows_long_path(source)).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            self.log("Omitido (no existe): " + str(source))
+            return
         except PermissionError as exc:
+            self._record_permission_failure(source, exc)
+            return
+        except OSError as exc:
+            if _is_missing_path_error(exc):
+                self.log("Omitido (no existe): " + str(source))
+                return
             self._record_permission_failure(source, exc)
             return
         if not source_is_dir:
             self.log("Omitido (no existe): " + str(source))
             return
-        target.mkdir(parents=True, exist_ok=True)
+        Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
         command = [
-            "robocopy.exe", str(source), str(target), "/E", "/ZB", "/R:2", "/W:2",
+            "robocopy.exe", _windows_long_path(source), _windows_long_path(target),
+            "/E", "/ZB", "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
         command.extend(["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS))
         command.extend([
             "/XD",
-            str(self.source_root / "Windows" / "System32" / "config"),
+            _windows_long_path(self.source_root / "Windows" / "System32" / "config"),
         ])
         try:
-            source_resolved = source.resolve()
-            target_resolved = target.resolve()
-            if os.path.commonpath([str(source_resolved), str(target_resolved)]).lower() == str(source_resolved).lower():
-                if target_resolved == source_resolved:
+            source_resolved = Path(_windows_long_path(source)).resolve()
+            target_resolved = Path(_windows_long_path(target)).resolve()
+            source_key = _path_key(source_resolved)
+            target_key = _path_key(target_resolved)
+            if os.path.commonpath([source_key, target_key]) == source_key:
+                if target_key == source_key:
                     self.log("Omitido para evitar copiar una carpeta sobre sí misma: " + str(source))
                     return
-                exclude_dirs = list(exclude_dirs or []) + [self.destination.resolve()]
+                exclude_dirs = list(exclude_dirs or []) + [
+                    Path(_windows_long_path(self.destination)).resolve()
+                ]
         except (OSError, ValueError):
             pass
         if exclude_dirs:
-            command.extend(["/XD"] + [str(p) for p in exclude_dirs])
+            command.extend(["/XD"] + [_windows_long_path(p) for p in exclude_dirs])
         if files:
             command.extend(files)
         self.log("Copiando: " + str(source) + " -> " + str(target))
+        trace_token = self.tracer.begin_step(
+            "Ejecución de Robocopy",
+            operation="robocopy.exe",
+            path=source,
+            detail=subprocess.list2cmdline(command),
+        )
+        process = None
+        reader = None
+        cancelled = False
         try:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1180,15 +1973,33 @@ class MigrationEngine:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             output_lines = queue.Queue()
+            reader_errors = []
 
             def read_output():
-                for output_line in process.stdout:
-                    output_lines.put(output_line)
+                try:
+                    if process.stdout is not None:
+                        for output_line in process.stdout:
+                            output_lines.put(output_line)
+                except OSError as exc:
+                    reader_errors.append(exc)
 
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
             last_report = time.monotonic()
             while process.poll() is None:
+                if (
+                    not cancelled
+                    and self.cancel_event
+                    and self.cancel_event.is_set()
+                    and process.poll() is None
+                ):
+                    cancelled = True
+                    self.log("AVISO: cancelación solicitada; deteniendo Robocopy en " + str(source))
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
                 try:
                     line = output_lines.get(timeout=1)
                     if line.strip():
@@ -1205,6 +2016,22 @@ class MigrationEngine:
                 if line.strip():
                     self.log("  " + line.strip())
             code = process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+            if reader_errors:
+                self._record_warning_summary(
+                    "Salida de Robocopy",
+                    len(reader_errors),
+                    ["{}: {}".format(source, reader_errors[0])],
+                    "no se pudo leer toda la salida del proceso.",
+                )
+            if cancelled:
+                detail = "Robocopy se detuvo tras recibir la solicitud de cancelación."
+                self.tracer.end_step(
+                    trace_token, "aviso", detail, exit_code=code,
+                )
+                self._record_warning(detail + " Ruta: " + str(source))
+                return
             if code >= 8:
                 stats = self.copy_stats.setdefault(
                     self.current_block, {"completadas": 0, "fallidas": 0},
@@ -1226,14 +2053,29 @@ class MigrationEngine:
                     ),
                     source=source,
                 ))
+                self.tracer.end_step(
+                    trace_token,
+                    "error",
+                    detail=reason,
+                    error=reason,
+                    exit_code=code,
+                )
                 self.log("ERROR Robocopy (" + str(code) + ") en " + str(source))
             else:
                 stats = self.copy_stats.setdefault(
                     self.current_block, {"completadas": 0, "fallidas": 0},
                 )
                 stats["completadas"] += 1
+                self.tracer.end_step(
+                    trace_token,
+                    detail="Robocopy finalizó con código {}.".format(code),
+                    exit_code=code,
+                )
                 self.log("Robocopy completado (código " + str(code) + ").")
         except OSError as exc:
+            self.tracer.end_step(
+                trace_token, "error", str(exc), error=exc,
+            )
             stats = self.copy_stats.setdefault(
                 self.current_block, {"completadas": 0, "fallidas": 0},
             )
@@ -1248,6 +2090,42 @@ class MigrationEngine:
                 source=source,
             ))
             self.log("ERROR al ejecutar Robocopy: " + str(exc))
+        finally:
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                except OSError as cleanup_error:
+                    self.tracer.record_issue(
+                        "aviso",
+                        "No se pudo detener limpiamente Robocopy: {}".format(cleanup_error),
+                        step="Cierre de Robocopy",
+                        path=source,
+                        operation="robocopy.exe",
+                        error=cleanup_error,
+                    )
+                if reader is not None:
+                    reader.join()
+                if (
+                    process.stdout is not None
+                    and not process.stdout.closed
+                ):
+                    try:
+                        process.stdout.close()
+                    except OSError as close_error:
+                        self.tracer.record_issue(
+                            "aviso",
+                            "No se pudo cerrar la salida de Robocopy: {}".format(close_error),
+                            step="Cierre de Robocopy",
+                            path=source,
+                            operation="robocopy.exe",
+                            error=close_error,
+                        )
 
     def _copy_root(self):
         target = self.destination / "01_Raiz_Disco"
@@ -1255,45 +2133,116 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             try:
+                os.lstat(_windows_long_path(item))
                 if _is_reparse_point(item):
+                    self.tracer.record_issue(
+                        "aviso",
+                        "Se omitió un punto de reanálisis para evitar seguir una unión.",
+                        step="Copia de raíz del disco",
+                        path=item,
+                        operation="reparse point",
+                    )
                     self.log("Omitido punto de reanálisis: " + str(item))
                     continue
                 if item.name.casefold() in ROOT_EXCLUDES:
                     continue
-                if item.resolve() == self.destination.resolve():
+                if item.name.casefold().startswith("migracion_"):
+                    self.tracer.record_issue(
+                        "aviso",
+                        "Paquete previo omitido dentro del origen.",
+                        step="Copia de raíz del disco",
+                        path=item,
+                        operation="skip previous package",
+                    )
+                    self.log("AVISO: paquete previo omitido: " + str(item))
+                    continue
+                item_path = Path(_windows_long_path(item))
+                if _path_key(item_path) == _path_key(self.destination):
                     self.log("Omitida la carpeta de destino.")
                     continue
-                if item.is_dir():
-                    self._robocopy(item, target / item.name)
-                elif item.is_file():
-                    target.mkdir(parents=True, exist_ok=True)
+                item_mode = os.stat(_windows_long_path(item)).st_mode
+                if stat.S_ISDIR(item_mode):
+                    self._robocopy(item_path, target / item.name)
+                elif stat.S_ISREG(item_mode):
+                    Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
                     self._robocopy(item.parent, target, files=[item.name])
-            except PermissionError as exc:
-                self._record_permission_failure(item, exc)
+            except OSError as exc:
+                self._record_preparation_warning(item, exc)
 
     def _copy_programs(self):
         inventory_dir = self.destination / "02_Programas_No_Microsoft"
-        inventory_dir.mkdir(parents=True, exist_ok=True)
+        Path(_windows_long_path(inventory_dir)).mkdir(parents=True, exist_ok=True)
         roots = [self.source_root / "Program Files", self.source_root / "Program Files (x86)"]
         roots += [self.source_root / "Archivos de programa", self.source_root / "Archivos de programa (x86)"]
+        unreadable = 0
+        examples = []
+
+        def record_unreadable(path, error):
+            nonlocal unreadable
+            unreadable += 1
+            if len(examples) < 3:
+                examples.append("{} ({})".format(path, error))
+
         for root in roots:
-            for folder in self._iterdir(root):
+            try:
+                os.lstat(_windows_long_path(root))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                record_unreadable(root, exc)
+                continue
+            if _is_reparse_point(root):
+                self.tracer.record_issue(
+                    "aviso",
+                    "Se omite la raíz de Program Files por ser un punto de reanálisis.",
+                    step="Copia de programas",
+                    path=root,
+                    operation="reparse point",
+                )
+                self.log("AVISO: se omitió una unión o punto de reanálisis de Program Files: " + str(root))
+                continue
+            try:
+                root_mode = os.stat(_windows_long_path(root)).st_mode
+            except OSError as exc:
+                record_unreadable(root, exc)
+                continue
+            if not stat.S_ISDIR(root_mode):
+                continue
+            for folder in self._iterdir(root, warn_only=True):
                 if self.cancel_event and self.cancel_event.is_set():
+                    self._record_warning_summary(
+                        "Carpetas de programas", unreadable, examples,
+                        "se omitieron elementos inaccesibles; consulte inventario.json.",
+                    )
                     return
                 try:
+                    os.lstat(_windows_long_path(folder))
                     if _is_reparse_point(folder):
-                        self.log("Omitido punto de reanálisis: " + str(folder))
+                        self.tracer.record_issue(
+                            "aviso",
+                            "Se omite una carpeta de Program Files por ser un punto de reanálisis.",
+                            step="Copia de programas",
+                            path=folder,
+                            operation="reparse point",
+                        )
+                        self.log("AVISO: omitido punto de reanálisis de Program Files: " + str(folder))
                         continue
                     lower = folder.name.casefold()
+                    folder_mode = os.stat(_windows_long_path(folder)).st_mode
                     if (
-                        folder.is_dir()
+                        stat.S_ISDIR(folder_mode)
                         and lower not in PROGRAM_EXCLUDES
                         and not lower.startswith("windows ")
                         and not lower.startswith("microsoft ")
+                        and not lower.startswith("migracion_")
                     ):
                         self._robocopy(folder, inventory_dir / root.name / folder.name)
-                except PermissionError as exc:
-                    self._record_permission_failure(folder, exc)
+                except OSError as exc:
+                    record_unreadable(folder, exc)
+        self._record_warning_summary(
+            "Carpetas de programas", unreadable, examples,
+            "se omitieron elementos inaccesibles; consulte inventario.json.",
+        )
 
     def _copy_profile(self):
         target = self.destination / "03_Perfil" / self.profile_name
@@ -1347,6 +2296,54 @@ class MigrationEngine:
         self._copy_browser_data(appdata, target)
 
     def _copy_browser_data(self, appdata, target):
+        scan_issue_count = [0]
+        scan_issue_examples = []
+
+        def record_scan_issue(path, error):
+            scan_issue_count[0] += 1
+            if len(scan_issue_examples) < 3:
+                scan_issue_examples.append("{} ({})".format(path, error))
+
+        def scan_directory(path):
+            try:
+                details = os.lstat(_windows_long_path(path))
+            except OSError as exc:
+                if not _is_missing_path_error(exc):
+                    record_scan_issue(path, exc)
+                return False
+            if getattr(details, "st_file_attributes", 0) & 0x400:
+                record_scan_issue(path, "punto de reanálisis omitido")
+                return False
+            return stat.S_ISDIR(details.st_mode)
+
+        def scan_file(path):
+            try:
+                details = os.lstat(_windows_long_path(path))
+            except OSError as exc:
+                if not _is_missing_path_error(exc):
+                    record_scan_issue(path, exc)
+                return False
+            if getattr(details, "st_file_attributes", 0) & 0x400:
+                record_scan_issue(path, "punto de reanálisis omitido")
+                return False
+            return stat.S_ISREG(details.st_mode)
+
+        def scan_children(path):
+            try:
+                return [
+                    Path(_strip_windows_long_path(item))
+                    for item in Path(_windows_long_path(path)).iterdir()
+                ]
+            except OSError as exc:
+                record_scan_issue(path, exc)
+                return []
+
+        def record_walk_error(error):
+            record_scan_issue(
+                getattr(error, "filename", None) or appdata,
+                error,
+            )
+
         chromium_roots = (
             ("Chrome", appdata / "Local" / "Google" / "Chrome" / "User Data"),
             ("Edge", appdata / "Local" / "Microsoft" / "Edge" / "User Data"),
@@ -1355,45 +2352,72 @@ class MigrationEngine:
         self.log("AVISO: " + CHROMIUM_CREDENTIAL_NOTICE)
         for browser, root in chromium_roots:
             if self.cancel_event and self.cancel_event.is_set():
-                return
+                break
             copied = 0
-            if root.is_dir():
-                for profile in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+            if scan_directory(root):
+                for profile in sorted(scan_children(root), key=lambda item: item.name.casefold()):
                     if self.cancel_event and self.cancel_event.is_set():
-                        return
-                    if not profile.is_dir() or self._path_inside_destination(profile):
+                        break
+                    if profile.name.casefold().startswith("migracion_"):
+                        record_scan_issue(profile, "paquete de migración previo omitido")
+                        continue
+                    if not scan_directory(profile) or self._path_inside_destination(profile):
                         continue
                     profile_target = target / "Navegadores" / browser / profile.name
                     for filename in CHROMIUM_PROFILE_FILES:
                         source = profile / filename
-                        if source.is_file() and not self._path_inside_destination(source):
+                        if scan_file(source) and not self._path_inside_destination(source):
                             self._robocopy(profile, profile_target, files=[filename])
                             copied += 1
             self.log("{}: {} archivo(s) de perfil copiados.".format(browser, copied))
+
+        if self.cancel_event and self.cancel_event.is_set():
+            if scan_issue_count[0]:
+                self._record_warning_summary(
+                    "Datos de navegadores",
+                    scan_issue_count[0],
+                    scan_issue_examples,
+                    "se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos.",
+                )
+            return
 
         firefox_root = appdata / "Roaming" / "Mozilla" / "Firefox"
         firefox_target = target / "Navegadores" / "Firefox"
         firefox_copied = 0
         profiles_ini = firefox_root / "profiles.ini"
-        if profiles_ini.is_file() and not self._path_inside_destination(profiles_ini):
+        if scan_file(profiles_ini) and not self._path_inside_destination(profiles_ini):
             self._robocopy(firefox_root, firefox_target, files=["profiles.ini"])
             firefox_copied += 1
-        if firefox_root.is_dir():
-            for current, dirs, names in os.walk(firefox_root):
+        if scan_directory(firefox_root):
+            for current, dirs, names in os.walk(
+                _windows_long_path(firefox_root, force=True),
+                onerror=record_walk_error,
+            ):
                 if self.cancel_event and self.cancel_event.is_set():
                     break
-                dirs[:] = [
-                    name for name in dirs
-                    if name.casefold() not in {"cache", "startupcache", "crashes"}
-                    and not self._path_inside_destination(Path(current) / name)
-                ]
+                current_path = Path(_strip_windows_long_path(current))
+                kept_dirs = []
+                for name in dirs:
+                    child = current_path / name
+                    if name.casefold() in {"cache", "startupcache", "crashes"}:
+                        continue
+                    if name.casefold().startswith("migracion_"):
+                        record_scan_issue(child, "paquete de migración previo omitido")
+                        continue
+                    if self._path_inside_destination(child):
+                        continue
+                    if scan_directory(child):
+                        kept_dirs.append(name)
+                dirs[:] = kept_dirs
                 for name in names:
                     if name.casefold() not in FIREFOX_PROFILE_FILES:
                         continue
                     if self.cancel_event and self.cancel_event.is_set():
                         break
-                    source = Path(current) / name
+                    source = current_path / name
                     if self._path_inside_destination(source):
+                        continue
+                    if not scan_file(source):
                         continue
                     relative_parent = source.parent.relative_to(firefox_root)
                     self._robocopy(
@@ -1403,11 +2427,24 @@ class MigrationEngine:
                     )
                     firefox_copied += 1
         self.log("Firefox: {} archivo(s) de perfil copiados.".format(firefox_copied))
+        if scan_issue_count[0]:
+            self._record_warning_summary(
+                "Datos de navegadores",
+                scan_issue_count[0],
+                scan_issue_examples,
+                "se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos.",
+            )
 
     def _copy_outlook(self, report):
         target = self.destination / "05_Outlook_Certificados"
         registry_dir = target / "Perfiles_Registro"
-        registry_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            Path(_windows_long_path(registry_dir)).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._record_warning(
+                "No se pudo preparar la carpeta de exportación del Registro {}: {}"
+                .format(registry_dir, exc)
+            )
         registry_paths = {
             r"Software\Microsoft\Office\16.0\Outlook\Profiles": "Outlook_16.reg",
             r"Software\Microsoft\Office\15.0\Outlook\Profiles": "Outlook_15.reg",
@@ -1419,19 +2456,67 @@ class MigrationEngine:
         exported_paths = {
             item.get("registro") for item in outlook_profiles if item.get("registro")
         }
+
+        def remove_partial_export(path):
+            try:
+                Path(_windows_long_path(path)).unlink(missing_ok=True)
+            except OSError as exc:
+                self._record_warning(
+                    "No se pudo retirar la exportación incompleta {}: {}".format(path, exc)
+                )
+
         for key, filename in registry_paths.items():
             if self.cancel_event and self.cancel_event.is_set():
                 return
             if key not in exported_paths:
                 continue
+            registry_path = hive + "\\" + key
+            query = self.tracer.run_subprocess(
+                ["reg.exe", "query", registry_path],
+                "Consulta de clave de Outlook",
+                path=registry_path,
+                status_for_result=lambda result: (
+                    "ok" if result.returncode == 0 else
+                    "aviso" if _registry_key_missing(result) else "error"
+                ),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if query.returncode:
+                reason = query.stderr.strip() or query.stdout.strip()
+                missing_key = _registry_key_missing(query)
+                if self.offline or missing_key:
+                    self._record_warning(
+                        "No se exportó la clave de Outlook {} porque no está disponible: {}"
+                        .format(key, reason or "la clave no existe en el hive consultado.")
+                    )
+                    continue
             output = registry_dir / filename
-            result = subprocess.run(
-                ["reg.exe", "export", hive + "\\" + key, str(output), "/y"],
-                capture_output=True, text=True, errors="replace",
+            result = self.tracer.run_subprocess(
+                ["reg.exe", "export", registry_path, _windows_long_path(output), "/y"],
+                "Exportación de clave de Outlook",
+                path=registry_path,
+                status_for_result=lambda command_result: (
+                    "ok" if command_result.returncode == 0 else
+                    "aviso" if self.offline or _registry_key_missing(command_result)
+                    else "error"
+                ),
+                capture_output=True,
+                text=True,
+                errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode:
                 reason = result.stderr.strip() or result.stdout.strip() or "reg export devolvió error."
+                if self.offline or _registry_key_missing(result):
+                    self._record_warning(
+                        "No se exportó la clave de Outlook {} porque no está disponible: {}"
+                        .format(key, reason)
+                    )
+                    remove_partial_export(output)
+                    continue
                 self.failures.append(self._failure(
                     self.current_block,
                     "No se pudo exportar la clave de registro {}: {}".format(key, reason),
@@ -1440,38 +2525,100 @@ class MigrationEngine:
                     source=output,
                 ))
                 self.log("Perfil de Outlook no exportado (" + key + "): " + reason)
-                if output.exists():
-                    output.unlink()
+                remove_partial_export(output)
             elif self.offline:
                 mount_prefix = ("HKEY_USERS\\TraspasoOffline_" + str(os.getpid())).encode("utf-16le")
                 current_user_prefix = "HKEY_CURRENT_USER".encode("utf-16le")
-                contents = output.read_bytes()
-                if mount_prefix in contents:
-                    output.write_bytes(contents.replace(mount_prefix, current_user_prefix))
-                else:
-                    self.log("AVISO: no se pudo normalizar la raíz del hive en " + filename)
+                try:
+                    output_path = Path(_windows_long_path(output))
+                    contents = output_path.read_bytes()
+                    if mount_prefix in contents:
+                        output_path.write_bytes(
+                            contents.replace(mount_prefix, current_user_prefix)
+                        )
+                    else:
+                        self.log("AVISO: no se pudo normalizar la raíz del hive en " + filename)
+                except OSError as exc:
+                    self._record_warning(
+                        "No se pudo normalizar la exportación {}: {}".format(output, exc)
+                    )
         if not exported_paths:
             self.log("No se detectaron perfiles de Outlook que necesiten exportación del registro.")
 
         outlook_files = target / "Archivos_PST_OST"
         excluded = {"cache", "code cache", "temp", "temporary internet files", "windows"}
         found = 0
-        for current, dirs, names in os.walk(self.profile_path):
+        walk_issues = []
+
+        def record_walk_error(error):
+            walk_issues.append((
+                getattr(error, "filename", None) or self.profile_path,
+                error,
+            ))
+
+        def is_safe_walk_directory(path):
+            try:
+                details = os.lstat(_windows_long_path(path))
+            except OSError as exc:
+                walk_issues.append((path, exc))
+                return False
+            if getattr(details, "st_file_attributes", 0) & 0x400:
+                walk_issues.append((path, "punto de reanálisis omitido"))
+                return False
+            return stat.S_ISDIR(details.st_mode)
+
+        def is_safe_data_file(path):
+            try:
+                details = os.lstat(_windows_long_path(path))
+            except OSError as exc:
+                walk_issues.append((path, exc))
+                return False
+            if getattr(details, "st_file_attributes", 0) & 0x400:
+                walk_issues.append((path, "punto de reanálisis omitido"))
+                return False
+            return stat.S_ISREG(details.st_mode)
+
+        for current, dirs, names in os.walk(
+            _windows_long_path(self.profile_path, force=True),
+            onerror=record_walk_error,
+        ):
             if self.cancel_event and self.cancel_event.is_set():
                 break
-            dirs[:] = [
-                d for d in dirs
-                if d.lower() not in excluded and not self._path_inside_destination(Path(current) / d)
-            ]
+            current_path = Path(_strip_windows_long_path(current))
+            kept_dirs = []
+            for directory in dirs:
+                child = current_path / directory
+                if directory.casefold() in excluded:
+                    continue
+                if directory.casefold().startswith("migracion_"):
+                    walk_issues.append((child, "paquete de migración previo omitido"))
+                    continue
+                if self._path_inside_destination(child):
+                    continue
+                if is_safe_walk_directory(child):
+                    kept_dirs.append(directory)
+            dirs[:] = kept_dirs
             for name in names:
-                if name.lower().endswith((".pst", ".ost")):
-                    source = Path(current) / name
+                if name.casefold().endswith((".pst", ".ost")):
+                    source = current_path / name
                     if self._path_inside_destination(source):
+                        continue
+                    if not is_safe_data_file(source):
                         continue
                     self._robocopy(source.parent, outlook_files / source.parent.relative_to(self.profile_path),
                                    files=[source.name])
                     found += 1
         self.log("Archivos PST/OST localizados: " + str(found))
+        if walk_issues:
+            self._record_warning_summary(
+                "Archivos PST/OST",
+                len(walk_issues),
+                [
+                    "{} ({})".format(path, error)
+                    for path, error in walk_issues[:3]
+                ],
+                "se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos.",
+            )
         if self.cancel_event and self.cancel_event.is_set():
             return
         if not self.offline and self.cert_password:
@@ -1580,7 +2727,7 @@ def validate_destination(destination, required_bytes=None):
             )
 
 
-def valid_profile_path(volume, profile_name, log=None):
+def valid_profile_path(volume, profile_name, log=None, tracer=None):
     if not profile_name or Path(profile_name).name != profile_name:
         raise MigrationError("Seleccione un perfil válido.")
     root = Path(volume)
@@ -1595,7 +2742,11 @@ def valid_profile_path(volume, profile_name, log=None):
         selected_drive = os.path.normcase(os.path.abspath(str(root)))
         if selected_drive == current_drive:
             raise MigrationError("El perfil seleccionado no está accesible.")
-        unlock_profile_folder(candidate, log or (lambda _message: None))
+        unlock = unlock_profile_folder
+        if tracer is not None:
+            unlock(candidate, log or (lambda _message: None), tracer)
+        else:
+            unlock(candidate, log or (lambda _message: None))
         try:
             candidate_is_dir = stat.S_ISDIR(candidate.stat().st_mode)
         except OSError as exc:

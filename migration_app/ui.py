@@ -1,9 +1,13 @@
 """Interfaz moderna de escritorio con Flet."""
 
+import asyncio
 import json
+import os
 import platform
 import re
+import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -15,6 +19,7 @@ from .engine import (
     COPY_BLOCKS,
     MigrationEngine,
     MigrationError,
+    StepTracer,
     current_profile,
     current_user_name,
     detect_volumes,
@@ -23,6 +28,8 @@ from .engine import (
     list_profiles,
     open_browser_password_manager,
     relaunch_as_admin,
+    _strip_windows_long_path,
+    _windows_long_path,
     valid_profile_path,
     validate_destination,
 )
@@ -30,14 +37,19 @@ from .support_scripts import RESTORE_PS
 from .transactions import latest_transaction, revert_transaction
 
 
+_run_tracer = None
+
+
 class MigrationApp:
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, tracer=None):
         self.page = page
+        self.tracer = tracer or StepTracer()
         self.running = False
         self.cancel_event = threading.Event()
         self._active_transaction = None
         self._active_operation = None
         self._exit_confirmation_open = False
+        self._pending_log_messages = []
         self.file_picker = ft.FilePicker()
         self.page.services.append(self.file_picker)
         self.method = None
@@ -48,6 +60,7 @@ class MigrationApp:
         self._refresh_restore_users()
         self._update_method_controls()
         self.refresh_volumes()
+        self._log("Trazado de diagnóstico: " + str(self.tracer.trace_path))
 
     def _build(self):
         self.page.title = "Traspasos | Migración a Windows 11"
@@ -485,17 +498,15 @@ class MigrationApp:
             alignment=ft.MainAxisAlignment.END,
             wrap=True,
         )
-        self.log_list = ft.ListView(
-            controls=[
-                ft.Text(
-                    "El registro de actividad y el resumen final aparecerán aquí.",
-                    color=ft.Colors.BLUE_GREY_500,
-                    size=12,
-                )
-            ],
+        self.log_text = ft.TextField(
+            value="El registro de actividad y el resumen final aparecerán aquí.",
+            multiline=True,
+            read_only=True,
+            min_lines=8,
+            max_lines=8,
             expand=True,
-            spacing=6,
-            auto_scroll=True,
+            text_size=12,
+            border_color=ft.Colors.BLUE_GREY_200,
         )
         self.log_card = self._card(
             "Actividad y resultado",
@@ -511,7 +522,7 @@ class MigrationApp:
                     ),
                     self.progress,
                     self.transfer_time_text,
-                    ft.Container(content=self.log_list, height=170),
+                    ft.Container(content=self.log_text, height=170),
                 ],
                 spacing=8,
             ),
@@ -669,12 +680,12 @@ class MigrationApp:
         if docking:
             self.docking_destination_field.label = (
                 "Carpeta del paquete para restaurar"
-                if restoring else "El paquete se guardarÃ¡ en"
+                if restoring else "El paquete se guardará en"
             )
             self.docking_destination_field.hint_text = (
                 "Selecciona una carpeta de paquete existente."
                 if restoring else
-                "Se propone una carpeta en la raÃ­z del Windows actual; puedes cambiarla."
+                "Se propone una carpeta en la raíz del Windows actual; puedes cambiarla."
             )
         self.intermediate_output_section.visible = intermediate and self.action == "backup"
         self.intermediate_restore_section.visible = intermediate and self.action == "restore"
@@ -957,12 +968,21 @@ class MigrationApp:
 
     @staticmethod
     def _is_migration_package(path):
-        package = Path(path)
-        return (
-            package.is_dir()
-            and (package / "06_Scripts_Windows11" / "Restaurar_Windows11.ps1").is_file()
-            and (package / "06_Scripts_Windows11" / "restauracion_config.json").is_file()
-        )
+        package = Path(_strip_windows_long_path(path))
+        scripts = package / "06_Scripts_Windows11"
+        try:
+            return (
+                stat.S_ISDIR(os.stat(_windows_long_path(package)).st_mode)
+                and stat.S_ISDIR(os.stat(_windows_long_path(scripts)).st_mode)
+                and stat.S_ISREG(os.stat(
+                    _windows_long_path(scripts / "Restaurar_Windows11.ps1")
+                ).st_mode)
+                and stat.S_ISREG(os.stat(
+                    _windows_long_path(scripts / "restauracion_config.json")
+                ).st_mode)
+            )
+        except OSError:
+            return False
 
     @staticmethod
     def _safe_path_component(value):
@@ -1053,31 +1073,61 @@ class MigrationApp:
     def _discover_intermediate_packages(self, volume):
         root = Path(volume)
         candidates = [root]
-        try:
-            for first_level in root.iterdir():
-                if not first_level.is_dir():
-                    continue
-                candidates.append(first_level)
+        scan_errors = []
+
+        def record_scan_error(path, error):
+            if len(scan_errors) < 3:
+                scan_errors.append("{} ({})".format(path, error))
+
+        def child_directories(directory):
+            try:
+                entries = Path(_windows_long_path(directory)).iterdir()
+                children = [
+                    Path(_strip_windows_long_path(entry))
+                    for entry in entries
+                ]
+            except OSError as exc:
+                record_scan_error(directory, exc)
+                return []
+            directories = []
+            for child in children:
                 try:
-                    candidates.extend(
-                        child for child in first_level.iterdir() if child.is_dir()
-                    )
+                    details = os.lstat(_windows_long_path(child))
+                    if getattr(details, "st_file_attributes", 0) & 0x400:
+                        record_scan_error(child, "punto de reanálisis omitido")
+                    elif stat.S_ISDIR(details.st_mode):
+                        directories.append(child)
                 except OSError as exc:
-                    self._log("No se pudo explorar {}: {}".format(first_level, exc))
-        except OSError as exc:
-            self._log("No se pudo explorar la unidad {}: {}".format(root, exc))
+                    record_scan_error(child, exc)
+            return directories
+
+        for first_level in child_directories(root):
+            candidates.append(first_level)
+            if first_level.name.casefold().startswith("migracion_"):
+                continue
+            candidates.extend(child_directories(first_level))
+
         packages = []
         seen = set()
         for candidate in candidates:
             try:
                 key = str(candidate.resolve()).casefold()
-            except OSError:
+            except OSError as exc:
+                record_scan_error(candidate, exc)
                 key = str(candidate).casefold()
             if key in seen:
                 continue
             seen.add(key)
-            if self._is_migration_package(candidate):
-                packages.append(candidate)
+            try:
+                if self._is_migration_package(candidate):
+                    packages.append(candidate)
+            except OSError as exc:
+                record_scan_error(candidate, exc)
+        if scan_errors:
+            self._log(
+                "AVISO: búsqueda de paquetes omitió rutas inaccesibles o cambiantes. "
+                "Ejemplos: " + "; ".join(scan_errors)
+            )
         return sorted(
             packages,
             key=lambda package: (
@@ -1201,6 +1251,10 @@ class MigrationApp:
             self._start_backup()
 
     def _start_backup(self):
+        validation_token = self.tracer.begin_step(
+            "Validación de parámetros de extracción",
+            operation="_start_backup",
+        )
         try:
             if self.method == "docking":
                 destination = (self.docking_destination_field.value or "").strip()
@@ -1208,7 +1262,9 @@ class MigrationApp:
                     raise MigrationError("Indica la carpeta destino del paquete.")
                 volume = self.drive_dropdown.value
                 profile_name = self.profile_dropdown.value
-                profile_path = valid_profile_path(volume, profile_name, self._log)
+                profile_path = valid_profile_path(
+                    volume, profile_name, self._log, tracer=self.tracer,
+                )
                 source_root = Path(volume)
                 offline = True
                 if (
@@ -1269,9 +1325,13 @@ class MigrationApp:
                 if not cert_password:
                     raise MigrationError("Escribe una contraseña para cifrar los certificados PFX.")
         except (AttributeError, MigrationError, OSError) as exc:
+            self.tracer.end_step(
+                validation_token, "error", str(exc), error=exc,
+            )
             self._show_error(str(exc))
             return
 
+        self.tracer.end_step(validation_token, detail="Parámetros de extracción válidos.")
         if self.method == "intermediate":
             self._log("Paquete de extracción: " + destination)
         elif self.method == "network":
@@ -1291,6 +1351,10 @@ class MigrationApp:
         self.page.run_thread(self._backup_worker, *params)
 
     def _start_restore(self):
+        validation_token = self.tracer.begin_step(
+            "Validación de parámetros de restauración",
+            operation="_start_restore",
+        )
         try:
             if self.method == "intermediate":
                 package_value = self.intermediate_package_dropdown.value
@@ -1316,9 +1380,13 @@ class MigrationApp:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
         except (AttributeError, MigrationError, OSError) as exc:
+            self.tracer.end_step(
+                validation_token, "error", str(exc), error=exc,
+            )
             self._show_error(str(exc))
             return
 
+        self.tracer.end_step(validation_token, detail="Parámetros de restauración válidos.")
         transaction_id = uuid.uuid4().hex
         self._active_transaction = {
             "id": transaction_id,
@@ -1366,17 +1434,36 @@ class MigrationApp:
                 open_password_manager,
                 self._transfer_progress,
                 self.cancel_event,
+                tracer=self.tracer,
             )
             summary = engine.execute()
             summary["operacion"] = "backup"
             if self.cancel_event.is_set():
                 summary["estado"] = "Cancelado"
         except Exception as exc:
+            issue = self.tracer.record_issue(
+                "error",
+                str(exc),
+                step="Worker de extracción",
+                path=destination,
+                error=exc,
+            )
             summary = self._fatal_summary(
                 str(source_root), destination, str(exc),
                 "Comprueba las rutas, los permisos y el espacio disponible. El informe debe "
                 "poder guardarse antes de empezar cualquier copia.",
             )
+            summary["causa_probable"] = issue["causa_probable"]
+            summary["accion_sugerida"] = issue["accion_sugerida"]
+            summary["fallos"][0]["causa_probable"] = issue["causa_probable"]
+            summary["fallos"][0]["accion_sugerida"] = issue["accion_sugerida"]
+            try:
+                self.tracer.write_diagnostics()
+            except OSError as diagnostic_error:
+                self._log(
+                    "AVISO: no se pudo guardar el diagnóstico: {}".format(diagnostic_error)
+                )
+        summary.update(self.tracer.output_paths())
         self._finish(summary)
 
     def _restore_worker(
@@ -1727,7 +1814,18 @@ class MigrationApp:
         self.page.pop_dialog()
         self.page.window.prevent_close = False
         self.page.update(self.page.window)
-        await self.page.window.close()
+        token = self.tracer.begin_step(
+            "Cierre de la aplicación",
+            operation="window.close",
+        )
+        try:
+            await self.page.window.close()
+        except Exception as exc:
+            self.tracer.end_step(token, "error", str(exc), error=exc)
+            self.tracer.write_diagnostics()
+            raise
+        self.tracer.end_step(token, detail="Ventana cerrada.")
+        self.tracer.write_diagnostics()
 
     @staticmethod
     def _format_duration(seconds):
@@ -1783,6 +1881,23 @@ class MigrationApp:
         self.page.run_task(self._finish_on_ui, summary)
 
     async def _finish_on_ui(self, summary):
+        for failure in summary.get("fallos", []):
+            if not failure.get("causa_probable"):
+                issue = self.tracer.record_issue(
+                    "error",
+                    failure.get("causa", "Fallo sin descripción."),
+                    step=failure.get("bloque", "Operación"),
+                    path=failure.get("ruta"),
+                )
+                failure["causa_probable"] = issue["causa_probable"]
+                failure["accion_sugerida"] = (
+                    failure.get("reintento") or issue["accion_sugerida"]
+                )
+        try:
+            self.tracer.write_diagnostics()
+        except OSError as exc:
+            self._log("AVISO: no se pudo escribir el documento de diagnóstico: " + str(exc))
+        summary.update(self.tracer.output_paths())
         self.running = False
         self._active_operation = None
         self.start_button.disabled = False
@@ -1801,6 +1916,12 @@ class MigrationApp:
         else:
             self.status_text.value = "Proceso finalizado con errores"
         self._update_undo_availability()
+        await self._append_log(
+            "Trazado de pasos: " + summary["traza_diagnostico"]
+        )
+        await self._append_log(
+            "Diagnóstico de fallos: " + summary["diagnostico_fallos"]
+        )
         await self._append_log(self.status_text.value)
         self.page.update()
         self._show_summary(summary)
@@ -1810,6 +1931,8 @@ class MigrationApp:
             "Estado: {}".format(summary.get("estado", "Desconocido")),
             "Origen: {}".format(summary.get("origen", "")),
             "Destino: {}".format(summary.get("destino", "")),
+            "Trazado: {}".format(summary.get("traza_diagnostico", "")),
+            "Diagnóstico: {}".format(summary.get("diagnostico_fallos", "")),
             "",
             "RESULTADO POR BLOQUE",
             "--------------------",
@@ -1873,10 +1996,24 @@ class MigrationApp:
                                             selectable=True,
                                         ),
                                         ft.Text(
+                                            "Causa probable: "
+                                            + failure.get("causa_probable", ""),
+                                            color=ft.Colors.RED_900,
+                                            size=13,
+                                            selectable=True,
+                                        ),
+                                        ft.Text(
                                             "Solución: {}\n{}".format(
                                                 failure.get("reintento", ""),
                                                 manual_guidance,
                                             ),
+                                            color=ft.Colors.RED_900,
+                                            size=13,
+                                            selectable=True,
+                                        ),
+                                        ft.Text(
+                                            "Acción sugerida: "
+                                            + failure.get("accion_sugerida", ""),
                                             color=ft.Colors.RED_900,
                                             size=13,
                                             selectable=True,
@@ -1990,6 +2127,20 @@ class MigrationApp:
         self._start_backup()
 
     def _show_error(self, message):
+        issue = self.tracer.record_issue(
+            "error",
+            message,
+            step="Validación de la interfaz",
+        )
+        try:
+            self.tracer.write_diagnostics()
+        except OSError as exc:
+            message += "\nNo se pudo guardar el diagnóstico: {}".format(exc)
+        message = "{}\n\nCausa probable: {}\nAcción sugerida: {}".format(
+            message,
+            issue["causa_probable"],
+            issue["accion_sugerida"],
+        )
         self.status_text.value = "Revisa los datos indicados antes de continuar."
         self._log("ERROR: " + message)
         dialog = ft.AlertDialog(
@@ -2004,23 +2155,103 @@ class MigrationApp:
         self.page.update()
 
     def _log(self, message):
-        self.page.run_task(self._append_log, str(message))
+        message = str(message)
+        normalized = message.lstrip().casefold()
+        if (
+            normalized.startswith(("aviso:", "error"))
+            and "causa probable:" not in normalized
+        ):
+            status = "error" if normalized.startswith("error") else "aviso"
+            issue = self.tracer.record_issue(status, message)
+            message += "\nCausa probable: {} Acción sugerida: {}".format(
+                issue["causa_probable"], issue["accion_sugerida"],
+            )
+        self.page.run_task(self._append_log, message)
 
     async def _append_log(self, message):
-        self.log_list.controls.append(
-            ft.Text(message, size=12, selectable=True, color=ft.Colors.BLUE_GREY_800),
-        )
-        if len(self.log_list.controls) > 250:
-            del self.log_list.controls[0]
+        if not hasattr(self, "_pending_log_messages"):
+            self._pending_log_messages = []
+        self._pending_log_messages.append(str(message))
+        await asyncio.sleep(0.05)
+        pending_messages = self._pending_log_messages
+        self._pending_log_messages = []
+        if not pending_messages:
+            return
+        lines = (self.log_text.value or "").splitlines()
+        if lines == ["El registro de actividad y el resumen final aparecerán aquí."]:
+            lines.clear()
+        lines.extend(pending_messages)
+        self.log_text.value = "\n".join(lines[-250:])
         self.page.update()
 
 
 def main(page: ft.Page):
-    MigrationApp(page)
+    MigrationApp(page, tracer=_run_tracer)
 
 
 def run():
-    if platform.system() == "Windows" and not is_admin():
-        if relaunch_as_admin():
-            return
-    ft.run(main, name="Migración a Windows 11", view=ft.AppView.FLET_APP)
+    global _run_tracer
+    trace_argument = "--trace" in sys.argv[1:]
+    if trace_argument:
+        sys.argv[:] = [argument for argument in sys.argv if argument != "--trace"]
+    previous_trace_flag = os.environ.get("TRASPASO_TRACE")
+    previous_trace_path = os.environ.get("TRASPASO_TRACE_PATH")
+    trace_enabled = trace_argument or (
+        (previous_trace_flag or "").casefold() in {"1", "true", "yes", "on"}
+    )
+    if trace_argument:
+        os.environ["TRASPASO_TRACE"] = "1"
+    tracer = StepTracer(trace_enabled=trace_enabled)
+    os.environ["TRASPASO_TRACE_PATH"] = str(tracer.trace_path)
+    _run_tracer = tracer
+    try:
+        with tracer.step("Comprobación de permisos de arranque", operation="is_admin"):
+            is_windows = platform.system() == "Windows"
+            admin = is_admin() if is_windows else None
+        if is_windows and not admin:
+            with tracer.step(
+                "Solicitud de elevación UAC",
+                operation="relaunch_as_admin",
+            ):
+                elevated = relaunch_as_admin()
+            if elevated:
+                tracer.record(
+                    "Cierre del proceso original tras relanzamiento",
+                    "ok",
+                    operation="relaunch_as_admin",
+                )
+                return
+            tracer.record_issue(
+                "aviso",
+                "El relanzamiento no se completó; UAC pudo cancelarse o fallar la elevación.",
+                step="Solicitud de elevación UAC",
+                operation="relaunch_as_admin",
+            )
+        with tracer.step("Inicio de la interfaz Flet", operation="ft.run"):
+            ft.run(
+                main,
+                name="Migración a Windows 11",
+                view=ft.AppView.FLET_APP,
+            )
+    except Exception as exc:
+        tracer.record_issue(
+            "error",
+            str(exc),
+            step="Inicio de la aplicación",
+            error=exc,
+        )
+        raise
+    finally:
+        try:
+            tracer.finalize()
+        except OSError as exc:
+            sys.stderr.write("No se pudo guardar el diagnóstico: {}\n".format(exc))
+        _run_tracer = None
+        if previous_trace_flag is None:
+            os.environ.pop("TRASPASO_TRACE", None)
+        else:
+            os.environ["TRASPASO_TRACE"] = previous_trace_flag
+        if previous_trace_path is None:
+            os.environ.pop("TRASPASO_TRACE_PATH", None)
+        else:
+            os.environ["TRASPASO_TRACE_PATH"] = previous_trace_path

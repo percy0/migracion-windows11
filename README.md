@@ -68,10 +68,19 @@ También puedes escribir la ruta UNC directamente.
 ### Extracción y restauración
 
 Activa los bloques deseados. Siempre se generan primero
-`00_Informe_Equipo\INFORME_PC.txt` e `INFORME_PC.json`, antes de iniciar las
-copias. `02_Programas_No_Microsoft` conserva las carpetas copiadas y
-`inventario.json`; el script de restauración las identifica, pero no instala
-programas.
+`00_Informe_Equipo\INFORME_PC.html`, `INFORME_PC.txt` e `INFORME_PC.json`,
+antes de iniciar las copias. El HTML presenta el inventario en secciones legibles
+y se puede abrir en cualquier navegador. `02_Programas_No_Microsoft` conserva
+las carpetas copiadas y `inventario.json`; el script de restauración las
+identifica, pero no instala programas.
+
+La aplicación registra pasos y diagnósticos en
+`00_Informe_Equipo\traza_diagnostico.jsonl` y
+`00_Informe_Equipo\DIAGNOSTICO_FALLOS.txt`. Para incluir trazas ampliadas,
+iníciala con `python main.py --trace` o define `TRASPASO_TRACE=1`. Si falla
+antes de crear el destino, los archivos se guardan bajo
+`%LOCALAPPDATA%\MigracionWindows11\Diagnosticos` (o en la carpeta temporal si
+esa ubicación no está disponible).
 
 En métodos que extraen el perfil actual, puedes activar la exportación de
 certificados PFX y establecer una contraseña única para todos los certificados

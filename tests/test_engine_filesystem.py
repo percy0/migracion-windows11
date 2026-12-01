@@ -1,6 +1,7 @@
 import ctypes
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -96,7 +97,7 @@ class LockedSystemFileTests(unittest.TestCase):
             ):
                 entries = list(engine._iterdir(profile, warn_only=True))
 
-            unlock.assert_called_once_with(profile, engine.log)
+            unlock.assert_called_once_with(profile, engine.log, engine.tracer)
             self.assertEqual([entry.name for entry in entries], ["Documents"])
 
     def test_profile_validation_unlocks_offline_profile_on_access_denied(self):
@@ -235,6 +236,238 @@ class OfflineInventoryPermissionTests(unittest.TestCase):
             self.assertEqual(_offline_certificate_files(profile, warnings), [])
 
         self.assertEqual(len(warnings), 2)
+
+
+class CopyResilienceTests(unittest.TestCase):
+    def _engine(self, source, profile, destination, log=None):
+        return MigrationEngine(
+            source, profile, "Alice", destination, True, {},
+            "", log or (lambda _message: None),
+        )
+
+    def test_root_copy_and_size_estimate_skip_old_migration_packages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            profile = source / "Users" / "Alice"
+            old_package = source / "migracion_anterior"
+            old_package.mkdir(parents=True)
+            profile.mkdir(parents=True)
+            (old_package / "large.bin").write_bytes(b"old-package")
+            (source / "keep.txt").write_bytes(b"keep")
+            destination = Path(temporary) / "output"
+            engine = self._engine(source, profile, destination)
+            engine.blocks = {"root": True}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_root()
+                copied = engine._estimate_copy_bytes()
+
+            self.assertEqual(copied, len(b"keep"))
+            self.assertTrue(all(
+                "migracion_anterior" not in str(call)
+                for call in robocopy.call_args_list
+            ))
+
+    def test_program_copy_and_estimate_skip_previous_migration_folders(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            previous = source / "Program Files" / "migracion_anterior"
+            previous.mkdir(parents=True)
+            (previous / "old-package.bin").write_bytes(b"old")
+            profile = source / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            destination = Path(temporary) / "output"
+            engine = self._engine(source, profile, destination)
+            engine.blocks = {"programs": True}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_programs()
+                estimated = engine._estimate_copy_bytes()
+
+            robocopy.assert_not_called()
+            self.assertEqual(estimated, 0)
+
+    def test_robocopy_terminates_and_drains_output_on_cancel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D" / "Documents"
+            source.mkdir(parents=True)
+            destination = Path(temporary) / "output"
+            messages = []
+            cancel_event = threading.Event()
+            engine = self._engine(
+                source.parent, source, destination, messages.append,
+            )
+            engine.cancel_event = cancel_event
+
+            class FakeStdout:
+                closed = False
+
+                def __iter__(self):
+                    yield "copy completed\n"
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProcess:
+                def __init__(self):
+                    self.stdout = FakeStdout()
+                    self.returncode = None
+                    self.poll_count = 0
+                    self.terminated = False
+                    self.killed = False
+
+                def poll(self):
+                    self.poll_count += 1
+                    if self.poll_count == 1:
+                        cancel_event.set()
+                    return self.returncode
+
+                def terminate(self):
+                    self.terminated = True
+                    self.returncode = 1
+
+                def kill(self):
+                    self.killed = True
+                    self.returncode = 1
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+            process = FakeProcess()
+            with patch("migration_app.engine.subprocess.Popen", return_value=process):
+                engine._robocopy(source, destination / "Documents")
+
+            self.assertTrue(process.terminated)
+            self.assertFalse(process.killed)
+            self.assertTrue(process.stdout.closed)
+            self.assertTrue(any("copy completed" in message for message in messages))
+            self.assertFalse(engine.failures)
+            self.assertTrue(any("cancelación" in message for message in messages))
+
+    def test_size_estimate_reports_winerror_three_during_walk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            profile = source / "Users" / "Alice"
+            folder = source / "Documents"
+            folder.mkdir(parents=True)
+            profile.mkdir(parents=True)
+            messages = []
+            engine = self._engine(source, profile, Path(temporary) / "output", messages.append)
+            engine.blocks = {"root": True}
+            real_walk = os.walk
+
+            def failing_walk(path, onerror=None, **kwargs):
+                if Path(path).name == folder.name:
+                    onerror(OSError(3, "path not found", str(path)))
+                    return iter(())
+                return real_walk(path, onerror=onerror, **kwargs)
+
+            with patch("migration_app.engine.os.walk", side_effect=failing_walk):
+                engine._estimate_copy_bytes()
+
+            self.assertTrue(any(
+                str(folder) in message and "3" in message
+                for message in messages
+            ))
+
+    def test_browser_and_outlook_walks_report_winerror_three(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            profile = source / "Users" / "Alice"
+            firefox = profile / "AppData" / "Roaming" / "Mozilla" / "Firefox"
+            firefox.mkdir(parents=True)
+            messages = []
+            engine = self._engine(source, profile, Path(temporary) / "output", messages.append)
+            real_walk = os.walk
+
+            def failing_walk(path, onerror=None, **kwargs):
+                onerror(OSError(3, "path not found", str(path)))
+                return iter(())
+
+            with patch("migration_app.engine.os.walk", side_effect=failing_walk):
+                engine._copy_browser_data(profile / "AppData", Path(temporary) / "browser")
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            self.assertTrue(any(str(firefox) in message and "3" in message for message in messages))
+            self.assertTrue(any(str(profile) in message and "3" in message for message in messages))
+            self.assertFalse(engine.failures)
+
+    def test_program_scan_skips_reparse_root_without_blocking(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            programs = source / "Program Files"
+            programs.mkdir(parents=True)
+            profile = source / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            messages = []
+            engine = self._engine(
+                source, profile, Path(temporary) / "output", messages.append,
+            )
+
+            with (
+                patch("migration_app.engine._is_reparse_point", return_value=True),
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_programs()
+
+            robocopy.assert_not_called()
+            self.assertFalse(engine.failures)
+            self.assertTrue(any("reanálisis" in message for message in messages))
+
+    def test_unreadable_program_folder_is_a_warning_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            folder = source / "Program Files" / "Example"
+            folder.mkdir(parents=True)
+            profile = source / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            messages = []
+            engine = self._engine(
+                source, profile, Path(temporary) / "output", messages.append,
+            )
+            real_stat = os.stat
+
+            def deny_folder(path, *args, **kwargs):
+                if Path(path) == folder:
+                    raise PermissionError(5, "Access is denied", str(path))
+                return real_stat(path, *args, **kwargs)
+
+            with (
+                patch("migration_app.engine.os.stat", side_effect=deny_folder),
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_programs()
+
+            robocopy.assert_not_called()
+            self.assertFalse(engine.failures)
+            self.assertTrue(any(message.startswith("AVISO:") for message in messages))
+
+    def test_missing_outlook_registry_key_is_not_a_blocking_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            engine = self._engine(
+                Path(temporary), profile, Path(temporary) / "output",
+            )
+            messages = []
+            engine.log = messages.append
+            missing = SimpleNamespace(
+                returncode=1,
+                stdout="ERROR: The system was unable to find the specified registry key or value.",
+                stderr="",
+            )
+            report = {
+                "perfiles_correo": {
+                    "outlook": [{"registro": r"Software\Microsoft\Office\16.0\Outlook\Profiles"}],
+                },
+            }
+
+            with patch("migration_app.engine.subprocess.run", return_value=missing) as run:
+                engine._copy_outlook(report)
+
+            run.assert_called_once()
+            self.assertFalse(engine.failures)
+            self.assertTrue(any(message.startswith("AVISO:") for message in messages))
 
 
 if __name__ == "__main__":
