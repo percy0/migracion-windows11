@@ -34,7 +34,7 @@ from .engine import (
     valid_profile_path,
     validate_destination,
 )
-from .support_scripts import RESTORE_PS
+from .support_scripts import RESTORE_PS, inspect_transfer_materials
 from .transactions import latest_transaction, revert_transaction
 
 
@@ -51,6 +51,12 @@ class MigrationApp:
         self._active_operation = None
         self._exit_confirmation_open = False
         self._pending_log_messages = []
+        self._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
+        self._restore_materials_dialog_open = False
         self._progress_clock_id = 0
         self._operation_started_at = None
         self._estimated_total_seconds = None
@@ -1393,6 +1399,7 @@ class MigrationApp:
             if not self.restore_confirmation.value:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
+            transfer_materials = inspect_transfer_materials(package)
         except (AttributeError, MigrationError, OSError) as exc:
             self.tracer.end_step(
                 validation_token, "error", str(exc), error=exc,
@@ -1401,6 +1408,7 @@ class MigrationApp:
             return
 
         self.tracer.end_step(validation_token, detail="Parámetros de restauración válidos.")
+        self._restore_transfer_materials = transfer_materials
         transaction_id = uuid.uuid4().hex
         self._active_transaction = {
             "id": transaction_id,
@@ -1410,6 +1418,8 @@ class MigrationApp:
         }
         self._begin("Restaurando el paquete en {}…".format(target_profile.name))
         self._active_operation = "restore"
+        if any(transfer_materials.values()):
+            self._show_restore_materials()
         self.page.run_thread(
             self._restore_worker,
             package,
@@ -1417,6 +1427,117 @@ class MigrationApp:
             bool(self.open_password_manager.value),
             transaction_id,
         )
+
+    def _restore_materials_controls(self):
+        materials = getattr(self, "_restore_transfer_materials", {})
+        controls = []
+        documents = materials.get("documentos", [])
+        if documents:
+            controls.append(
+                ft.Text("CORREO Y FICHA DE EQUIPO/RED", weight=ft.FontWeight.BOLD)
+            )
+            for document in documents:
+                controls.extend([
+                    ft.Text(
+                        "{} — {}".format(
+                            document.get("categoria", "Documento"),
+                            document.get("ruta", ""),
+                        ),
+                        weight=ft.FontWeight.BOLD,
+                        selectable=True,
+                    ),
+                    ft.Text(
+                        document.get("contenido", ""),
+                        selectable=True,
+                        size=12,
+                    ),
+                ])
+                if document.get("aviso"):
+                    controls.append(
+                        ft.Text(document["aviso"], color=ft.Colors.BLUE_GREY_700)
+                    )
+        imports = materials.get("importaciones_navegador", [])
+        if imports:
+            controls.append(
+                ft.Text("IMPORTACIONES DE NAVEGADOR PREPARADAS", weight=ft.FontWeight.BOLD)
+            )
+            for item in imports:
+                browser = item.get("navegador") or "navegador por identificar"
+                if browser == "Firefox" and item.get("tipo") == "marcadores":
+                    instruction = (
+                        "Firefox abre su perfil si hace falta; use Ctrl+Shift+O > "
+                        "Importar y respaldar > Importar marcadores desde HTML."
+                    )
+                elif item.get("tipo") == "contraseñas":
+                    instruction = (
+                        "El CSV permanece en el paquete. Confirme la importación en el "
+                        "gestor nativo; no se modifica directamente la base cifrada."
+                    )
+                else:
+                    instruction = (
+                        "El archivo permanece en la carpeta de traspaso; "
+                        "confirme Importar desde HTML en el gestor de marcadores."
+                    )
+                controls.append(
+                    ft.Text(
+                        "{} — {} — {}\n{}".format(
+                            browser,
+                            item.get("tipo", ""),
+                            item.get("ruta", ""),
+                            "Pantalla: {}\n".format(
+                                item.get("pagina") or "asociar el navegador manualmente"
+                            ) + instruction,
+                        ),
+                        selectable=True,
+                        size=12,
+                    )
+                )
+        warnings = materials.get("avisos", [])
+        if warnings:
+            controls.append(
+                ft.Text("AVISOS DE LECTURA", weight=ft.FontWeight.BOLD)
+            )
+            controls.extend(
+                ft.Text(warning, selectable=True, size=12)
+                for warning in warnings
+            )
+        return controls
+
+    def _show_restore_materials(self):
+        controls = [
+            ft.Text(
+                "Información detectada en el paquete. Puede incluir credenciales; "
+                "se muestra solo en pantalla y no se añade a trazas ni registros.",
+                color=ft.Colors.DEEP_ORANGE_800,
+                selectable=True,
+            ),
+        ] + self._restore_materials_controls()
+        dialog = ft.AlertDialog(
+            modal=False,
+            title=ft.Text("Datos de correo y equipo/red"),
+            content=ft.Container(
+                content=ft.Column(
+                    controls=controls,
+                    spacing=8,
+                    scroll=ft.ScrollMode.AUTO,
+                ),
+                width=760,
+                height=520,
+            ),
+            actions=[
+                ft.TextButton(
+                    content="Cerrar",
+                    on_click=lambda _: self._close_restore_materials_dialog(),
+                ),
+            ],
+        )
+        self._restore_materials_dialog_open = True
+        self.page.show_dialog(dialog)
+
+    def _close_restore_materials_dialog(self):
+        if getattr(self, "_restore_materials_dialog_open", False):
+            self.page.pop_dialog()
+            self._restore_materials_dialog_open = False
 
     def _begin(self, message):
         self.cancel_event.clear()
@@ -1622,6 +1743,7 @@ class MigrationApp:
                     self._log("Restauración en curso; revise también la ventana de PowerShell.")
                     last_message = time.monotonic()
             code = process.wait()
+            status_data = {}
             status_path = (
                 target_profile
                 / "AppData"
@@ -1634,6 +1756,8 @@ class MigrationApp:
             copied_files = 0
             try:
                 status_data = json.loads(status_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(status_data, dict):
+                    status_data = {}
                 copied_files = int(status_data.get("archivos_copiados", 0))
             except (OSError, ValueError, TypeError) as exc:
                 self._log("No se pudo leer el recuento final de archivos: " + str(exc))
@@ -1648,6 +1772,13 @@ class MigrationApp:
             restoring_current_user = (
                 str(target_profile).casefold() == str(current_profile()).casefold()
             )
+            applied_items = status_data.get("aplicado", [])
+            pending_items = status_data.get("pendiente", [])
+            if isinstance(applied_items, str):
+                applied_items = [applied_items]
+            if isinstance(pending_items, str):
+                pending_items = [pending_items]
+            transfer_materials = getattr(self, "_restore_transfer_materials", {})
             summary = {
                 "operacion": "restore",
                 "transaction_id": transaction_id,
@@ -1678,7 +1809,7 @@ class MigrationApp:
                 }],
                 "avisos": [
                     (
-                        "Si hay PFX, PowerShell solicitará la contraseña una sola vez para todos los archivos."
+                        "Si hay PFX, PowerShell solicitará por separado la contraseña de cada archivo."
                         if restoring_current_user else
                         "Los certificados PFX no se importan en el perfil seleccionado; solo en la cuenta con sesión iniciada."
                     ),
@@ -1692,7 +1823,21 @@ class MigrationApp:
                     if completed else
                     "Corrija la causa en PowerShell y ejecute de nuevo la restauración desde el mismo paquete."
                 ),
+                "aplicado": applied_items,
+                "pendiente": pending_items,
             }
+            summary["avisos"].extend(transfer_materials.get("avisos", []))
+            pfx_count_value = status_data.get("pfx_encontrados", 0)
+            pfx_count = (
+                pfx_count_value
+                if isinstance(pfx_count_value, int) and pfx_count_value >= 0
+                else 0
+            )
+            if pfx_count and not restoring_current_user:
+                summary["avisos"].append(
+                    "Los PFX se importan en CurrentUser\\My de la cuenta con sesión iniciada, "
+                    "no en el perfil de destino seleccionado."
+                )
             if cancelled:
                 summary["avisos"].append(
                     "La restauración se canceló tras copiar {} archivo(s). Los archivos de origen "
@@ -1702,7 +1847,10 @@ class MigrationApp:
                 summary["avisos"].append(
                     "La restauración terminó, pero PowerShell contabilizó advertencias o incidencias."
                 )
-            if open_password_manager and restoring_current_user and not cancelled:
+            if (
+                open_password_manager and restoring_current_user and not cancelled
+                and not transfer_materials.get("importaciones_navegador")
+            ):
                 opened = open_browser_password_manager(self._log)
                 if not opened:
                     summary["avisos"].append(
@@ -1763,6 +1911,11 @@ class MigrationApp:
 
     def _confirm_undo_from_summary(self, _event, profile):
         self.page.pop_dialog()
+        self._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
         self._confirm_undo(None, profile)
 
     def _confirm_undo(self, _event, profile=None):
@@ -2130,6 +2283,7 @@ class MigrationApp:
         )
         await self._append_log(self.status_text.value)
         self.page.update()
+        self._close_restore_materials_dialog()
         self._show_summary(summary)
 
     def _show_summary(self, summary):
@@ -2240,6 +2394,42 @@ class MigrationApp:
                 )
         else:
             summary_controls.append(ft.Text("No se detectaron fallos.", size=13))
+        for key, title in (
+            ("aplicado", "APLICADO AUTOMÁTICAMENTE"),
+            ("pendiente", "PENDIENTE / CONFIRMACIÓN MANUAL"),
+        ):
+            items = summary.get(key, [])
+            if isinstance(items, str):
+                items = [items]
+            if items:
+                summary_controls.append(
+                    ft.Text(title, size=14, weight=ft.FontWeight.BOLD)
+                )
+                summary_controls.append(
+                    ft.Text(
+                        "\n".join("- " + str(item) for item in items),
+                        selectable=True,
+                        size=13,
+                    )
+                )
+        transfer_materials = getattr(self, "_restore_transfer_materials", {})
+        if any(transfer_materials.values()):
+            summary_controls.append(
+                ft.Text(
+                    "INFORMACIÓN DEL PAQUETE (solo visible en pantalla)",
+                    size=14,
+                    weight=ft.FontWeight.BOLD,
+                )
+            )
+            summary_controls.append(
+                ft.Text(
+                    "El contenido puede incluir credenciales y no se guarda en el resumen, "
+                    "la traza ni el diagnóstico.",
+                    color=ft.Colors.DEEP_ORANGE_800,
+                    selectable=True,
+                )
+            )
+            summary_controls.extend(self._restore_materials_controls())
         lines = []
         if summary.get("no_automatizado_y_alternativas"):
             lines.extend(["", "NO AUTOMATIZADO Y ALTERNATIVAS"])
@@ -2273,7 +2463,7 @@ class MigrationApp:
             actions = [
                 ft.TextButton(
                     content="Conservar lo copiado",
-                    on_click=lambda _: self.page.pop_dialog(),
+                    on_click=self._close_summary_dialog,
                 ),
                 ft.FilledButton(
                     content="Deshacer lo copiado",
@@ -2288,7 +2478,7 @@ class MigrationApp:
             actions = [
                 ft.TextButton(
                     content="Cerrar",
-                    on_click=lambda _: self.page.pop_dialog(),
+                    on_click=self._close_summary_dialog,
                 ),
             ]
         if failures and summary.get("operacion") != "undo":
@@ -2317,8 +2507,21 @@ class MigrationApp:
         )
         self.page.show_dialog(dialog)
 
+    def _close_summary_dialog(self, _event=None):
+        self.page.pop_dialog()
+        self._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
+
     def _retry_failed(self, summary):
         self.page.pop_dialog()
+        self._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
         if self.action == "restore":
             self._start_restore()
             return
