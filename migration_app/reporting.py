@@ -28,6 +28,30 @@ OUTLOOK_PROFILE_REGISTRY_PATHS = tuple(
         "Perfiles_Messaging_Subsystem.reg",
     ),
 )
+OUTLOOK_OFFICE_VERSION_LABELS = {
+    "16.0": "Office 2016/2019/2021 o Microsoft 365",
+    "15.0": "Office 2013",
+    "14.0": "Office 2010",
+    "12.0": "Office 2007",
+    "11.0": "Office 2003",
+    "10.0": "Office XP",
+    "9.0": "Office 2000",
+    "8.0": "Office 97",
+}
+
+
+def _outlook_office_version(registry_path):
+    normalized_path = registry_path.casefold()
+    for path, _ in OUTLOOK_PROFILE_REGISTRY_PATHS:
+        normalized_root = path.casefold()
+        if (
+            normalized_path == normalized_root
+            or normalized_path.startswith(normalized_root + "\\")
+        ):
+            components = path.split("\\")
+            if len(components) > 3 and components[2].casefold() == "office":
+                return components[3]
+    return None
 
 
 def _windows_long_path(path, force=False):
@@ -133,6 +157,8 @@ def _powershell_json(script, timeout=45):
 def _outlook_profiles(registry_root):
     results = []
     for path, _filename in OUTLOOK_PROFILE_REGISTRY_PATHS:
+        office_version = _outlook_office_version(path)
+        office_version_name = OUTLOOK_OFFICE_VERSION_LABELS.get(office_version)
         try:
             with winreg.OpenKey(registry_root, path) as key:
                 profiles = []
@@ -181,10 +207,17 @@ def _outlook_profiles(registry_root):
                     profiles.append({
                         "nombre": profile_name,
                         "ruta_registro": profile_path,
+                        "version_office": office_version,
+                        "version_office_nombre": office_version_name,
                         "cuentas_detectadas": sorted(account_values, key=str.casefold),
                     })
                 if profiles:
-                    results.append({"registro": path, "perfiles": profiles})
+                    results.append({
+                        "registro": path,
+                        "version_office": office_version,
+                        "version_office_nombre": office_version_name,
+                        "perfiles": profiles,
+                    })
         except OSError:
             continue
     return results
@@ -1344,6 +1377,15 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
             "Se enumeran los perfiles y valores de cuenta legibles del registro; "
             "algunos datos de Outlook se almacenan en estructuras MAPI y pueden requerir reautenticación."
         )
+        if any(
+            profile.get("version_office") == "12.0"
+            for entry in outlook for profile in entry.get("perfiles", [])
+        ):
+            outlook_note += (
+                " Se detectó Office 2007 (12.0): en Microsoft 365 no se recomienda "
+                "importar directamente su perfil .reg; configure un perfil moderno "
+                "y agregue los archivos PST respaldados."
+            )
     thunderbird = _thunderbird_profiles(profile_path, limitations)
     certificates = (
         _certificate_inventory() if not is_offline
@@ -1696,6 +1738,15 @@ def _manual_guide_steps(report):
         ]
         mail_details.append(
             "{}: {}".format(kind.capitalize(), ", ".join(names) if names else "sin perfiles detectados")
+        )
+    if any(
+        profile.get("version_office") == "12.0"
+        for entry in mail_profiles.get("outlook", [])
+        for profile in entry.get("perfiles", [])
+    ):
+        mail_details.append(
+            "Office 2007 (12.0): configure primero un perfil nuevo de Microsoft 365; "
+            "no importe directamente el .reg heredado y agregue los PST restaurados."
         )
 
     printers = report.get("impresoras", [])

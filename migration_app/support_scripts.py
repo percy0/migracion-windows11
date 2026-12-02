@@ -607,8 +607,63 @@ if ($targetIsCurrent) {
     Add-RestoreWarning "No se pudo identificar el SID del usuario de destino; se omite la importación de Outlook."
   }
 }
+$sourceOutlookVersions = @($config.versiones_outlook_origen | ForEach-Object { [string]$_ })
+$office2007RegistryFiles = @($config.registros_outlook | Where-Object {
+  [IO.Path]::GetFileName([string]$_) -match '^Outlook_12(?:_|\.reg$)'
+})
+$hasOffice2007Outlook = (
+  $sourceOutlookVersions -contains '12.0' -or
+  $office2007RegistryFiles.Count -gt 0
+)
+$modernOutlookInstalled = $false
+$modernOutlookRegistryPaths = @(
+  'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Office\16.0\Outlook',
+  'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Office\16.0\Outlook',
+  'Registry::HKEY_CURRENT_USER\SOFTWARE\Microsoft\Office\16.0\Outlook'
+)
+foreach ($registryPath in $modernOutlookRegistryPaths) {
+  if (Test-Path -LiteralPath $registryPath) {
+    $modernOutlookInstalled = $true
+    break
+  }
+}
+if (-not $modernOutlookInstalled) {
+  $clickToRunPaths = @(
+    'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Office\ClickToRun\Configuration',
+    'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Office\ClickToRun\Configuration'
+  )
+  foreach ($clickToRunPath in $clickToRunPaths) {
+    $clickToRun = Get-ItemProperty -LiteralPath $clickToRunPath -ErrorAction SilentlyContinue
+    if ($clickToRun -and (
+      ([string]$clickToRun.VersionToReport -match '^16\.') -or
+      ([string]$clickToRun.ProductReleaseIds -match 'O365|Microsoft365|M365')
+    )) {
+      $modernOutlookInstalled = $true
+      break
+    }
+  }
+}
+$skipOffice2007RegistryImport = $false
+if ($hasOffice2007Outlook) {
+  if ($modernOutlookInstalled) {
+    $skipOffice2007RegistryImport = $true
+    Add-RestoreWarning 'Se omitiÃ³ la importaciÃ³n directa del perfil de Office 2007 (12.0) en un destino Office 16/Microsoft 365. Configure un perfil nuevo en Outlook y agregue los PST restaurados en Documents\Outlook Files.'
+  } else {
+    Write-Warning 'El paquete contiene un perfil heredado de Office 2007 (12.0). Para Microsoft 365, configure un perfil nuevo y agregue los PST restaurados en Documents\Outlook Files; no importe el .reg heredado.'
+    $legacyImportConfirmation = Read-Host 'Escriba IMPORTAR solo si ha confirmado que el destino es compatible con Office 2007'
+    if ($legacyImportConfirmation -cne 'IMPORTAR') {
+      $skipOffice2007RegistryImport = $true
+      Add-RestoreWarning 'Se omitiÃ³ la importaciÃ³n automÃ¡tica del perfil de Office 2007; configure el perfil de correo en Outlook y agregue los PST restaurados.'
+    }
+  }
+}
 foreach ($reg in $config.registros_outlook) {
   if (Test-RestoreCancellation) { break }
+  $isOffice2007Registry = [IO.Path]::GetFileName([string]$reg) -match '^Outlook_12(?:_|\.reg$)'
+  if ($isOffice2007Registry -and $skipOffice2007RegistryImport) {
+    Write-Host "Perfil heredado de Office 2007 conservado en el paquete; no se importarÃ¡: $reg"
+    continue
+  }
   $path = Join-Path $root $reg
   if (Test-Path -LiteralPath $path) {
     if (-not $targetRegistryRoot) {
@@ -930,6 +985,15 @@ def create_support_scripts(destination, report, profile_name):
             str(p.relative_to(destination))
             for p in outlook_dir.glob("*.reg")
         ]
+    outlook_versions = sorted({
+        "{}.0".format(match.group(1))
+        for export in outlook_exports
+        if (match := re.match(
+            r"^Outlook_(\d+)(?:_|\.reg$)",
+            Path(export).name,
+            re.IGNORECASE,
+        ))
+    })
     cert_dir = destination / "05_Outlook_Certificados" / "Certificados_PFX"
     certs = [str(p.relative_to(destination)) for p in cert_dir.glob("*.pfx")] if cert_dir.exists() else []
     outlook_data_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
@@ -998,6 +1062,7 @@ def create_support_scripts(destination, report, profile_name):
         "navegadores": browser_data,
         "archivos_outlook": outlook_data,
         "registros_outlook": outlook_exports,
+        "versiones_outlook_origen": outlook_versions,
         "certificados_pfx": certs,
         "credenciales_windows": report.get("credenciales_windows", {}),
     }

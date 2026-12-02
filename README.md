@@ -104,6 +104,11 @@ el script avisa y omite la restauración de perfiles de navegador. Antes de
 importar los perfiles Outlook, el script adapta las rutas de usuario de los
 archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
+Si el origen es Office 2007 (Registro 12.0) y el destino detectado es Office
+16/Microsoft 365, no se importa automáticamente el perfil `.reg` heredado:
+configura primero la cuenta en Outlook y agrega los `.pst` restaurados desde
+`Documents\Outlook Files`. Si no se detecta la versión de destino, la
+importación heredada requiere confirmación explícita.
 La opción **Al finalizar, abrir los ajustes de contraseñas del navegador**
 abre un navegador compatible. La gestión del CSV sigue siendo manual: guárdalo
 fuera del paquete durante la exportación, protégelo y elimínalo después de

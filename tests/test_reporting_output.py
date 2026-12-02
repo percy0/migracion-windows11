@@ -107,7 +107,7 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertIn(".Trim('{}')", scripts[0])
 
     def test_outlook_inventory_finds_legacy_office_profile_registry_paths(self):
-        legacy_path = r"Software\Microsoft\Office\14.0\Outlook\Profiles"
+        legacy_path = r"Software\Microsoft\Office\12.0\Outlook\Profiles"
 
         class FakeKey:
             def __init__(self, path):
@@ -139,12 +139,16 @@ class HumanReadableReportTests(unittest.TestCase):
         ):
             profiles = _outlook_profiles(object())
 
-        self.assertIn((legacy_path, "Outlook_14.reg"), OUTLOOK_PROFILE_REGISTRY_PATHS)
+        self.assertIn((legacy_path, "Outlook_12.reg"), OUTLOOK_PROFILE_REGISTRY_PATHS)
         self.assertEqual(profiles, [{
             "registro": legacy_path,
+            "version_office": "12.0",
+            "version_office_nombre": "Office 2007",
             "perfiles": [{
                 "nombre": "LegacyProfile",
                 "ruta_registro": legacy_path + r"\LegacyProfile",
+                "version_office": "12.0",
+                "version_office_nombre": "Office 2007",
                 "cuentas_detectadas": [],
             }],
         }])
@@ -501,6 +505,63 @@ class CredentialInventoryTests(unittest.TestCase):
         self.assertIn("las contraseñas no se transfieren", network_script)
         self.assertIn("nombres exactos registrados por Windows", network_script)
         self.assertNotIn("CredentialBlob", restore_config.__repr__())
+
+
+class OutlookCompatibilityPolicyTests(unittest.TestCase):
+    def test_office_2007_package_marks_legacy_version_and_keeps_pst_restore_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            registry_dir = destination / "05_Outlook_Certificados" / "Perfiles_Registro"
+            registry_dir.mkdir(parents=True)
+            (registry_dir / "Outlook_12.reg").write_text(
+                "Windows Registry Editor Version 5.00\n",
+                encoding="utf-8",
+            )
+            pst_dir = (
+                destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
+                / "Documents" / "Outlook Files"
+            )
+            pst_dir.mkdir(parents=True)
+            (pst_dir / "archivo.pst").write_bytes(b"pst")
+
+            create_support_scripts(
+                destination,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+            )
+            scripts_dir = destination / "06_Scripts_Windows11"
+            config = json.loads(
+                (scripts_dir / "restauracion_config.json").read_text(encoding="utf-8"),
+            )
+            restore_script = (scripts_dir / "Restaurar_Windows11.ps1").read_text(
+                encoding="utf-8-sig",
+            )
+
+        self.assertEqual(config["versiones_outlook_origen"], ["12.0"])
+        self.assertEqual(len(config["registros_outlook"]), 1)
+        self.assertEqual(len(config["archivos_outlook"]), 1)
+        self.assertEqual(
+            Path(config["archivos_outlook"][0]["destino_relativo"]).name,
+            "archivo.pst",
+        )
+        self.assertIn("$modernOutlookInstalled", restore_script)
+        self.assertIn("$skipOffice2007RegistryImport", restore_script)
+        self.assertIn("if ($modernOutlookInstalled)", restore_script)
+        self.assertIn(
+            "if ($isOffice2007Registry -and $skipOffice2007RegistryImport)",
+            restore_script,
+        )
+        self.assertIn("Office 2007 (12.0)", restore_script)
+        self.assertIn("configure un perfil nuevo", restore_script)
+        self.assertIn("Documents\\Outlook Files", restore_script)
+        self.assertLess(
+            restore_script.index("foreach ($item in $config.archivos_outlook)"),
+            restore_script.index("$office2007RegistryFiles"),
+        )
 
 
 class BrowserProfilePolicyTests(unittest.TestCase):
