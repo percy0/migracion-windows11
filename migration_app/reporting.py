@@ -180,6 +180,7 @@ def _outlook_profiles(registry_root):
                             continue
                     profiles.append({
                         "nombre": profile_name,
+                        "ruta_registro": profile_path,
                         "cuentas_detectadas": sorted(account_values, key=str.casefold),
                     })
                 if profiles:

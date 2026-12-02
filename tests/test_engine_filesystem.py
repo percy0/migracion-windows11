@@ -1,9 +1,11 @@
 import ctypes
 import io
+import json
 import os
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
@@ -330,6 +332,31 @@ class CopyResilienceTests(unittest.TestCase):
             source, profile, "Alice", destination, True, {},
             "", log or (lambda _message: None),
         )
+
+    @staticmethod
+    @contextmanager
+    def _mounted_test_hive():
+        yield object(), None
+
+    def test_total_duration_estimate_includes_preparation_elapsed_time(self):
+        engine = self._engine(Path("D:/"), Path("D:/Users/Alice"), Path("D:/output"))
+        engine.operation_started = 50
+
+        with patch("migration_app.engine.time.monotonic", return_value=75):
+            estimate = engine._estimate_total_duration(100)
+
+        self.assertEqual(estimate, 125)
+
+    def test_progress_reports_elapsed_from_operation_start(self):
+        engine = self._engine(Path("D:/"), Path("D:/Users/Alice"), Path("D:/output"))
+        engine.operation_started = 50
+        engine.estimated_seconds = 125
+        engine.progress = Mock()
+
+        with patch("migration_app.engine.time.monotonic", return_value=75):
+            engine._report_progress()
+
+        engine.progress.assert_called_once_with(25, 125)
 
     def test_root_copy_and_size_estimate_skip_old_migration_packages(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -797,6 +824,7 @@ class CopyResilienceTests(unittest.TestCase):
             engine = self._engine(
                 Path(temporary), profile, Path(temporary) / "output",
             )
+            engine.offline = False
             messages = []
             engine.log = messages.append
             missing = SimpleNamespace(
@@ -853,10 +881,15 @@ class CopyResilienceTests(unittest.TestCase):
             report = {"perfiles_correo": {"outlook": [{"registro": detected_key}]}}
             with (
                 patch("migration_app.engine.subprocess.run", side_effect=registry_command),
+                patch(
+                    "migration_app.engine.offline_hive",
+                    return_value=self._mounted_test_hive(),
+                ) as mount_hive,
                 patch.object(engine, "_robocopy") as robocopy,
             ):
                 engine._copy_outlook(report)
 
+            mount_hive.assert_called_once()
             self.assertIn(detected_key, queried_keys)
             self.assertIn(alternate_key, queried_keys)
             self.assertEqual(exported_keys, [alternate_key])
@@ -882,6 +915,7 @@ class CopyResilienceTests(unittest.TestCase):
             engine = self._engine(
                 Path(temporary), profile, Path(temporary) / "output",
             )
+            engine.offline = False
             result = SimpleNamespace(
                 returncode=5,
                 stdout="",
@@ -902,6 +936,94 @@ class CopyResilienceTests(unittest.TestCase):
                 len([issue for issue in engine.tracer.issues() if issue["estado"] == "error"]),
                 1,
             )
+
+    def test_outlook_offline_export_remounts_hive_and_tries_detected_profile_subkey(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            messages = []
+            engine = self._engine(root, profile, root / "output", messages.append)
+            detected_key = r"Software\Microsoft\Office\16.0\Outlook\Profiles"
+            detected_profile_path = detected_key + r"\Personal"
+            queried_paths = []
+
+            def registry_command(command, **_kwargs):
+                if command[1] == "query":
+                    queried_paths.append(command[2])
+                    is_profile_subkey = command[2].endswith("\\" + detected_profile_path)
+                    return SimpleNamespace(
+                        returncode=0 if is_profile_subkey else 1,
+                        stdout="" if is_profile_subkey else
+                        "ERROR: The system was unable to find the specified registry key or value.",
+                        stderr="",
+                    )
+                Path(command[3]).write_bytes(
+                    b"Windows Registry Editor Version 5.00\n"
+                    + ("HKEY_USERS\\TraspasoOffline_" + str(os.getpid())).encode("utf-16le")
+                )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            report = {
+                "perfiles_correo": {
+                    "outlook": [{
+                        "registro": detected_key,
+                        "perfiles": [{
+                            "nombre": "Personal",
+                            "ruta_registro": detected_profile_path,
+                            "cuentas_detectadas": [],
+                        }],
+                    }],
+                },
+            }
+            with (
+                patch("migration_app.engine.subprocess.run", side_effect=registry_command),
+                patch(
+                    "migration_app.engine.offline_hive",
+                    return_value=self._mounted_test_hive(),
+                ) as mount_hive,
+            ):
+                engine._copy_outlook(report)
+
+            mount_hive.assert_called_once()
+            expected_registry_path = (
+                "HKU\\TraspasoOffline_{}\\{}".format(os.getpid(), detected_profile_path)
+            )
+            self.assertEqual(
+                queried_paths,
+                [
+                    "HKU\\TraspasoOffline_{}\\{}".format(os.getpid(), detected_key),
+                    expected_registry_path,
+                ],
+            )
+            output = (
+                root / "output" / "05_Outlook_Certificados" / "Perfiles_Registro"
+                / "Outlook_16_Personal.reg"
+            )
+            self.assertTrue(output.is_file())
+            traces = [
+                json.loads(line) for line in Path(engine.tracer.trace_path).read_text(
+                    encoding="utf-8",
+                ).splitlines()
+            ]
+            attempts = [
+                entry for entry in traces
+                if (
+                    entry.get("operation") == "outlook_registry_candidate"
+                    and entry.get("status") != "inicio"
+                )
+            ]
+            self.assertEqual(
+                [(entry["path"], entry["status"]) for entry in attempts],
+                [
+                    (
+                        "HKU\\TraspasoOffline_{}\\{}".format(os.getpid(), detected_key),
+                        "aviso",
+                    ),
+                    (expected_registry_path, "ok"),
+                ],
+            )
+            self.assertFalse(engine.failures)
 
 
 if __name__ == "__main__":

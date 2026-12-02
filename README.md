@@ -139,9 +139,11 @@ confirmación, y una tarea en curso debe finalizar o cancelarse de forma segura.
 - **Reintentar solo lo fallido** conserva origen y destino, y activa únicamente
   los bloques que fallaron. En extracción, Robocopy puede continuar porque no
   elimina archivos.
-- Durante la copia se muestra una duración aproximada calculada a partir del
-  tamaño seleccionado y una breve medición de escritura en el destino. El
-  número puede variar según la red, el disco y la cantidad de archivos.
+- Durante la copia se muestra la duración total aproximada desde el inicio de
+  la operación hasta terminar las copias. Incluye el tiempo ya transcurrido en
+  la preparación y estima el tiempo restante a partir del tamaño seleccionado y
+  una breve medición de escritura en el destino. El número puede variar según
+  la red, el disco y la cantidad de archivos.
 
 ## Límites
 

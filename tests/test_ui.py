@@ -35,10 +35,10 @@ class LiveProgressTests(unittest.TestCase):
         app.progress = SimpleNamespace(value=None)
         app.transfer_time_text = SimpleNamespace(value="", visible=True)
         app._operation_started_at = None
-        app._estimated_copy_seconds = None
+        app._estimated_total_seconds = None
         app._remaining_at_update = None
         app._remaining_updated_at = None
-        app._copy_elapsed_at_update = None
+        app._elapsed_at_update = None
         app.page.update = Mock()
 
         app._step_progress("Copiando bloque: Perfil…", 0.6)
@@ -54,8 +54,8 @@ class LiveProgressTests(unittest.TestCase):
     def test_timer_shows_global_elapsed_total_and_remaining_estimate(self):
         app = MigrationApp.__new__(MigrationApp)
         app._operation_started_at = 100
-        app._estimated_copy_seconds = 200
-        app._copy_elapsed_at_update = 50
+        app._estimated_total_seconds = 200
+        app._elapsed_at_update = 50
         app._remaining_at_update = 150
         app._remaining_updated_at = 110
         app.progress = SimpleNamespace(value=None)
