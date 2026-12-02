@@ -1,4 +1,5 @@
 import ctypes
+import io
 import os
 import tempfile
 import threading
@@ -16,6 +17,7 @@ from migration_app.engine import (
     valid_profile_path,
 )
 from migration_app.reporting import (
+    OUTLOOK_PROFILE_REGISTRY_PATHS,
     _offline_certificate_files,
     _offline_os_and_system,
     _thunderbird_profiles,
@@ -671,6 +673,45 @@ class CopyResilienceTests(unittest.TestCase):
         self.assertIn("archivo de perfil no encontrado", warning)
         self.assertFalse(engine.failures)
 
+    def test_google_robocopy_excludes_cache_names_without_excluding_chrome_user_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            google = profile / "AppData" / "Local" / "Google"
+            (google / "Chrome" / "User Data" / "Default").mkdir(parents=True)
+            engine = self._engine(source, profile, root / "output")
+
+            class FinishedProcess:
+                stdout = io.StringIO("")
+
+                def poll(self):
+                    return 0
+
+                def wait(self, **_kwargs):
+                    return 0
+
+            with patch(
+                "migration_app.engine.subprocess.Popen",
+                return_value=FinishedProcess(),
+            ) as popen:
+                engine._copy_appdata()
+
+            command = popen.call_args.args[0]
+            xd_positions = [
+                index for index, value in enumerate(command) if value == "/XD"
+            ]
+            google_exclusions = command[xd_positions[-1] + 1:]
+            self.assertEqual(
+                google_exclusions,
+                [
+                    "Cache", "Code Cache", "GPUCache", "ShaderCache",
+                    "GrShaderCache", "DawnCache", "Crashpad", "CacheStorage",
+                ],
+            )
+            self.assertNotIn(r"Chrome\User Data", command)
+            self.assertFalse(any("Downloads" in value for value in google_exclusions))
+
     def test_browser_scan_ignores_firefox_background_tasks_profile(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -772,9 +813,67 @@ class CopyResilienceTests(unittest.TestCase):
             with patch("migration_app.engine.subprocess.run", return_value=missing) as run:
                 engine._copy_outlook(report)
 
-            run.assert_called_once()
+            self.assertEqual(run.call_count, len(OUTLOOK_PROFILE_REGISTRY_PATHS))
             self.assertFalse(engine.failures)
             self.assertTrue(any(message.startswith("AVISO:") for message in messages))
+
+    def test_outlook_export_falls_back_to_found_version_and_traces_registry_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            pst_file = profile / "Documents" / "archive.pst"
+            pst_file.parent.mkdir()
+            pst_file.write_bytes(b"pst")
+            messages = []
+            engine = self._engine(root, profile, root / "output", messages.append)
+            detected_key = r"Software\Microsoft\Office\16.0\Outlook\Profiles"
+            alternate_key = r"Software\Microsoft\Office\14.0\Outlook\Profiles"
+            queried_keys = []
+            exported_keys = []
+
+            def registry_command(command, **_kwargs):
+                if command[1] == "query":
+                    key = command[2].split("\\", 2)[2]
+                    queried_keys.append(key)
+                    return SimpleNamespace(
+                        returncode=0 if key == alternate_key else 1,
+                        stdout="" if key == alternate_key else
+                        "ERROR: The system was unable to find the specified registry key or value.",
+                        stderr="",
+                    )
+                exported_keys.append(command[2].split("\\", 2)[2])
+                output = Path(command[3])
+                output.write_bytes(
+                    b"Windows Registry Editor Version 5.00\n"
+                    + ("HKEY_USERS\\TraspasoOffline_" + str(os.getpid())).encode("utf-16le")
+                )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            report = {"perfiles_correo": {"outlook": [{"registro": detected_key}]}}
+            with (
+                patch("migration_app.engine.subprocess.run", side_effect=registry_command),
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_outlook(report)
+
+            self.assertIn(detected_key, queried_keys)
+            self.assertIn(alternate_key, queried_keys)
+            self.assertEqual(exported_keys, [alternate_key])
+            self.assertTrue(
+                (root / "output" / "05_Outlook_Certificados" / "Perfiles_Registro"
+                 / "Outlook_14.reg").is_file()
+            )
+            robocopy.assert_called_once()
+            trace = Path(engine.tracer.trace_path).read_text(encoding="utf-8")
+            self.assertIn(
+                "Clave de Registro exportada: HKU\\\\",
+                trace,
+            )
+            self.assertIn(alternate_key.replace("\\", "\\\\"), trace)
+            self.assertIn("Archivos PST/OST seleccionados para copia mediante Robocopy: 1", trace)
+            self.assertTrue(any("exportado del Registro" in message for message in messages))
+            self.assertTrue(any("PST/OST seleccionados para copia" in message for message in messages))
 
     def test_outlook_registry_access_denied_remains_a_blocking_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
