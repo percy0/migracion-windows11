@@ -19,7 +19,9 @@ from pathlib import Path, PureWindowsPath
 
 from .reporting import (
     NO_AUTOMATIZADO_ALTERNATIVAS,
+    OUTLOOK_OFFICE_VERSION_LABELS,
     OUTLOOK_PROFILE_REGISTRY_PATHS,
+    _outlook_office_version,
     _offline_os_and_system,
     _windows_long_path,
     build_report,
@@ -2860,7 +2862,13 @@ class MigrationEngine:
                 continue
             entry = detected_entries.setdefault(
                 detected_path.casefold(),
-                {"path": detected_path, "profile_paths": [], "profile_names": []},
+                {
+                    "path": detected_path,
+                    "version": item.get("version_office")
+                    or _outlook_office_version(detected_path),
+                    "profile_paths": [],
+                    "profile_names": [],
+                },
             )
             for profile in item.get("perfiles", []):
                 profile_name = profile.get("nombre")
@@ -2923,11 +2931,24 @@ class MigrationEngine:
                         resolved = True
                         break
                     registry_path = hive + "\\" + key
+                    office_version = (
+                        _outlook_office_version(key) or entry["version"]
+                    )
+                    office_version_name = OUTLOOK_OFFICE_VERSION_LABELS.get(
+                        office_version,
+                        "Office " + office_version if office_version else "versión no identificada",
+                    )
                     attempt_token = self.tracer.begin_step(
                         "Intento de exportación del perfil de Outlook",
                         operation="outlook_registry_candidate",
                         path=registry_path,
-                        detail="Hive: {}; ruta detectada/alternativa: {}".format(hive, key),
+                        detail="Versión: {} ({}); hive: {}; ruta detectada/alternativa: {}"
+                        .format(
+                            office_version_name,
+                            office_version or "desconocida",
+                            hive,
+                            key,
+                        ),
                     )
                     try:
                         query = self.tracer.run_subprocess(
@@ -3061,13 +3082,18 @@ class MigrationEngine:
                     exported_paths.add(key.casefold())
                     self.tracer.end_step(
                         attempt_token,
-                        detail="Ruta exportada correctamente a {}.".format(output),
+                        detail="Versión {} ({}); ruta exportada correctamente a {}."
+                        .format(office_version_name, office_version or "desconocida", output),
                     )
                     trace_token = self.tracer.begin_step(
                         "Resultado de exportación del perfil de Outlook",
                         operation="outlook_registry_export",
                         path=output,
-                        detail="Clave de Registro: {}".format(registry_path),
+                        detail="Versión: {} ({}); clave de Registro: {}".format(
+                            office_version_name,
+                            office_version or "desconocida",
+                            registry_path,
+                        ),
                     )
                     self.tracer.end_step(
                         trace_token,
@@ -3076,8 +3102,11 @@ class MigrationEngine:
                         ),
                     )
                     self.log(
-                        "Perfil de Outlook exportado del Registro: {} -> {}".format(
-                            registry_path, output,
+                        "Perfil de Outlook exportado del Registro: {} ({}), {} -> {}".format(
+                            office_version_name,
+                            office_version or "desconocida",
+                            registry_path,
+                            output,
                         )
                     )
                     attempts.append("{}: exportada".format(key))

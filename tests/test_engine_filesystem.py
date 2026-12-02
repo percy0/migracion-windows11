@@ -908,6 +908,67 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertTrue(any("exportado del Registro" in message for message in messages))
             self.assertTrue(any("PST/OST seleccionados para copia" in message for message in messages))
 
+    def test_outlook_2007_registry_export_traces_detected_version_and_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            messages = []
+            engine = self._engine(root, profile, root / "output", messages.append)
+            engine.offline = False
+            office_2007_key = r"Software\Microsoft\Office\12.0\Outlook\Profiles"
+            exported = []
+
+            def registry_command(command, **_kwargs):
+                if command[1] == "query":
+                    self.assertEqual(command[2], "HKCU\\" + office_2007_key)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                exported.append(command[2])
+                Path(command[3]).write_bytes(b"Windows Registry Editor Version 5.00\n")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            report = {
+                "perfiles_correo": {
+                    "outlook": [{
+                        "registro": office_2007_key,
+                        "version_office": "12.0",
+                        "version_office_nombre": "Office 2007",
+                        "perfiles": [{
+                            "nombre": "Outlook",
+                            "ruta_registro": office_2007_key + r"\Outlook",
+                            "version_office": "12.0",
+                        }],
+                    }],
+                },
+            }
+            with (
+                patch("migration_app.engine.subprocess.run", side_effect=registry_command),
+                patch.object(engine, "_robocopy"),
+            ):
+                engine._copy_outlook(report)
+
+            self.assertEqual(exported, ["HKCU\\" + office_2007_key])
+            self.assertTrue(
+                (root / "output" / "05_Outlook_Certificados" / "Perfiles_Registro"
+                 / "Outlook_12.reg").is_file()
+            )
+            traces = [
+                json.loads(line) for line in Path(engine.tracer.trace_path).read_text(
+                    encoding="utf-8",
+                ).splitlines()
+            ]
+            attempt = next(
+                entry for entry in traces
+                if entry.get("operation") == "outlook_registry_candidate"
+                and entry.get("status") == "inicio"
+            )
+            self.assertIn("Office 2007 (12.0)", attempt["detail"])
+            self.assertEqual(attempt["path"], "HKCU\\" + office_2007_key)
+            self.assertTrue(any(
+                "Office 2007" in message and "12.0" in message
+                for message in messages
+            ))
+
     def test_outlook_registry_access_denied_remains_a_blocking_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             profile = Path(temporary) / "Users" / "Alice"
