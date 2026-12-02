@@ -144,6 +144,7 @@ class HumanReadableReportTests(unittest.TestCase):
             "registro": legacy_path,
             "perfiles": [{
                 "nombre": "LegacyProfile",
+                "ruta_registro": legacy_path + r"\LegacyProfile",
                 "cuentas_detectadas": [],
             }],
         }])

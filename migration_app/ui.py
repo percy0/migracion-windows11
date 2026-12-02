@@ -53,10 +53,10 @@ class MigrationApp:
         self._pending_log_messages = []
         self._progress_clock_id = 0
         self._operation_started_at = None
-        self._estimated_copy_seconds = None
+        self._estimated_total_seconds = None
         self._remaining_at_update = None
         self._remaining_updated_at = None
-        self._copy_elapsed_at_update = None
+        self._elapsed_at_update = None
         self.file_picker = ft.FilePicker()
         self.page.services.append(self.file_picker)
         self.method = None
@@ -1422,10 +1422,10 @@ class MigrationApp:
         self.cancel_event.clear()
         self.running = True
         self._operation_started_at = time.monotonic()
-        self._estimated_copy_seconds = None
+        self._estimated_total_seconds = None
         self._remaining_at_update = None
         self._remaining_updated_at = None
-        self._copy_elapsed_at_update = (
+        self._elapsed_at_update = (
             None if message.casefold().startswith("generando informe") else 0
         )
         self._progress_clock_id += 1
@@ -1993,7 +1993,7 @@ class MigrationApp:
             if self._operation_started_at is not None else 0
         )
         if self._remaining_at_update is None:
-            total_text = "calculando" if self._copy_elapsed_at_update is None else "no disponible"
+            total_text = "calculando" if self._elapsed_at_update is None else "no disponible"
             remaining_text = total_text
         else:
             remaining = max(
@@ -2013,16 +2013,16 @@ class MigrationApp:
         )
 
         if (
-            self._estimated_copy_seconds is not None
-            and self._estimated_copy_seconds > 0
-            and self._copy_elapsed_at_update is not None
+            self._estimated_total_seconds is not None
+            and self._estimated_total_seconds > 0
+            and self._elapsed_at_update is not None
         ):
-            copy_elapsed = self._copy_elapsed_at_update + max(
+            operation_elapsed = self._elapsed_at_update + max(
                 0, now - (self._remaining_updated_at or now),
             )
             time_progress = min(
                 0.99,
-                copy_elapsed / self._estimated_copy_seconds,
+                operation_elapsed / self._estimated_total_seconds,
             )
             current_progress = self.progress.value
             self.progress.value = max(
@@ -2042,8 +2042,8 @@ class MigrationApp:
 
     async def _update_transfer_progress(self, elapsed, estimate):
         now = time.monotonic()
-        self._copy_elapsed_at_update = max(0, elapsed)
-        self._estimated_copy_seconds = estimate
+        self._elapsed_at_update = max(0, elapsed)
+        self._estimated_total_seconds = estimate
         self._remaining_at_update = (
             max(0, estimate - elapsed) if estimate is not None else None
         )
@@ -2105,7 +2105,7 @@ class MigrationApp:
             or summary["estado"].startswith("Deshecho")
         )
         if self._remaining_at_update is None:
-            self._copy_elapsed_at_update = 0
+            self._elapsed_at_update = 0
         if completed:
             self.progress.value = 1.0
             self._remaining_at_update = 0
