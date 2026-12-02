@@ -83,25 +83,29 @@ antes de crear el destino, los archivos se guardan bajo
 esa ubicación no está disponible).
 
 En métodos que extraen el perfil actual, puedes activar la exportación de
-certificados PFX y establecer una contraseña única para todos los certificados
-exportables. La contraseña se usa en memoria y no se incluye en informes ni en
-la configuración del paquete. Los archivos PFX se importan en lote durante la
-restauración.
+certificados PFX y establecer una contraseña para los certificados exportables.
+La contraseña de extracción se usa en memoria y no se incluye en informes ni en
+la configuración del paquete. Al restaurar se buscan recursivamente todos los
+`.pfx` de la carpeta de traspaso y PowerShell solicita la contraseña de cada
+archivo por separado. Se importan en `Cert:\CurrentUser\My` con clave exportable
+(`-Exportable`); si elegiste otro perfil de destino, el almacén sigue siendo el
+de la cuenta que tiene la sesión iniciada.
 
 El bloque AppData copia marcadores y archivos de perfil seleccionados de
 Chrome, Edge, Brave y Firefox. No copia `Login Data` ni `Cookies` de Chrome,
 Edge o Brave; usa CSV o sincronización para esas contraseñas.
 Los archivos de cada navegador se guardan y restauran desde una sola ruta:
 `04_AppData\<usuario>\Navegadores`; los marcadores forman parte de esos perfiles.
+Durante la restauración, si hay navegadores abiertos se pide permiso para
+cerrarlos normalmente y se espera hasta 60 segundos. No se fuerza el cierre; si
+se rechaza o no cierran, la restauración se cancela antes de copiar los datos.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea
 cuentas. Para otro perfil se recomienda ejecutar la aplicación como
 administrador. Los archivos y ajustes de Outlook se dirigen al perfil elegido;
 los certificados PFX solo se importan en la cuenta con sesión iniciada.
-Confirma la operación y cierra Outlook/navegadores antes de continuar. Si un navegador está abierto,
-el script avisa y omite la restauración de perfiles de navegador. Antes de
-importar los perfiles Outlook, el script adapta las rutas de usuario de los
+Antes de importar los perfiles Outlook, el script adapta las rutas de usuario de los
 archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
 Si el origen es Office 2007 (Registro 12.0) y el destino detectado es Office
@@ -109,10 +113,19 @@ Si el origen es Office 2007 (Registro 12.0) y el destino detectado es Office
 configura primero la cuenta en Outlook y agrega los `.pst` restaurados desde
 `Documents\Outlook Files`. Si no se detecta la versión de destino, la
 importación heredada requiere confirmación explícita.
-La opción **Al finalizar, abrir los ajustes de contraseñas del navegador**
-abre un navegador compatible. La gestión del CSV sigue siendo manual: guárdalo
-fuera del paquete durante la exportación, protégelo y elimínalo después de
-importarlo.
+Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta
+del navegador se asocian a Chrome, Edge, Brave o Firefox. La aplicación abre el
+gestor correspondiente para preparar la importación y, si falta el perfil, el
+navegador puede inicializarlo al abrirse. La importación requiere confirmación
+en el navegador: las contraseñas no se escriben directamente en sus bases de
+datos porque su cifrado depende de DPAPI, App-Bound Encryption o NSS. Los HTML
+y CSV permanecen en la carpeta de traspaso; no se dejan copias en el Escritorio.
+El resumen indica los CSV pendientes de importar y limpiar de forma segura.
+
+Los documentos reconocibles de correo y ficha de equipo/red se muestran en
+pantalla durante la restauración y en el resumen final. Su contenido puede
+incluir credenciales: solo se conserva en memoria para presentarlo y no se
+incluye en las trazas, diagnósticos ni el JSON del resumen.
 
 Al restaurar, si un archivo ya existe en el destino, PowerShell pregunta para
 cada archivo si se omite, se reemplaza o se guarda como `nombre copia.ext`

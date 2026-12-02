@@ -23,7 +23,11 @@ from migration_app.reporting import (
     build_report,
     write_report,
 )
-from migration_app.support_scripts import RESTORE_PS, create_support_scripts
+from migration_app.support_scripts import (
+    RESTORE_PS,
+    create_support_scripts,
+    inspect_transfer_materials,
+)
 
 
 class PowerShellEncodingTests(unittest.TestCase):
@@ -640,11 +644,100 @@ class BrowserProfilePolicyTests(unittest.TestCase):
         self.assertEqual(firefox_names, firefox_safe)
         self.assertIn("Login Data (-wal/-journal)", RESTORE_PS)
         self.assertIn("logins.json, key4.db", RESTORE_PS)
-        self.assertIn("No se escribirán archivos de perfil de navegador", RESTORE_PS)
+        self.assertIn("CloseMainWindow()", RESTORE_PS)
+        self.assertIn("No se forzó su cierre", RESTORE_PS)
+        self.assertIn("Import-PfxCertificate", RESTORE_PS)
         self.assertLess(
             RESTORE_PS.index("Get-Process -Name chrome, msedge, brave, firefox"),
             RESTORE_PS.index("foreach ($browserEntry in $browserEntries)"),
         )
+
+
+class RestoreMaterialsTests(unittest.TestCase):
+    def test_transfer_materials_are_previewed_and_browser_imports_are_mapped(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            (package / "CORREO.txt").write_text(
+                "Usuario correo: prueba@example.invalid\nContraseña: clave-de-prueba",
+                encoding="utf-8",
+            )
+            report_dir = package / "00_Informe_Equipo"
+            report_dir.mkdir()
+            (report_dir / "INFORME_PC.txt").write_text(
+                "Equipo: PC-PRUEBA\nIP: 192.0.2.10\nDNS: 192.0.2.53",
+                encoding="utf-8",
+            )
+            chrome_dir = package / "Chrome"
+            chrome_dir.mkdir()
+            (chrome_dir / "Bookmarks.html").write_text(
+                "<!doctype html><title>Marcadores</title>",
+                encoding="utf-8",
+            )
+            firefox_dir = package / "Firefox"
+            firefox_dir.mkdir()
+            (firefox_dir / "Firefox_Passwords.csv").write_text(
+                "url,username,password\nhttps://example.invalid,user,secret",
+                encoding="utf-8",
+            )
+
+            materials = inspect_transfer_materials(package)
+
+            documents = {
+                Path(item["ruta"]).name: item["contenido"]
+                for item in materials["documentos"]
+            }
+            imports = {
+                (item["navegador"], item["tipo"])
+                for item in materials["importaciones_navegador"]
+            }
+
+        self.assertIn("Usuario correo", documents["CORREO.txt"])
+        self.assertIn("192.0.2.10", documents["INFORME_PC.txt"])
+        self.assertEqual(imports, {
+            ("Chrome", "marcadores"),
+            ("Firefox", "contraseñas"),
+        })
+        self.assertNotIn("secret", "\n".join(documents.values()))
+
+    def test_restore_script_prompts_per_pfx_and_prepares_browser_imports(self):
+        self.assertIn("Get-ChildItem -LiteralPath $root -Filter '*.pfx' -File -Recurse", RESTORE_PS)
+        self.assertIn('Read-Host "Contraseña para $relativePfxPath" -AsSecureString', RESTORE_PS)
+        self.assertIn("-CertStoreLocation Cert:\\CurrentUser\\My", RESTORE_PS)
+        self.assertIn("-Password $password -Exportable", RESTORE_PS)
+        self.assertNotIn("Contraseña única para todos", RESTORE_PS)
+        self.assertIn("Confirm-AndCloseBrowsers", RESTORE_PS)
+        self.assertLess(
+            RESTORE_PS.index("if (-not (Confirm-AndCloseBrowsers))"),
+            RESTORE_PS.index("foreach ($item in $config.carpetas_raiz)"),
+        )
+        self.assertIn("chrome://password-manager/settings", RESTORE_PS)
+        self.assertIn("ni se copia al Escritorio", RESTORE_PS)
+
+    def test_generated_restore_script_is_utf8_and_has_correct_accents(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            create_support_scripts(
+                destination,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Prueba",
+            )
+            restore_path = (
+                destination / "06_Scripts_Windows11" / "Restaurar_Windows11.ps1"
+            )
+            raw = restore_path.read_bytes()
+            script = raw.decode("utf-8-sig")
+
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("Contraseña para", script)
+        self.assertIn("Se omitió la importación directa", script)
+        self.assertNotIn("Ã", script)
+        self.assertNotIn("\ufffd", script)
+        self.assertNotIn("\u00c3", script)
+        self.assertNotIn("\u00c2", script)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import tempfile
 import unittest
@@ -379,6 +380,61 @@ class RetrySummaryTests(unittest.TestCase):
     def test_restore_unload_warning_includes_mount_and_manual_command(self):
         self.assertIn("$registryHiveToUnload", RESTORE_PS)
         self.assertIn("reg.exe unload $registryHiveToUnload", RESTORE_PS)
+
+    def test_restore_worker_passes_applied_and_pending_items_to_final_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target"
+            transaction_id = "transaction"
+            runtime = (
+                target / "AppData" / "Local" / "MigracionWindows11"
+                / "Transacciones" / transaction_id
+            )
+            runtime.mkdir(parents=True)
+            (runtime / "estado.json").write_text(
+                json.dumps({
+                    "archivos_copiados": 4,
+                    "pfx_encontrados": 1,
+                    "aplicado": ["PFX importado en CurrentUser\\My."],
+                    "pendiente": ["Importar passwords.csv en Chrome."],
+                }),
+                encoding="utf-8",
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._log = Mock()
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(output_paths=lambda: {})
+            app._restore_transfer_materials = {
+                "documentos": [{
+                    "ruta": "CORREO.txt",
+                    "contenido": "contraseña-privada-de-prueba",
+                }],
+                "importaciones_navegador": [],
+                "avisos": [],
+            }
+
+            class FinishedProcess:
+                def poll(self):
+                    return 0
+
+                def wait(self):
+                    return 0
+
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=FinishedProcess()),
+                patch("migration_app.ui.current_profile", return_value=target),
+            ):
+                app._restore_worker(
+                    root / "package", target, transaction_id=transaction_id,
+                )
+
+        summary = app._finish.call_args.args[0]
+        self.assertEqual(summary["aplicado"], ["PFX importado en CurrentUser\\My."])
+        self.assertEqual(summary["pendiente"], ["Importar passwords.csv en Chrome."])
+        self.assertIn("contraseña de cada archivo", summary["avisos"][0])
+        self.assertNotIn("una sola vez", summary["avisos"][0])
+        self.assertNotIn("contraseña-privada-de-prueba", json.dumps(summary))
 
     def test_restore_worker_requests_cooperative_stop_and_reaps_powershell(self):
         with tempfile.TemporaryDirectory() as temporary:

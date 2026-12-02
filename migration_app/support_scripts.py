@@ -1,6 +1,7 @@
 """Scripts parametrizados para restaurar el paquete en Windows 11."""
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -17,6 +18,150 @@ CHROMIUM_CACHE_DIRECTORIES = frozenset({
     "cache", "code cache", "gpu cache", "shadercache", "grshadercache",
     "dawncache", "crashpad", "cachestorage",
 })
+TRANSFER_INFO_TERMS = re.compile(
+    r"correo|e[\s_-]?mail|equipo|usuario|network|red|ficha|"
+    r"(?:^|[^a-z0-9])pc(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+BROWSER_IMPORT_TERMS = {
+    ".html": re.compile(r"bookmark|marcador|favorit", re.IGNORECASE),
+    ".csv": re.compile(
+        r"password|contrase|clave|logins?|credential|credencial",
+        re.IGNORECASE,
+    ),
+}
+BROWSER_HINTS = {
+    "Chrome": re.compile(r"\b(?:google\s+)?chrome\b", re.IGNORECASE),
+    "Edge": re.compile(r"\b(?:microsoft\s+)?edge\b", re.IGNORECASE),
+    "Brave": re.compile(r"\bbrave\b", re.IGNORECASE),
+    "Firefox": re.compile(r"\b(?:mozilla\s+)?firefox\b", re.IGNORECASE),
+}
+BROWSER_IMPORT_PAGES = {
+    "Chrome": {
+        "marcadores": "chrome://bookmarks/",
+        "contraseñas": "chrome://password-manager/settings",
+    },
+    "Edge": {
+        "marcadores": "edge://favorites/",
+        "contraseñas": "edge://wallet/passwords",
+    },
+    "Brave": {
+        "marcadores": "brave://bookmarks/",
+        "contraseñas": "brave://password-manager/settings",
+    },
+    "Firefox": {
+        "marcadores": "about:blank",
+        "contraseñas": "about:logins",
+    },
+}
+TRANSFER_PREVIEW_LIMIT = 65536
+
+
+def _browser_import_kind(path):
+    extension = Path(path).suffix.casefold()
+    pattern = BROWSER_IMPORT_TERMS.get(extension)
+    if pattern is None or not pattern.search(Path(path).name):
+        return None
+    return "marcadores" if extension == ".html" else "contraseñas"
+
+
+def inspect_transfer_materials(package_root):
+    root = Path(package_root)
+    documents = []
+    browser_imports = []
+    warnings = []
+
+    def on_walk_error(error):
+        warnings.append(
+            "No se pudo revisar {}: {}".format(
+                getattr(error, "filename", root), error,
+            )
+        )
+
+    for current, directories, filenames in os.walk(root, onerror=on_walk_error):
+        directories[:] = [
+            name for name in directories
+            if not (Path(current) / name).is_symlink()
+        ]
+        for filename in filenames:
+            path = Path(current) / filename
+            if path.is_symlink() or not path.is_file():
+                continue
+            relative = path.relative_to(root)
+            kind = _browser_import_kind(path)
+            if kind:
+                normalized_path = re.sub(
+                    r"[^a-z0-9]+", " ", str(relative).casefold(),
+                )
+                matches = [
+                    browser
+                    for browser, pattern in BROWSER_HINTS.items()
+                    if pattern.search(normalized_path)
+                ]
+                browser = matches[0] if len(matches) == 1 else None
+                browser_imports.append({
+                    "navegador": browser,
+                    "tipo": kind,
+                    "ruta": str(path),
+                    "pagina": BROWSER_IMPORT_PAGES[browser][kind] if browser else "",
+                })
+
+            if not TRANSFER_INFO_TERMS.search(str(relative)):
+                continue
+            if (
+                path.stem.casefold() == "informe_pc"
+                and path.suffix.casefold() in {".html", ".json"}
+            ):
+                continue
+            if path.suffix.casefold() in {".html", ".htm"}:
+                documents.append({
+                    "ruta": str(path),
+                    "categoria": "Correo o ficha de equipo/red",
+                    "contenido": "Formato HTML detectado. Ábralo desde esta ruta para consultar su contenido.",
+                    "aviso": "El contenido HTML no se muestra en el resumen.",
+                })
+                continue
+            if path.suffix.casefold() not in {
+                ".txt", ".md", ".csv", ".json", ".pdf", ".doc", ".docx",
+            }:
+                continue
+            if path.suffix.casefold() in {".pdf", ".doc", ".docx"}:
+                documents.append({
+                    "ruta": str(path),
+                    "categoria": "Correo o ficha de equipo/red",
+                    "contenido": "Documento detectado; este formato no se previsualiza dentro de la aplicación.",
+                    "aviso": "Abra el documento desde la ruta indicada.",
+                })
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                documents.append({
+                    "ruta": str(path),
+                    "categoria": "Correo o ficha de equipo/red",
+                    "contenido": "No se pudo leer el documento: {}".format(exc),
+                    "aviso": "Revise permisos y disponibilidad del archivo.",
+                })
+                continue
+            truncated = len(raw) > TRANSFER_PREVIEW_LIMIT
+            raw = raw[:TRANSFER_PREVIEW_LIMIT]
+            try:
+                content = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                content = raw.decode("cp1252", errors="replace")
+            if truncated:
+                content += "\n\n[Vista previa truncada; abra el archivo original para ver el resto.]"
+            documents.append({
+                "ruta": str(path),
+                "categoria": "Correo o ficha de equipo/red",
+                "contenido": content or "(Documento vacío.)",
+                "aviso": "",
+            })
+    return {
+        "documentos": documents,
+        "importaciones_navegador": browser_imports,
+        "avisos": warnings,
+    }
 
 
 def _is_supported_browser_package_file(browser, relative_path):
@@ -51,9 +196,84 @@ $script:WarningCount = 0
 $script:CopiedFileCount = 0
 $script:Cancelled = $false
 $script:ConflictMode = $ConflictMode
+$script:AppliedItems = [System.Collections.Generic.List[string]]::new()
+$script:PendingItems = [System.Collections.Generic.List[string]]::new()
+$script:CopyCounts = @{}
+$script:CurrentCopyCategory = 'Archivos del paquete'
+$script:PfxFoundCount = 0
 function Add-RestoreWarning([string]$Message) {
   $script:WarningCount++
   Write-Warning $Message
+}
+function Add-RestoreApplied([string]$Message) {
+  if ($Message) { $script:AppliedItems.Add($Message) }
+}
+function Add-RestorePending([string]$Message) {
+  if (-not $Message) { return }
+  $script:PendingItems.Add($Message)
+  Add-RestoreWarning $Message
+}
+function Get-OpenBrowserProcesses {
+  @(Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue)
+}
+function Confirm-AndCloseBrowsers {
+  $processes = @(Get-OpenBrowserProcesses)
+  if ($processes.Count -eq 0) { return $true }
+  $names = ($processes | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+  Write-Host "Navegadores abiertos: $names"
+  $answer = (Read-Host '¿Cerrar ahora los navegadores antes de restaurar? [S/N]').Trim()
+  if ($answer -notmatch '^(?i:s|si|sí|yes|y)$') {
+    Add-RestorePending "Restauración cancelada: no se cerraron los navegadores abiertos ($names)."
+    return $false
+  }
+  foreach ($process in $processes) {
+    try {
+      if ($process.MainWindowHandle -ne 0) {
+        [void]$process.CloseMainWindow()
+      }
+    } catch {
+      Add-RestoreWarning "No se pudo solicitar el cierre normal de $($process.ProcessName): $_"
+    }
+  }
+  $deadline = [DateTime]::UtcNow.AddSeconds(60)
+  do {
+    $remaining = @(Get-OpenBrowserProcesses)
+    if ($remaining.Count -eq 0) { return $true }
+    if ([DateTime]::UtcNow -ge $deadline) { break }
+    Start-Sleep -Seconds 1
+  } while ($true)
+  $remainingNames = ($remaining | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
+  Add-RestorePending "Restauración cancelada: los navegadores no se cerraron limpiamente en 60 segundos ($remainingNames). No se forzó su cierre."
+  return $false
+}
+function Get-BrowserExecutable([string]$BrowserName) {
+  $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+  $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+  $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
+  $machineRelativePath = switch ($BrowserName) {
+    'Chrome' { 'Google\Chrome\Application\chrome.exe' }
+    'Edge' { 'Microsoft\Edge\Application\msedge.exe' }
+    'Brave' { 'BraveSoftware\Brave-Browser\Application\brave.exe' }
+    'Firefox' { 'Mozilla Firefox\firefox.exe' }
+  }
+  $candidates = @()
+  foreach ($base in @($programFiles, $programFilesX86)) {
+    if ($base) { $candidates += Join-Path $base $machineRelativePath }
+  }
+  if ($localAppData) {
+    $userRelativePath = if ($BrowserName -eq 'Firefox') {
+      'Programs\Mozilla Firefox\firefox.exe'
+    } else {
+      $machineRelativePath
+    }
+    $candidates += Join-Path $localAppData $userRelativePath
+  }
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+      return $candidate
+    }
+  }
+  return $null
 }
 $activeProfile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
 try {
@@ -232,6 +452,10 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
     }
     Move-Item -LiteralPath $temporaryPath -Destination $Target -Force -ErrorAction Stop
     $script:CopiedFileCount++
+    if (-not $script:CopyCounts.ContainsKey($script:CurrentCopyCategory)) {
+      $script:CopyCounts[$script:CurrentCopyCategory] = 0
+    }
+    $script:CopyCounts[$script:CurrentCopyCategory]++
     if (($script:CopiedFileCount % 10) -eq 0) {
       Write-Host "Archivos copiados: $script:CopiedFileCount"
     }
@@ -298,6 +522,63 @@ try {
   if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
   exit 1
 }
+$script:BrowserImportPlan = @()
+$browserEnumerationErrors = @()
+$transferFiles = @(
+  Get-ChildItem -LiteralPath $root -File -Recurse -Force `
+    -ErrorAction SilentlyContinue -ErrorVariable +browserEnumerationErrors
+)
+foreach ($enumerationError in $browserEnumerationErrors) {
+  Add-RestoreWarning "No se pudo revisar una ruta del paquete en busca de importaciones de navegador: $enumerationError"
+}
+foreach ($file in $transferFiles) {
+  $kind = $null
+  if ($file.Extension -ieq '.html' -and $file.Name -match '(?i)(bookmark|marcador|favorit)') {
+    $kind = 'marcadores'
+  } elseif ($file.Extension -ieq '.csv' -and $file.Name -match '(?i)(password|contrase|clave|logins?|credential|credencial)') {
+    $kind = 'contraseñas'
+  }
+  if (-not $kind) { continue }
+  $normalizedPath = [regex]::Replace($file.FullName.ToLowerInvariant(), '[^a-z0-9]+', ' ')
+  $matchedBrowsers = @()
+  if ($normalizedPath -match '\bchrome\b|\bgoogle chrome\b') { $matchedBrowsers += 'Chrome' }
+  if ($normalizedPath -match '\bedge\b|\bmicrosoft edge\b') { $matchedBrowsers += 'Edge' }
+  if ($normalizedPath -match '\bbrave\b') { $matchedBrowsers += 'Brave' }
+  if ($normalizedPath -match '\bfirefox\b|\bmozilla firefox\b') { $matchedBrowsers += 'Firefox' }
+  $matchedBrowsers = @($matchedBrowsers | Select-Object -Unique)
+  if ($matchedBrowsers.Count -ne 1) {
+    Add-RestorePending "Importación de $kind pendiente: no se pudo asociar de forma inequívoca $($file.FullName) a un navegador."
+    continue
+  }
+  $browser = $matchedBrowsers[0]
+  $page = switch ($browser) {
+    'Chrome' {
+      if ($kind -eq 'marcadores') { 'chrome://bookmarks/' } else { 'chrome://password-manager/settings' }
+    }
+    'Edge' {
+      if ($kind -eq 'marcadores') { 'edge://favorites/' } else { 'edge://wallet/passwords' }
+    }
+    'Brave' {
+      if ($kind -eq 'marcadores') { 'brave://bookmarks/' } else { 'brave://password-manager/settings' }
+    }
+    'Firefox' {
+      if ($kind -eq 'marcadores') { 'about:blank' } else { 'about:logins' }
+    }
+  }
+  $script:BrowserImportPlan += [pscustomobject]@{
+    navegador = $browser
+    tipo = $kind
+    ruta = $file.FullName
+    pagina = $page
+  }
+  if ($kind -eq 'contraseñas') {
+    Add-RestorePending "CSV de contraseñas pendiente de confirmación en ${browser}: $($file.FullName). No se escribe directamente en la base cifrada ni se copia al Escritorio; borre el CSV de forma segura después de verificar la importación."
+  } elseif ($browser -eq 'Firefox') {
+    Add-RestorePending "Marcadores HTML pendientes en Firefox: $($file.FullName). Use Ctrl+Shift+O > Importar y respaldar > Importar marcadores desde HTML."
+  } else {
+    Add-RestorePending "Marcadores HTML pendientes de confirmación en ${browser}: $($file.FullName). Elija Importar desde HTML en el gestor de marcadores."
+  }
+}
 $credentialInventory = $config.credenciales_windows
 if ($null -eq $credentialInventory) {
   Write-Host 'Este paquete no incluye inventario de Credential Manager.'
@@ -317,10 +598,13 @@ if ($null -eq $credentialInventory) {
   Write-Host "Inventario de Credential Manager: $($credentialInventory.nota)"
 }
 Write-Host "Restaurando datos en $TargetProfile (Modo duplicados: $script:ConflictMode)"
-$lockedApps = @(Get-Process -Name chrome, msedge, brave, firefox, outlook, thunderbird, winword, excel, powerpnt -ErrorAction SilentlyContinue)
+$lockedApps = @(Get-Process -Name outlook, thunderbird, winword, excel, powerpnt -ErrorAction SilentlyContinue)
 if ($lockedApps.Count -gt 0) {
   $runningAppNames = ($lockedApps | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
   Add-RestoreWarning "Aplicaciones abiertas detectadas ($runningAppNames). Ciérrelas para evitar archivos bloqueados o perfiles incompletos."
+}
+if (-not (Confirm-AndCloseBrowsers)) {
+  $script:Cancelled = $true
 }
 if ($config.programas_no_microsoft) {
   $programs = $config.programas_no_microsoft
@@ -332,6 +616,7 @@ if ($config.programas_no_microsoft) {
     Add-RestoreWarning "No se encontró el inventario de programas del paquete: $inventory"
   }
 }
+$script:CurrentCopyCategory = 'Raíz del equipo'
 foreach ($item in $config.carpetas_raiz) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item
@@ -345,6 +630,7 @@ foreach ($item in $config.carpetas_raiz) {
     Add-RestoreWarning "No se encontró en el paquete la carpeta de raíz: $source"
   }
 }
+$script:CurrentCopyCategory = 'Perfil de usuario'
 foreach ($item in $config.carpetas_usuario) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item.origen
@@ -383,6 +669,7 @@ foreach ($item in $config.archivos_usuario) {
     Add-RestoreWarning "No se encontró el archivo de usuario en el paquete: $source"
   }
 }
+$script:CurrentCopyCategory = 'Raíz del equipo'
 foreach ($item in $config.archivos_raiz) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item
@@ -404,10 +691,6 @@ if ($browserDataConfigured) {
   Write-Host 'Firefox: se restauran profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; se excluyen logins.json, key4.db y cachés.'
   Write-Host 'Las contraseñas Chromium requieren exportación CSV o sincronización; para Firefox, use Firefox Sync o gestione las claves manualmente.'
 }
-$browserProcesses = @()
-if ($browserDataConfigured) {
-  $browserProcesses = @(Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue)
-}
 $chromiumProfileFiles = @('Bookmarks', 'History', 'Favicons', 'Web Data', 'Preferences')
 $firefoxProfileFiles = @('places.sqlite', 'favicons.sqlite', 'formhistory.sqlite', 'prefs.js')
 $browserAllowedFiles = @{
@@ -422,13 +705,16 @@ $browserCacheDirectories = @(
   'DawnCache', 'Crashpad', 'CacheStorage'
 )
 $restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$restoreBrowserProfiles = $true
-if ($browserProcesses.Count -gt 0) {
-  $runningNames = ($browserProcesses | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
-  Add-RestoreWarning "Cierra los navegadores abiertos ($runningNames) y vuelve a ejecutar. No se escribirán archivos de perfil de navegador en esta ejecución."
-  $restoreBrowserProfiles = $false
+$restoreBrowserProfiles = -not $script:Cancelled
+if ($browserDataConfigured -and $restoreBrowserProfiles) {
+  $browserProcesses = @(Get-OpenBrowserProcesses)
+  if ($browserProcesses.Count -gt 0 -and -not (Confirm-AndCloseBrowsers)) {
+    $script:Cancelled = $true
+    $restoreBrowserProfiles = $false
+  }
 }
 if ($restoreBrowserProfiles) {
+  $script:CurrentCopyCategory = 'Perfiles de navegador'
   foreach ($item in $browserMarkers) {
     if (Test-RestoreCancellation) { break }
     $markerSourceName = [IO.Path]::GetFileName([string]$item.origen)
@@ -534,6 +820,7 @@ if (-not (Test-Path -LiteralPath $documentsTarget) -and
   $documentsTarget = Join-Path $TargetProfile 'Documentos'
 }
 $outlookFilesTarget = Join-Path $documentsTarget 'Outlook Files'
+$script:CurrentCopyCategory = 'PST/OST de Outlook'
 foreach ($item in $config.archivos_outlook) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item.origen
@@ -549,6 +836,7 @@ foreach ($item in $config.archivos_outlook) {
   }
 }
 Write-Host "Si Outlook solicita reubicar un archivo .pst almacenado en formato binario, reasígnelo en Archivos de datos; no es necesario rehacer el perfil."
+$script:CurrentCopyCategory = 'Correo y AppData'
 foreach ($item in $config.datos_appdata) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item.origen
@@ -647,13 +935,13 @@ $skipOffice2007RegistryImport = $false
 if ($hasOffice2007Outlook) {
   if ($modernOutlookInstalled) {
     $skipOffice2007RegistryImport = $true
-    Add-RestoreWarning 'Se omitiÃ³ la importaciÃ³n directa del perfil de Office 2007 (12.0) en un destino Office 16/Microsoft 365. Configure un perfil nuevo en Outlook y agregue los PST restaurados en Documents\Outlook Files.'
+    Add-RestorePending 'Se omitió la importación directa del perfil de Office 2007 (12.0) en un destino Office 16/Microsoft 365. Configure un perfil nuevo en Outlook y agregue los PST restaurados en Documents\Outlook Files.'
   } else {
     Write-Warning 'El paquete contiene un perfil heredado de Office 2007 (12.0). Para Microsoft 365, configure un perfil nuevo y agregue los PST restaurados en Documents\Outlook Files; no importe el .reg heredado.'
     $legacyImportConfirmation = Read-Host 'Escriba IMPORTAR solo si ha confirmado que el destino es compatible con Office 2007'
     if ($legacyImportConfirmation -cne 'IMPORTAR') {
       $skipOffice2007RegistryImport = $true
-      Add-RestoreWarning 'Se omitiÃ³ la importaciÃ³n automÃ¡tica del perfil de Office 2007; configure el perfil de correo en Outlook y agregue los PST restaurados.'
+      Add-RestorePending 'Se omitió la importación automática del perfil de Office 2007; configure el perfil de correo en Outlook y agregue los PST restaurados.'
     }
   }
 }
@@ -661,7 +949,7 @@ foreach ($reg in $config.registros_outlook) {
   if (Test-RestoreCancellation) { break }
   $isOffice2007Registry = [IO.Path]::GetFileName([string]$reg) -match '^Outlook_12(?:_|\.reg$)'
   if ($isOffice2007Registry -and $skipOffice2007RegistryImport) {
-    Write-Host "Perfil heredado de Office 2007 conservado en el paquete; no se importarÃ¡: $reg"
+    Write-Host "Perfil heredado de Office 2007 conservado en el paquete; no se importará: $reg"
     continue
   }
   $path = Join-Path $root $reg
@@ -735,6 +1023,8 @@ foreach ($reg in $config.registros_outlook) {
       & reg.exe import $importPath
       if ($LASTEXITCODE -ne 0) {
         Add-RestoreWarning "No se pudo importar $path; puede requerir Outlook cerrado y permisos."
+      } else {
+        Add-RestoreApplied "Perfil de Outlook importado: $path"
       }
     } catch {
       Add-RestoreWarning "No se pudo normalizar o importar el perfil Outlook $path : $_"
@@ -757,47 +1047,92 @@ foreach ($item in $config.archivos_outlook) {
   if ([IO.Path]::GetExtension($item.destino_relativo) -ieq '.pst') {
     $expectedPst = Join-Path $outlookFilesTarget $item.destino_relativo
     if (-not (Test-Path -LiteralPath $expectedPst -PathType Leaf)) {
-      Add-RestoreWarning "No se encontró el PST esperado: $expectedPst. Reasígnelo en Outlook > Archivos de datos."
+      Add-RestorePending "No se encontró el PST esperado: $expectedPst. Reasígnelo en Outlook > Archivos de datos."
     }
   }
 }
-$pfxConfiguredPaths = @($config.certificados_pfx | ForEach-Object { Join-Path $root $_ })
-$pfxPaths = @($pfxConfiguredPaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
-foreach ($path in $pfxConfiguredPaths) {
-  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-    Add-RestoreWarning "No se encontró el certificado PFX del paquete: $path"
-  }
+$pfxEnumerationErrors = @()
+$pfxPaths = @(
+  Get-ChildItem -LiteralPath $root -Filter '*.pfx' -File -Recurse -Force `
+    -ErrorAction SilentlyContinue -ErrorVariable +pfxEnumerationErrors |
+    Sort-Object -Property FullName
+)
+$script:PfxFoundCount = $pfxPaths.Count
+foreach ($enumerationError in $pfxEnumerationErrors) {
+  Add-RestoreWarning "No se pudo revisar una ruta del paquete en busca de certificados PFX: $enumerationError"
 }
 if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
+  Write-Host "Certificados PFX encontrados en la carpeta de traspaso: $($pfxPaths.Count)"
   if (-not $targetIsCurrent) {
-    Add-RestoreWarning "Los certificados PFX no se importaron: la herramienta de Windows los instala en la cuenta con sesión iniciada, no en el perfil seleccionado."
-  } else {
-    $password = Read-Host "Contraseña única para todos los certificados PFX" -AsSecureString
-    foreach ($path in $pfxPaths) {
-      if (Test-RestoreCancellation) { break }
-      $pfxThumbprints = @()
-      try {
-        $pfxData = Get-PfxData -FilePath $path -Password $password -ErrorAction Stop
-        $pfxThumbprints = @($pfxData.EndEntityCertificates | ForEach-Object { $_.Thumbprint })
-        $imported = @(Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password -ErrorAction Stop)
-        if ($imported.Count -gt 0) {
-          $thumbprints = ($imported | ForEach-Object { $_.Thumbprint }) -join ', '
-          Write-Host "Importado: $([IO.Path]::GetFileName($path)); huella(s): $thumbprints"
-        } else {
-          Add-RestoreWarning "No se importó ningún certificado desde $path."
-        }
-      } catch {
-        $identity = if ($pfxThumbprints.Count -gt 0) {
-          $pfxThumbprints -join ', '
-        } else {
-          [IO.Path]::GetFileNameWithoutExtension($path)
-        }
-        Add-RestoreWarning "Falló la importación de certificado(s) $identity desde $path; error: $_"
+    Add-RestoreWarning "Los PFX se importarán en CurrentUser\My de la cuenta con sesión iniciada, no en el perfil de destino seleccionado."
+  }
+  foreach ($pfxFile in $pfxPaths) {
+    if (Test-RestoreCancellation) { break }
+    $password = $null
+    $relativePfxPath = $pfxFile.FullName.Substring($root.TrimEnd('\').Length).TrimStart('\')
+    try {
+      $password = Read-Host "Contraseña para $relativePfxPath" -AsSecureString
+      if (-not $password -or $password.Length -eq 0) {
+        Add-RestorePending "PFX pendiente: no se proporcionó contraseña para $relativePfxPath."
+        continue
       }
+      $imported = @(
+        Import-PfxCertificate -FilePath $pfxFile.FullName `
+          -CertStoreLocation Cert:\CurrentUser\My `
+          -Password $password -Exportable -ErrorAction Stop
+      )
+      if ($imported.Count -gt 0) {
+        $thumbprints = ($imported | ForEach-Object { $_.Thumbprint }) -join ', '
+        Add-RestoreApplied "PFX importado como exportable en CurrentUser\My: $relativePfxPath (huella(s): $thumbprints)"
+        Write-Host "PFX importado como exportable: $relativePfxPath"
+      } else {
+        Add-RestorePending "PFX no importado: Windows no devolvió certificados para $relativePfxPath."
+      }
+    } catch {
+      Add-RestorePending "Falló la importación del PFX $relativePfxPath en CurrentUser\My: $_"
+    } finally {
+      if ($password) { $password.Dispose() }
     }
   }
   if (Test-RestoreCancellation) { $script:Cancelled = $true }
 }
+}
+if (-not (Test-RestoreCancellation) -and $script:BrowserImportPlan.Count -gt 0) {
+  foreach ($browserGroup in @($script:BrowserImportPlan | Group-Object -Property navegador)) {
+    $browserName = [string]$browserGroup.Name
+    if (-not $targetIsCurrent) {
+      Add-RestoreWarning "No se abrió ${browserName}: la importación debe hacerse desde la sesión del usuario de destino."
+      continue
+    }
+    $executable = Get-BrowserExecutable $browserName
+    if (-not $executable) {
+      Add-RestoreWarning "No se encontró $browserName instalado; los archivos permanecen en la carpeta de traspaso para importación manual."
+      continue
+    }
+    $pages = @($browserGroup.Group | ForEach-Object { $_.pagina } | Select-Object -Unique)
+    try {
+      Start-Process -FilePath $executable -ArgumentList $pages -ErrorAction Stop
+      $hasFirefoxBookmarks = @(
+        $browserGroup.Group | Where-Object { $_.tipo -eq 'marcadores' }
+      ).Count -gt 0
+      if ($browserName -eq 'Firefox' -and $hasFirefoxBookmarks) {
+        Add-RestoreApplied "Se abrió Firefox para inicializar el perfil si hacía falta; importe los marcadores con Ctrl+Shift+O > Importar y respaldar."
+      } else {
+        Add-RestoreApplied "Se abrió el gestor de importación de $browserName; el navegador puede inicializar su perfil si aún no existe."
+      }
+    } catch {
+      Add-RestoreWarning "No se pudo abrir el gestor de importación de ${browserName}: $_"
+    }
+  }
+}
+foreach ($category in $script:CopyCounts.Keys) {
+  $categoryCount = [int]$script:CopyCounts[$category]
+  if ($categoryCount -gt 0) {
+    Add-RestoreApplied "${category}: $categoryCount archivo(s) copiado(s)."
+  }
+}
+if ($script:CopiedFileCount -gt 0) {
+  Add-RestoreApplied "Total restaurado desde el paquete: $script:CopiedFileCount archivo(s)."
 }
 if (Test-RestoreCancellation) { $script:Cancelled = $true }
 if ($script:Cancelled) {
@@ -811,7 +1146,10 @@ $completion = @{
   id = $TransactionId
   estado = $completionState
   archivos_copiados = $script:CopiedFileCount
+  pfx_encontrados = $script:PfxFoundCount
   avisos = $script:WarningCount
+  aplicado = @($script:AppliedItems.ToArray())
+  pendiente = @($script:PendingItems.ToArray())
 }
 if ($script:TransactionRegistered) {
   $completion | ConvertTo-Json -Compress | Set-Content -LiteralPath $transactionPointer -Encoding UTF8
