@@ -16,6 +16,20 @@ from datetime import datetime
 from pathlib import Path
 
 
+OUTLOOK_PROFILE_REGISTRY_PATHS = tuple(
+    (
+        r"Software\Microsoft\Office\{}\Outlook\Profiles".format(version),
+        "Outlook_{}.reg".format(version.split(".")[0]),
+    )
+    for version in ("16.0", "15.0", "14.0", "12.0", "11.0", "10.0", "9.0", "8.0")
+) + (
+    (
+        r"Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles",
+        "Perfiles_Messaging_Subsystem.reg",
+    ),
+)
+
+
 def _windows_long_path(path, force=False):
     value = os.fspath(path)
     if os.name != "nt" or value.startswith("\\\\?\\"):
@@ -118,12 +132,7 @@ def _powershell_json(script, timeout=45):
 
 def _outlook_profiles(registry_root):
     results = []
-    paths = [
-        r"Software\Microsoft\Office\16.0\Outlook\Profiles",
-        r"Software\Microsoft\Office\15.0\Outlook\Profiles",
-        r"Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles",
-    ]
-    for path in paths:
+    for path, _filename in OUTLOOK_PROFILE_REGISTRY_PATHS:
         try:
             with winreg.OpenKey(registry_root, path) as key:
                 profiles = []
@@ -790,14 +799,24 @@ try {
       $letter = if ($_.DriveLetter) { "$($_.DriveLetter):" } else { '' }
       $accessPaths = @($_.AccessPaths | Where-Object { $_ })
       $partitionSize = if ($null -ne $_.Size) { [long]$_.Size } else { $null }
-      if (-not $letter -and $accessPaths.Count -eq 0) {
+      $partitionType = [string]$_.Type
+      $gptType = ([string]$_.GptType).Trim('{}')
+      $isNonUserPartition = $partitionType -match '^(System|Reserved|Recovery)$' -or
+        $gptType -in @(
+          'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',
+          'e3c9e316-0b5c-4db8-817d-f92df00215ae',
+          'de94bba4-06d1-4d40-a16a-bfd50179d6ac'
+        )
+      if (-not $letter -and $accessPaths.Count -eq 0 -and -not $isNonUserPartition) {
         $warnings += "La partición $($_.PartitionNumber) del disco $($disk.Number) no tiene letra ni punto de acceso."
       }
       [pscustomobject]@{
         numero = [int]$_.PartitionNumber
         letra = $letter
         'tamaño_bytes' = $partitionSize
-        tipo = [string]$_.Type
+        tipo = $partitionType
+        gpt_tipo = $gptType
+        es_particion_sistema = $isNonUserPartition
         puntos_acceso = $accessPaths
       }
     })
@@ -920,6 +939,14 @@ try {
     $matchedPartitions = @($partitions | Where-Object {
       $volumePath -and @($_.AccessPaths) -contains $volumePath
     })
+    $isNonUserPartition = @($matchedPartitions | Where-Object {
+      ([string]$_.Type -match '^(System|Reserved|Recovery)$') -or
+      (([string]$_.GptType).Trim('{}') -in @(
+        'c12a7328-f81f-11d2-ba4b-00a0c93ec93b',
+        'e3c9e316-0b5c-4db8-817d-f92df00215ae',
+        'de94bba4-06d1-4d40-a16a-bfd50179d6ac'
+      ))
+    }).Count -gt 0
     $accessPaths = @($matchedPartitions | ForEach-Object { $_.AccessPaths } | Where-Object { $_ } | Select-Object -Unique)
     if ($volumePath -and $accessPaths -notcontains $volumePath) { $accessPaths += $volumePath }
     $profiles = @()
@@ -955,9 +982,9 @@ try {
       puntos_acceso = $accessPaths
       estado = $state
     }
-    if ($accessPaths.Count -eq 0) {
+    if ($accessPaths.Count -eq 0 -and -not $isNonUserPartition) {
       $warnings += "El volumen '$volumeLabel' no tiene letra ni punto de acceso; no se puede abrir directamente."
-    } else {
+    } elseif ($accessPaths.Count -gt 0 -and -not $isNonUserPartition) {
       $warnings += "El volumen '$volumeLabel' no tiene letra asignada; revise sus puntos de acceso."
     }
   }

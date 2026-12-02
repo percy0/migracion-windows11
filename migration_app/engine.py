@@ -19,6 +19,7 @@ from pathlib import Path, PureWindowsPath
 
 from .reporting import (
     NO_AUTOMATIZADO_ALTERNATIVAS,
+    OUTLOOK_PROFILE_REGISTRY_PATHS,
     _offline_os_and_system,
     _windows_long_path,
     build_report,
@@ -2280,7 +2281,10 @@ class MigrationEngine:
         except (OSError, ValueError):
             pass
         if exclude_dirs:
-            command.extend(["/XD"] + [_windows_long_path(p) for p in exclude_dirs])
+            command.extend(["/XD"] + [
+                _windows_long_path(path) if Path(path).is_absolute() else os.fspath(path)
+                for path in exclude_dirs
+            ])
         if files:
             command.extend(files)
         self.log("Copiando: " + str(source) + " -> " + str(target))
@@ -2635,11 +2639,8 @@ class MigrationEngine:
         ]
         if (appdata / "Local" / "Google").is_dir():
             google_root = appdata / "Local" / "Google"
-            google_excludes = cache_names + [
-                google_root / "Chrome" / "User Data",
-            ]
             self._robocopy(
-                google_root, target / "Local" / "Google", google_excludes,
+                google_root, target / "Local" / "Google", cache_names,
             )
         for relative in (
             Path("Local/Thunderbird"),
@@ -2853,17 +2854,14 @@ class MigrationEngine:
                 "No se pudo preparar la carpeta de exportación del Registro {}: {}"
                 .format(registry_dir, exc)
             )
-        registry_paths = {
-            r"Software\Microsoft\Office\16.0\Outlook\Profiles": "Outlook_16.reg",
-            r"Software\Microsoft\Office\15.0\Outlook\Profiles": "Outlook_15.reg",
-            r"Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles":
-                "Perfiles_Messaging_Subsystem.reg",
+        registry_filenames = {
+            key.casefold(): filename for key, filename in OUTLOOK_PROFILE_REGISTRY_PATHS
         }
         hive = "HKU\\TraspasoOffline_" + str(os.getpid()) if self.offline else "HKCU"
         outlook_profiles = report.get("perfiles_correo", {}).get("outlook", [])
-        exported_paths = {
+        detected_paths = list(dict.fromkeys(
             item.get("registro") for item in outlook_profiles if item.get("registro")
-        }
+        ))
 
         def remove_partial_export(path):
             try:
@@ -2873,113 +2871,147 @@ class MigrationEngine:
                     "No se pudo retirar la exportación incompleta {}: {}".format(path, exc)
                 )
 
-        for key, filename in registry_paths.items():
-            if self.cancel_event and self.cancel_event.is_set():
-                return
-            if key not in exported_paths:
-                continue
-            registry_path = hive + "\\" + key
-            query = self.tracer.run_subprocess(
-                ["reg.exe", "query", registry_path],
-                "Consulta de clave de Outlook",
-                path=registry_path,
-                status_for_result=lambda result: (
-                    "ok" if result.returncode == 0 else
-                    "aviso" if _registry_key_missing(result) else "error"
-                ),
-                record_issue_for_result=lambda result: not _registry_key_missing(result),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if query.returncode:
-                reason = query.stderr.strip() or query.stdout.strip()
-                missing_key = _registry_key_missing(query)
-                if missing_key:
-                    self._record_warning(
-                        "No se exportó la clave de Outlook {} porque no está presente "
-                        "en el hive o versión de Office consultados. {}".format(
-                            key,
-                            _clean_warning_message(reason)
-                            if reason else "Aviso informativo: clave no encontrada.",
+        exported_paths = set()
+        if detected_paths:
+            for detected_path in detected_paths:
+                if self.cancel_event and self.cancel_event.is_set():
+                    return
+                candidates = [detected_path] + [
+                    key for key, _filename in OUTLOOK_PROFILE_REGISTRY_PATHS
+                    if key.casefold() != detected_path.casefold()
+                ]
+                resolved = False
+                blocked = False
+                for key in candidates:
+                    if key.casefold() in exported_paths:
+                        resolved = True
+                        break
+                    registry_path = hive + "\\" + key
+                    query = self.tracer.run_subprocess(
+                        ["reg.exe", "query", registry_path],
+                        "Consulta de clave de Outlook",
+                        path=registry_path,
+                        status_for_result=lambda result: (
+                            "ok" if result.returncode == 0 else
+                            "aviso" if _registry_key_missing(result) else "error"
+                        ),
+                        record_issue_for_result=lambda result: not _registry_key_missing(result),
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if query.returncode:
+                        reason = query.stderr.strip() or query.stdout.strip()
+                        if _registry_key_missing(query):
+                            continue
+                        failure = self._failure(
+                            self.current_block,
+                            "No se pudo consultar la clave de registro {}: {}".format(
+                                key, reason or "reg query devolvió error.",
+                            ),
+                            "Compruebe el acceso al hive montado, ejecute como Administrador y "
+                            "revise que Outlook esté cerrado; después reintente el bloque.",
+                            source=registry_path,
+                            record_issue=False,
+                        )
+                        self.failures.append(failure)
+                        self.log("Falló la consulta de la clave de Outlook {}: {}".format(key, reason))
+                        blocked = True
+                        break
+
+                    filename = registry_filenames.get(
+                        key.casefold(), "Outlook_Profiles.reg",
+                    )
+                    output = registry_dir / filename
+                    result = self.tracer.run_subprocess(
+                        ["reg.exe", "export", registry_path, _windows_long_path(output), "/y"],
+                        "Exportación de clave de Outlook",
+                        path=registry_path,
+                        status_for_result=lambda command_result: (
+                            "ok" if command_result.returncode == 0 else
+                            "aviso" if self.offline or _registry_key_missing(command_result)
+                            else "error"
+                        ),
+                        record_issue_for_result=lambda command_result: (
+                            not _registry_key_missing(command_result)
+                        ),
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if result.returncode:
+                        reason = (
+                            result.stderr.strip() or result.stdout.strip()
+                            or "reg export devolvió error."
+                        )
+                        if _registry_key_missing(result):
+                            remove_partial_export(output)
+                            continue
+                        self.failures.append(self._failure(
+                            self.current_block,
+                            "No se pudo exportar la clave de registro {}: {}".format(key, reason),
+                            "Ejecute como administrador, cierre Outlook y repita solo el bloque "
+                            "«Outlook y certificados»; el perfil puede requerir reautenticación en Windows 11.",
+                            source=output,
+                            record_issue=False,
+                        ))
+                        self.log("Falló la exportación del perfil de Outlook (" + key + "): " + reason)
+                        remove_partial_export(output)
+                        blocked = True
+                        break
+                    if self.offline:
+                        mount_prefix = (
+                            "HKEY_USERS\\TraspasoOffline_" + str(os.getpid())
+                        ).encode("utf-16le")
+                        current_user_prefix = "HKEY_CURRENT_USER".encode("utf-16le")
+                        try:
+                            output_path = Path(_windows_long_path(output))
+                            contents = output_path.read_bytes()
+                            if mount_prefix in contents:
+                                output_path.write_bytes(
+                                    contents.replace(mount_prefix, current_user_prefix)
+                                )
+                            else:
+                                self.log("AVISO: no se pudo normalizar la raíz del hive en " + filename)
+                        except OSError as exc:
+                            self._record_warning(
+                                "No se pudo normalizar la exportación {}: {}".format(output, exc)
+                            )
+                    exported_paths.add(key.casefold())
+                    trace_token = self.tracer.begin_step(
+                        "Resultado de exportación del perfil de Outlook",
+                        operation="outlook_registry_export",
+                        path=output,
+                        detail="Clave de Registro: {}".format(registry_path),
+                    )
+                    self.tracer.end_step(
+                        trace_token,
+                        detail="Clave de Registro exportada: {} -> {}".format(
+                            registry_path, output,
+                        ),
+                    )
+                    self.log(
+                        "Perfil de Outlook exportado del Registro: {} -> {}".format(
+                            registry_path, output,
                         )
                     )
-                    continue
-                failure = self._failure(
-                    self.current_block,
-                    "No se pudo consultar la clave de registro {}: {}".format(
-                        key, reason or "reg query devolvió error.",
-                    ),
-                    "Compruebe el acceso al hive montado, ejecute como Administrador y "
-                    "revise que Outlook esté cerrado; después reintente el bloque.",
-                    source=registry_path,
-                    record_issue=False,
-                )
-                self.failures.append(failure)
-                self.log("Falló la consulta de la clave de Outlook {}: {}".format(key, reason))
-                continue
-            output = registry_dir / filename
-            result = self.tracer.run_subprocess(
-                ["reg.exe", "export", registry_path, _windows_long_path(output), "/y"],
-                "Exportación de clave de Outlook",
-                path=registry_path,
-                status_for_result=lambda command_result: (
-                    "ok" if command_result.returncode == 0 else
-                    "aviso" if self.offline or _registry_key_missing(command_result)
-                    else "error"
-                ),
-                record_issue_for_result=lambda command_result: (
-                    not _registry_key_missing(command_result)
-                ),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if result.returncode:
-                reason = result.stderr.strip() or result.stdout.strip() or "reg export devolvió error."
-                if _registry_key_missing(result):
+                    resolved = True
+                    break
+                if not resolved and not blocked:
                     self._record_warning(
-                        "No se exportó la clave de Outlook {} porque no está presente "
-                        "en el hive o versión de Office consultados. {}".format(
-                            key, _clean_warning_message(reason),
-                        )
+                        "No se exportó el perfil de Registro de Outlook detectado en {}: "
+                        "no se encontró una clave disponible en las rutas/versiones "
+                        "alternativas de Office.".format(detected_path)
                     )
-                    remove_partial_export(output)
-                    continue
-                self.failures.append(self._failure(
-                    self.current_block,
-                    "No se pudo exportar la clave de registro {}: {}".format(key, reason),
-                    "Ejecute como administrador, cierre Outlook y repita solo el bloque "
-                    "«Outlook y certificados»; el perfil puede requerir reautenticación en Windows 11.",
-                    source=output,
-                    record_issue=False,
-                ))
-                self.log("Falló la exportación del perfil de Outlook (" + key + "): " + reason)
-                remove_partial_export(output)
-            elif self.offline:
-                mount_prefix = ("HKEY_USERS\\TraspasoOffline_" + str(os.getpid())).encode("utf-16le")
-                current_user_prefix = "HKEY_CURRENT_USER".encode("utf-16le")
-                try:
-                    output_path = Path(_windows_long_path(output))
-                    contents = output_path.read_bytes()
-                    if mount_prefix in contents:
-                        output_path.write_bytes(
-                            contents.replace(mount_prefix, current_user_prefix)
-                        )
-                    else:
-                        self.log("AVISO: no se pudo normalizar la raíz del hive en " + filename)
-                except OSError as exc:
-                    self._record_warning(
-                        "No se pudo normalizar la exportación {}: {}".format(output, exc)
-                    )
-        if not exported_paths:
+        else:
             self.log("No se detectaron perfiles de Outlook que necesiten exportación del registro.")
 
         outlook_files = target / "Archivos_PST_OST"
         excluded = {"cache", "code cache", "temp", "temporary internet files", "windows"}
         found = 0
+        selected_for_copy = 0
         walk_issues = []
 
         def record_walk_error(error):
@@ -3040,7 +3072,26 @@ class MigrationEngine:
                     self._robocopy(source.parent, outlook_files / source.parent.relative_to(self.profile_path),
                                    files=[source.name])
                     found += 1
+                    selected_for_copy += 1
         self.log("Archivos PST/OST localizados: " + str(found))
+        trace_token = self.tracer.begin_step(
+            "Resultado de archivos PST/OST de Outlook",
+            operation="outlook_data_file_copy",
+            path=outlook_files,
+        )
+        self.tracer.end_step(
+            trace_token,
+            detail=(
+                "Archivos PST/OST seleccionados para copia mediante Robocopy: {}. "
+                "Son archivos de datos, independientes de la exportación del Registro."
+            ).format(selected_for_copy),
+        )
+        self.log(
+            "Archivos PST/OST seleccionados para copia mediante Robocopy: {}; "
+            "la exportación del perfil de Registro se informa por separado.".format(
+                selected_for_copy,
+            )
+        )
         if walk_issues:
             self._record_warning_summary(
                 "Archivos PST/OST",

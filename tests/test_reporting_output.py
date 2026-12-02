@@ -9,11 +9,13 @@ from unittest.mock import patch
 
 from migration_app.reporting import (
     NO_AUTOMATIZADO_ALTERNATIVAS,
+    OUTLOOK_PROFILE_REGISTRY_PATHS,
     PASSWORD_NOTE,
     _credential_metadata,
     _credential_inventory_online,
     _connected_storage_inventory,
     _offline_certificate_files,
+    _outlook_profiles,
     _powershell,
     _format_storage_size,
     _storage_text,
@@ -100,6 +102,51 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertEqual(len(inventory["avisos"]), 1)
         self.assertIn("elseif ($null -eq $total -or $null -eq $free)", scripts[0])
         self.assertIn("$volumeLabel = '(sin etiqueta)'", scripts[0])
+        self.assertIn("$isNonUserPartition", scripts[0])
+        self.assertIn("-not $isNonUserPartition", scripts[0])
+        self.assertIn(".Trim('{}')", scripts[0])
+
+    def test_outlook_inventory_finds_legacy_office_profile_registry_paths(self):
+        legacy_path = r"Software\Microsoft\Office\14.0\Outlook\Profiles"
+
+        class FakeKey:
+            def __init__(self, path):
+                self.path = path
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        def open_key(_root, path):
+            if path == legacy_path or path == legacy_path + r"\LegacyProfile":
+                return FakeKey(path)
+            raise OSError("registry key not found")
+
+        def enum_key(key, index):
+            if key.path == legacy_path and index == 0:
+                return "LegacyProfile"
+            raise OSError("no more keys")
+
+        with (
+            patch("migration_app.reporting.winreg.OpenKey", side_effect=open_key),
+            patch("migration_app.reporting.winreg.EnumKey", side_effect=enum_key),
+            patch(
+                "migration_app.reporting.winreg.EnumValue",
+                side_effect=OSError("no more values"),
+            ),
+        ):
+            profiles = _outlook_profiles(object())
+
+        self.assertIn((legacy_path, "Outlook_14.reg"), OUTLOOK_PROFILE_REGISTRY_PATHS)
+        self.assertEqual(profiles, [{
+            "registro": legacy_path,
+            "perfiles": [{
+                "nombre": "LegacyProfile",
+                "cuentas_detectadas": [],
+            }],
+        }])
 
     def test_writes_html_and_structured_text_without_changing_return_api(self):
         report = {
