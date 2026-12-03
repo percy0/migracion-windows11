@@ -1694,71 +1694,160 @@ def _render_storage_tables(storage):
     return '<div class="storage-inventory">{}</div>'.format("".join(sections))
 
 
-def _manual_guide_steps(report):
-    credentials = report.get("credenciales_windows", {})
-    credential_items = credentials.get("elementos", [])
-    if credential_items:
-        credential_details = [
-            "Destino registrado: {} | tipo: {} | usuario: {}".format(
-                item.get("destino", "No indicado"),
-                item.get("tipo", "No indicado"),
-                item.get("usuario") or "No indicado",
-            )
-            for item in credential_items
-        ]
-    else:
-        credential_details = [
-            credentials.get(
-                "nota",
-                "No hay destinos de Credential Manager para revisar en este informe.",
-            )
-        ]
+def _manual_guide_steps(report, package_root=None):
+    def show(value, fallback="no registrado"):
+        if value is None or value == "":
+            return fallback
+        if isinstance(value, (list, tuple)):
+            values = [str(item) for item in value if item not in (None, "")]
+            return ", ".join(values) if values else fallback
+        return str(value)
 
-    mapped_drives = report.get("red", {}).get("unidades_mapeadas", [])
-    network_details = [
-        "Unidad {} → {}".format(item.get("letra", "sin letra"), item.get("ruta_unc", "sin ruta"))
-        for item in mapped_drives
-    ]
-    for share in report.get("recursos_compartidos", []):
-        network_details.append(
-            "Carpeta compartida {} → {}".format(
-                share.get("nombre", "sin nombre"), share.get("ruta", "sin ruta"),
+    equipment = report.get("equipo", {})
+    source_user = str(equipment.get("usuario_origen") or "<usuario antiguo>")
+    package_path = Path(package_root) if package_root else None
+    profile_path = (
+        str(package_path / "03_Perfil" / source_user)
+        if package_path else "PAQUETE\\03_Perfil\\<usuario antiguo>"
+    )
+    browser_path = (
+        str(package_path / "04_AppData" / source_user / "Navegadores")
+        if package_path else "PAQUETE\\04_AppData\\<usuario antiguo>\\Navegadores"
+    )
+
+    network = report.get("red", {})
+    adapter_details = []
+    for adapter in network.get("adaptadores", []):
+        if not isinstance(adapter, dict):
+            continue
+        dhcp = adapter.get("dhcp")
+        mode = "automática (DHCP)" if dhcp is True else (
+            "manual/estática" if dhcp is False else "no indicado"
+        )
+        adapter_details.append(
+            "{} | modo: {} | IP: {} | máscara: {} | puerta de enlace: {} | DNS: {}".format(
+                adapter.get("nombre", "Adaptador"),
+                mode,
+                show(adapter.get("ips")),
+                show(adapter.get("mascaras")),
+                show(adapter.get("puertas_enlace")),
+                show(adapter.get("dns")),
             )
         )
+    if not adapter_details:
+        adapter_details = ["No hay adaptadores de red en el informe."]
+
+    mapped_drives = network.get("unidades_mapeadas", [])
+    network_details = [
+        "Unidad {} -> ruta {}.".format(
+            item.get("letra", "sin letra"),
+            item.get("ruta_unc", "sin ruta"),
+        )
+        for item in mapped_drives if isinstance(item, dict)
+    ]
+    for share in report.get("recursos_compartidos", []):
+        if isinstance(share, dict):
+            network_details.append(
+                "Carpeta compartida {} -> ruta {}; descripción: {}.".format(
+                    share.get("nombre", "sin nombre"),
+                    share.get("ruta", "sin ruta"),
+                    share.get("descripcion") or "sin descripción",
+                )
+            )
     if not network_details:
-        network_details = ["No se detectaron unidades mapeadas ni carpetas compartidas locales."]
+        network_details = [
+            "No se detectaron unidades mapeadas ni carpetas compartidas locales."
+        ]
+
+    credentials = report.get("credenciales_windows", {})
+    credential_items = credentials.get("elementos", [])
+    credential_details = [
+        "Credencial guardada: destino {} | tipo {} | usuario {} (la contraseña no se transfiere).".format(
+            item.get("destino", "no indicado"),
+            item.get("tipo", "no indicado"),
+            item.get("usuario") or "no indicado",
+        )
+        for item in credential_items if isinstance(item, dict)
+    ]
+    if not credential_details:
+        credential_details = [
+            credentials.get("nota")
+            or "No hay credenciales de Windows para revisar en este informe."
+        ]
 
     mail_profiles = report.get("perfiles_correo", {})
     mail_details = []
     for kind in ("outlook", "thunderbird"):
         entries = mail_profiles.get(kind, [])
-        names = [
-            str(item.get("nombre") or item.get("perfil") or "Perfil detectado")
-            for item in entries
-        ]
+        names = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            nested_profiles = entry.get("perfiles", [])
+            if nested_profiles:
+                names.extend(
+                    "{} ({} {})".format(
+                        profile.get("nombre") or "Perfil detectado",
+                        profile.get("version_office_nombre")
+                        or entry.get("version_office_nombre")
+                        or "Office",
+                        profile.get("version_office")
+                        or entry.get("version_office")
+                        or "",
+                    ).strip()
+                    for profile in nested_profiles if isinstance(profile, dict)
+                )
+            else:
+                names.append(str(entry.get("nombre") or entry.get("perfil") or "Perfil detectado"))
         mail_details.append(
-            "{}: {}".format(kind.capitalize(), ", ".join(names) if names else "sin perfiles detectados")
+            "{} detectado: {}.".format(
+                kind.capitalize(),
+                ", ".join(names) if names else "ninguno",
+            )
         )
     if any(
         profile.get("version_office") == "12.0"
         for entry in mail_profiles.get("outlook", [])
+        if isinstance(entry, dict)
         for profile in entry.get("perfiles", [])
+        if isinstance(profile, dict)
     ):
         mail_details.append(
-            "Office 2007 (12.0): configure primero un perfil nuevo de Microsoft 365; "
-            "no importe directamente el .reg heredado y agregue los PST restaurados."
+            "Office 2007 (12.0): cree primero el perfil nuevo de Microsoft 365; "
+            "no importe directamente el .reg antiguo y agregue después los archivos PST."
         )
 
-    printers = report.get("impresoras", [])
-    printer_details = [
-        "{} ({})".format(
-            item.get("nombre", "Impresora"),
-            item.get("tipo_conexion", "tipo no disponible"),
+    printer_details = []
+    for item in report.get("impresoras", []):
+        if not isinstance(item, dict):
+            continue
+        printer_details.append(
+            "{} | predeterminada: {} | puerto/IP: {} | conexión: {} | controlador: {}.".format(
+                item.get("nombre", "Impresora"),
+                "sí" if item.get("predeterminada") else "no",
+                item.get("puerto") or "no registrado",
+                item.get("tipo_conexion") or "no registrada",
+                item.get("controlador") or "no incluido en este informe",
+            )
         )
-        for item in printers if isinstance(item, dict)
-    ]
     if not printer_details:
-        printer_details = ["No se detectaron impresoras."]
+        printer_details = ["No se detectaron impresoras en el informe."]
+
+    certificates = report.get("certificados", {})
+    certificate_details = [
+        "{} | almacén: {} | clave privada: {} | exportable: {}.".format(
+            item.get("asunto", "Certificado"),
+            item.get("almacen", "no indicado"),
+            "sí" if item.get("tiene_clave_privada") else "no/no detectada",
+            "sí" if item.get("exportable") else "no/no detectado",
+        )
+        for item in certificates.get("inventario", [])
+        if isinstance(item, dict)
+    ]
+    if not certificate_details:
+        certificate_details = [
+            certificates.get("nota") or "No se detectaron certificados en el informe."
+        ]
 
     programs = report.get("programas_no_microsoft", [])
     program_names = [
@@ -1768,66 +1857,124 @@ def _manual_guide_steps(report):
     program_details = (
         ["Programas detectados: " + ", ".join(program_names)]
         if program_names else
-        ["Consulte 02_Programas_No_Microsoft\\inventario.json; no se detectaron programas en este inventario."]
+        ["Consulte 02_Programas_No_Microsoft\\inventario.json; no se detectaron programas."]
+    )
+    machine_details = [
+        "Equipo antiguo: {} | usuario: {} | Windows: {} | disco origen: {} | modo: {}.".format(
+            equipment.get("equipo", "no indicado"),
+            source_user,
+            equipment.get("version_windows") or equipment.get("sistema_operativo", "no indicado"),
+            equipment.get("raiz_origen", "no indicada"),
+            equipment.get("modo_origen", "no indicado"),
+        )
+    ]
+    package_details = (
+        ["Carpeta del paquete: {}".format(package_path)]
+        if package_path else
+        ["Busque la carpeta que contiene 06_Scripts_Windows11 y 00_Informe_Equipo."]
     )
 
     return [
         {
-            "titulo": "Navegadores: perfil sin claves",
-            "instrucciones": [
-                "Chrome, Edge y Brave restauran Bookmarks, History, Favicons, Web Data y Preferences. Login Data (incluidos -wal/-journal), Cookies y cachés se excluyen.",
-                "Firefox restaura profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; logins.json, key4.db y cachés se excluyen.",
-                "Para contraseñas Chromium, use la exportación CSV oficial protegida o sincronización. En Firefox, use Firefox Sync o gestione las claves manualmente.",
+            "titulo": "Antes de empezar: elegir paquete y perfil de destino",
+            "instrucciones": machine_details + package_details + [
+                "Conserve una copia intacta del paquete. En la aplicación elija Docking > Restaurar datos; seleccione el paquete detectado, el usuario de Windows de destino y marque la confirmación antes de pulsar Restaurar paquete.",
+                "La búsqueda local muestra carpetas Migracion_* de la raíz del disco del sistema. Si no aparece, pulse Examinar y seleccione la carpeta que contiene 06_Scripts_Windows11\\Restaurar_Windows11.ps1 y restauracion_config.json.",
+                "Durante la restauración no seleccione el disco antiguo ni el perfil de origen: elija el perfil de Windows nuevo donde deben quedar los datos.",
+                "Si no puede usar la aplicación, abra el paquete en el Explorador de archivos y siga los pasos siguientes; copie solo los datos indicados, no toda la carpeta del sistema.",
             ],
         },
         {
-            "titulo": "Red, unidades y carpetas compartidas",
+            "titulo": "Archivos personales: Escritorio, Documentos y fotos",
             "instrucciones": [
-                "Vuelva a autenticarse en Windows 11 para cada destino de Credential Manager que necesite. El paquete no contiene contraseñas.",
-                "Compruebe las unidades de red, reconéctelas y recree las carpetas compartidas que requieran permisos de administrador.",
-                "Revise el tipo de conexión de cada impresora y vuelva a instalar o agregar las que falten.",
-            ] + credential_details + network_details + printer_details,
+                "En el paquete abra {}. En otra ventana abra la carpeta del usuario de destino, normalmente C:\\Users\\<usuario nuevo>.".format(profile_path),
+                "Copie Escritorio a Escritorio, Documentos a Documentos, Descargas a Descargas, Imágenes a Imágenes, Música a Música y Vídeos a Vídeos. Si los nombres aparecen en inglés, use Desktop, Documents, Downloads, Pictures, Music y Videos.",
+                "Si Windows pregunta qué hacer con un archivo que ya existe, elija conservar ambas versiones hasta comprobarlas; no reemplace carpetas completas sin revisar su contenido.",
+                "No copie 01_Raiz_Disco\\Windows, Program Files ni todo el disco antiguo sobre C:. No copie AppData completo manualmente; use la restauración automática para los ajustes compatibles.",
+            ],
+        },
+        {
+            "titulo": "Navegadores: marcadores y contraseñas",
+            "instrucciones": [
+                "Los datos de perfil guardados por el programa están bajo {}. Abra Chrome, Edge, Brave o Firefox con la cuenta del usuario de destino y compruebe primero los marcadores.".format(browser_path),
+                "Para importar marcadores HTML: Chrome/Brave -> Marcadores -> Administrador de marcadores -> menú -> Importar; Edge -> Favoritos -> menú -> Importar favoritos; Firefox -> Ctrl+Shift+O -> Importar y respaldar -> Importar marcadores desde HTML.",
+                "Para contraseñas use el gestor de contraseñas del navegador -> Configuración -> Importar desde archivo CSV, si esa opción está disponible, o active la sincronización oficial. El CSV no se importa automáticamente a la base cifrada.",
+                "No abra ni envíe el CSV por correo. Tras confirmar que las contraseñas aparecen en el navegador, elimine el CSV del paquete de forma segura. No copie Login Data, Cookies, logins.json ni key4.db entre equipos.",
+            ],
         },
         {
             "titulo": "Correo, Outlook y archivos PST",
             "instrucciones": [
-                "Inicie sesión de nuevo en sus cuentas de correo y compruebe el envío y recepción.",
-                "En Outlook, reasigne los archivos .pst desde Archivo > Configuración de la cuenta > Archivos de datos. Los archivos .ost normalmente se reconstruyen al sincronizar.",
-                "Revise los perfiles de correo detectados y complete manualmente los datos que requieran autenticación.",
-            ] + mail_details,
+                "Abra Outlook y agregue la cuenta de correo con la contraseña actual; las contraseñas y tokens no se transfieren. Envíe y reciba un mensaje de prueba.",
+                "Después de configurar la cuenta, abra Archivo -> Abrir y exportar -> Abrir archivo de datos de Outlook y seleccione el .pst restaurado, normalmente en Documentos\\Outlook Files. También puede asignarlo en Archivo -> Configuración de la cuenta -> Archivos de datos.",
+                "Si no encuentra el PST, abra el Explorador dentro del paquete y busque *.pst. Si hay un CORREO.txt, consulte sus datos de cuenta en privado; no lo importe como archivo de configuración ni comparta sus contraseñas.",
+                "Los archivos .ost son cachés: normalmente se vuelven a crear al iniciar sesión y sincronizar. No los use como sustituto del .pst.",
+                "Perfiles detectados: " + "; ".join(mail_details),
+            ],
+        },
+        {
+            "titulo": "Red, unidades mapeadas y carpetas compartidas",
+            "instrucciones": [
+                "Datos del equipo de origen: " + "; ".join(machine_details),
+            ] + adapter_details + network_details + credential_details + [
+                "Si el adaptador usaba DHCP/automático, deje la asignación automática en el equipo nuevo. Si era una IP manual, abra Configuración -> Red e Internet -> Ethernet/Wi-Fi -> Asignación de IP -> Editar -> Manual e introduzca IP, máscara, puerta de enlace y DNS de la línea correspondiente; confirme primero con el administrador de red que esos valores siguen libres.",
+                "Para conectar una unidad: Explorador de archivos -> Este equipo -> … -> Conectar a unidad de red; elija la letra y escriba la ruta UNC indicada arriba, marque Volver a conectar al iniciar sesión e inicie sesión cuando se solicite.",
+                "Para recrear una carpeta compartida, cree o localice la carpeta, clic derecho -> Propiedades -> Compartir -> Uso compartido avanzado -> Permisos. Revise también la pestaña Seguridad. El informe no guarda la lista de permisos; consúltela en el PC antiguo y conceda solo los accesos necesarios.",
+                "Las credenciales guardadas solo identifican destinos y usuarios; escriba de nuevo las contraseñas en Windows cuando se soliciten.",
+            ],
+        },
+        {
+            "titulo": "Impresoras: puerto, controlador y predeterminada",
+            "instrucciones": [
+                "Impresoras detectadas: " + "; ".join(printer_details),
+                "En el PC antiguo, si falta el controlador en el informe, abra Configuración -> Bluetooth y dispositivos -> Impresoras y escáneres -> impresora -> Propiedades de impresora -> Opciones avanzadas y anote el nombre del controlador.",
+                "En el equipo nuevo, descargue el controlador solo desde Windows Update o el sitio oficial del fabricante. Para una impresora de red elija Agregar dispositivo -> Agregar manualmente -> Agregar mediante dirección TCP/IP e introduzca el puerto/IP del informe; para una impresora compartida escriba \\\\servidor\\impresora.",
+                "Imprima una página de prueba. En Impresoras y escáneres abra la impresora correcta y elija Establecer como predeterminada si así se indica en el inventario.",
+                "El inventario actual no captura el controlador ni los permisos de impresión; si el puerto aparece como no disponible, consúltelo en el equipo antiguo antes de desconectarlo.",
+            ],
         },
         {
             "titulo": "Certificados PFX",
             "instrucciones": [
-                "Importe los archivos PFX necesarios en el almacén de usuario o equipo adecuado e introduzca su contraseña.",
-                "Los certificados o claves privadas del perfil offline que no se exportaron requieren el equipo/perfil original o una copia PFX previa.",
-                "No comparta la contraseña del PFX ni la incluya en el paquete.",
+                "Si la aplicación importó el PFX, compruébelo con Win+R -> certmgr.msc -> Personal -> Certificados. La importación automática corresponde al usuario que ejecutó la restauración.",
+                "Para importarlo manualmente, busque el .pfx en el paquete, haga doble clic -> Usuario actual -> escriba la contraseña -> seleccione el almacén Personal. Marque Permitir exportar la clave privada solo si necesita exportarla después y confía en el archivo.",
+                "Los certificados sin PFX y las claves privadas de un Windows conectado en modo Docking offline no se pueden reconstruir desde el informe; use el PC/perfil original o solicite el PFX a quien lo emitió.",
+                "Certificados detectados: " + "; ".join(certificate_details),
             ],
         },
         {
             "titulo": "Reinstalación de programas",
             "instrucciones": [
-                "Reinstale los programas desde sus instaladores oficiales y valide licencias y preferencias.",
-                "Use 02_Programas_No_Microsoft\\inventario.json y el script sugerido de winget como referencia; las carpetas copiadas no sustituyen una instalación.",
+                "Instale cada programa con su instalador oficial; no copie su carpeta desde Program Files esperando que quede instalado.",
+                "Consulte 02_Programas_No_Microsoft\\inventario.json para nombres y versiones. El script 02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1 es solo una referencia: revise cada comando antes de ejecutarlo.",
+                "Compruebe licencias, complementos y preferencias al abrir cada programa.",
             ] + program_details,
         },
         {
             "titulo": "Activación de Windows y Office",
             "instrucciones": [
-                "Compruebe la activación de Windows mediante la licencia digital u OEM del dispositivo.",
+                "Compruebe la activación de Windows mediante Configuración -> Sistema -> Activación; use la licencia digital u OEM del equipo.",
                 "Abra Office e inicie sesión con la cuenta asociada a la licencia; complete la activación si se solicita.",
-                "Si la licencia no se reactiva automáticamente, contacte al administrador o proveedor de licencias.",
+                "Si la licencia no se reactiva automáticamente, contacte al administrador o proveedor de licencias. No busque ni copie claves desde archivos del sistema.",
+            ],
+        },
+        {
+            "titulo": "Revisión final y protección de datos",
+            "instrucciones": [
+                "Compruebe documentos, fotos, correo, marcadores, unidades, carpetas compartidas, impresoras, certificados y programas antes de borrar o reutilizar el disco antiguo.",
+                "Abra CORREO.txt u otros documentos con datos de acceso solo en privado. No comparta el paquete ni el CSV de contraseñas; elimine copias temporales cuando termine y cambie cualquier contraseña que se haya expuesto.",
+                "Anote las tareas que no se pudieron completar y conserve el informe hasta que el usuario confirme que puede trabajar con el equipo nuevo.",
             ],
         },
     ]
 
 
 def _write_manual_guide(report, report_dir):
-    steps = _manual_guide_steps(report)
+    steps = _manual_guide_steps(report, report_dir.parent)
     text_lines = [
         "GUÍA DE PASOS MANUALES PARA WINDOWS 11",
         "=" * 40,
-        "Complete estas comprobaciones después de restaurar el paquete.",
+        "Elija el paquete, restaure los datos y complete las comprobaciones siguientes.",
         "",
     ]
     for number, step in enumerate(steps, start=1):

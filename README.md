@@ -42,8 +42,12 @@ El programa propone guardar el paquete en la raíz del Windows actual como
 `C:\Migracion_<Equipo>_<Usuario_antiguo>`; los informes quedan en
 `00_Informe_Equipo` dentro de esa carpeta. Puedes cambiar el destino antes de
 extraer. Si hay varios perfiles, elige uno: se crea un paquete por usuario y
-ejecución. Este método crea paquetes; la restauración se hace desde unidad
-intermedia o red.
+ejecución. En Docking también puedes elegir **Restaurar datos**: la aplicación
+busca automáticamente paquetes `Migracion_*` en la raíz del disco del sistema.
+Al restaurar se ocultan los selectores del disco y perfil antiguos; elige el
+paquete detectado y el perfil de Windows de destino. Si hay varias copias,
+selecciona la correcta; si no aparece, usa **Examinar** y elige la carpeta que
+contiene `06_Scripts_Windows11\Restaurar_Windows11.ps1`.
 
 ### Unidad intermedia (USB / disco externo)
 
