@@ -265,18 +265,28 @@ class DockingRestoreTests(unittest.TestCase):
             app._restore_target_profile = Mock(return_value=target_profile)
             app._begin = Mock()
             app._restore_worker = Mock()
+            app._show_restore_materials = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
             app.open_password_manager = SimpleNamespace(value=False)
             app.page = SimpleNamespace(run_thread=Mock())
 
-            app._start_restore()
+            with patch(
+                "migration_app.ui.inspect_transfer_materials",
+                return_value={
+                    "documentos": [],
+                    "importaciones_navegador": [],
+                    "avisos": ["Miles de carpetas inaccesibles."],
+                },
+            ):
+                app._start_restore()
 
             app.page.run_thread.assert_called_once()
             args = app.page.run_thread.call_args.args
             self.assertEqual(args[0], app._restore_worker)
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
+            app._show_restore_materials.assert_not_called()
             app._show_error.assert_not_called()
 
     def test_docking_restore_detects_a_unique_local_package(self):

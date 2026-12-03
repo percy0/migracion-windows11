@@ -1570,7 +1570,10 @@ class MigrationApp:
         }
         self._begin("Restaurando el paquete en {}…".format(target_profile.name))
         self._active_operation = "restore"
-        if any(transfer_materials.values()):
+        if (
+            transfer_materials.get("documentos")
+            or transfer_materials.get("importaciones_navegador")
+        ):
             self._show_restore_materials()
         self.page.run_thread(
             self._restore_worker,
