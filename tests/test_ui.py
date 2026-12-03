@@ -167,6 +167,8 @@ class DockingRestoreTests(unittest.TestCase):
         app._active_operation = None
         app.action_card = SimpleNamespace(visible=False)
         app.docking_card = SimpleNamespace(visible=False)
+        app.docking_source_section = SimpleNamespace(visible=True)
+        app.docking_restore_section = SimpleNamespace(visible=False)
         app.intermediate_card = SimpleNamespace(visible=True)
         app.network_card = SimpleNamespace(visible=True)
         app.docking_destination_field = SimpleNamespace(label="", hint_text="")
@@ -193,6 +195,8 @@ class DockingRestoreTests(unittest.TestCase):
 
         self.assertTrue(app.action_card.visible)
         self.assertTrue(app.docking_card.visible)
+        self.assertFalse(app.docking_source_section.visible)
+        self.assertTrue(app.docking_restore_section.visible)
         self.assertTrue(app.restore_card.visible)
         self.assertTrue(app.restore_confirmation.value)
         self.assertFalse(app.backup_options.visible)
@@ -212,6 +216,8 @@ class DockingRestoreTests(unittest.TestCase):
             app._update_method_controls()
         self.assertEqual(app.docking_destination_field.label, "El paquete se guardará en")
         self.assertIn("raíz", app.docking_destination_field.hint_text)
+        self.assertTrue(app.docking_source_section.visible)
+        self.assertFalse(app.docking_restore_section.visible)
 
     def test_intermediate_discovery_handles_long_paths_and_winerror_three(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -272,6 +278,76 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
             app._show_error.assert_not_called()
+
+    def test_docking_restore_detects_a_unique_local_package(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "Migracion_Equipo_Usuario"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").touch()
+            (scripts / "restauracion_config.json").touch()
+            (root / "Migracion_sin_paquete").mkdir()
+
+            app = MigrationApp.__new__(MigrationApp)
+            app.action = "restore"
+            app._docking_default_destination = ""
+            app.docking_destination_field = SimpleNamespace(value="")
+            app.docking_package_dropdown = SimpleNamespace(value=None, options=[])
+            app.docking_package_status = SimpleNamespace(value="")
+            app.docking_destination_note = SimpleNamespace(value="")
+            app._log = Mock()
+
+            with patch.object(app, "_docking_package_search_root", return_value=root):
+                app._refresh_docking_packages()
+
+            self.assertEqual(app.docking_destination_field.value, str(package))
+            self.assertEqual(app.docking_package_dropdown.value, str(package))
+            self.assertEqual(len(app.docking_package_dropdown.options), 1)
+            self.assertIn("automáticamente", app.docking_package_status.value)
+
+    def test_docking_restore_does_not_guess_when_multiple_local_packages_exist(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("Migracion_Uno", "Migracion_Dos"):
+                scripts = root / name / "06_Scripts_Windows11"
+                scripts.mkdir(parents=True)
+                (scripts / "Restaurar_Windows11.ps1").touch()
+                (scripts / "restauracion_config.json").touch()
+
+            app = MigrationApp.__new__(MigrationApp)
+            app.action = "restore"
+            app._docking_default_destination = ""
+            app.docking_destination_field = SimpleNamespace(value="")
+            app.docking_package_dropdown = SimpleNamespace(value=None, options=[])
+            app.docking_package_status = SimpleNamespace(value="")
+            app.docking_destination_note = SimpleNamespace(value="")
+            app._log = Mock()
+
+            with patch.object(app, "_docking_package_search_root", return_value=root):
+                app._refresh_docking_packages()
+
+            self.assertIsNone(app.docking_package_dropdown.value)
+            self.assertEqual(app.docking_destination_field.value, "")
+            self.assertEqual(len(app.docking_package_dropdown.options), 2)
+            self.assertIn("2 paquetes", app.docking_package_status.value)
+
+    def test_selecting_docking_restore_refreshes_local_package_list(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.method = "docking"
+        app.action = "backup"
+        app.restore_confirmation = SimpleNamespace(value=True)
+        app._update_method_controls = Mock()
+        app._refresh_docking_packages = Mock()
+        app._update_docking_destination_note = Mock()
+        app.page = SimpleNamespace(update=Mock())
+        event = SimpleNamespace(control=SimpleNamespace(value="restore"))
+
+        app._on_action_change(event)
+
+        app._refresh_docking_packages.assert_called_once_with()
+        app._update_docking_destination_note.assert_not_called()
+        self.assertFalse(app.restore_confirmation.value)
 
 
 class RetrySummaryTests(unittest.TestCase):
@@ -435,6 +511,52 @@ class RetrySummaryTests(unittest.TestCase):
         self.assertIn("contraseña de cada archivo", summary["avisos"][0])
         self.assertNotIn("una sola vez", summary["avisos"][0])
         self.assertNotIn("contraseña-privada-de-prueba", json.dumps(summary))
+
+    def test_restore_worker_reports_windows_control_c_exit_as_interrupted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target"
+            transaction_id = "interrupted"
+            runtime = (
+                target / "AppData" / "Local" / "MigracionWindows11"
+                / "Transacciones" / transaction_id
+            )
+            runtime.mkdir(parents=True)
+            (runtime / "estado.json").write_text(
+                json.dumps({"archivos_copiados": 2}),
+                encoding="utf-8",
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._log = Mock()
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(output_paths=lambda: {})
+            app._restore_transfer_materials = {
+                "documentos": [],
+                "importaciones_navegador": [],
+                "avisos": [],
+            }
+
+            class InterruptedProcess:
+                def poll(self):
+                    return 3221225786
+
+                def wait(self):
+                    return 3221225786
+
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=InterruptedProcess()),
+                patch("migration_app.ui.current_profile", return_value=target),
+            ):
+                app._restore_worker(
+                    root / "package", target, transaction_id=transaction_id,
+                )
+
+        summary = app._finish.call_args.args[0]
+        self.assertEqual(summary["estado"], "Interrumpido")
+        self.assertFalse(summary["fallos"])
+        self.assertIn("PowerShell se interrumpió", summary["bloques"][0]["detalle"])
+        self.assertTrue(any("3221225786" in item for item in summary["avisos"]))
 
     def test_restore_worker_requests_cooperative_stop_and_reaps_powershell(self):
         with tempfile.TemporaryDirectory() as temporary:

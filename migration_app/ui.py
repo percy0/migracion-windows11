@@ -125,6 +125,42 @@ class MigrationApp:
             size=11,
             color=ft.Colors.BLUE_GREY_600,
         )
+        self.docking_source_section = ft.Column(
+            controls=[
+                ft.Row(
+                    controls=[
+                        self.drive_dropdown,
+                        ft.IconButton(
+                            icon=ft.Icons.REFRESH,
+                            tooltip="Volver a detectar discos",
+                            on_click=self._on_refresh,
+                        ),
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                self.profile_dropdown,
+                self.profile_selection_note,
+            ],
+            spacing=8,
+        )
+        self.docking_package_dropdown = ft.Dropdown(
+            label="Paquetes detectados en este equipo",
+            options=[],
+            on_select=self._on_docking_package_change,
+            expand=True,
+        )
+        self.docking_package_status = ft.Text(
+            "Al elegir Restaurar datos se buscarán paquetes en la raíz del disco del sistema.",
+            size=11,
+            color=ft.Colors.BLUE_GREY_600,
+        )
+        self.docking_restore_section = ft.Column(
+            controls=[
+                self.docking_package_dropdown,
+                self.docking_package_status,
+            ],
+            spacing=6,
+        )
         self.docking_destination_field = ft.TextField(
             label="El paquete se guardará en",
             hint_text="Se propone una carpeta en la raíz del Windows actual; puedes cambiarla.",
@@ -139,22 +175,11 @@ class MigrationApp:
         )
         self.docking_card = self._card(
             "Origen Docking",
-            "Lee el perfil del Windows antiguo conectado y apagado.",
+            "Extrae del disco antiguo o restaura un paquete local en este equipo.",
             ft.Column(
                 controls=[
-                    ft.Row(
-                        controls=[
-                            self.drive_dropdown,
-                            ft.IconButton(
-                                icon=ft.Icons.REFRESH,
-                                tooltip="Volver a detectar discos",
-                                on_click=self._on_refresh,
-                            ),
-                        ],
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    self.profile_dropdown,
-                    self.profile_selection_note,
+                    self.docking_source_section,
+                    self.docking_restore_section,
                     ft.Row(
                         controls=[
                             self.docking_destination_field,
@@ -669,7 +694,10 @@ class MigrationApp:
             else:
                 self._suggest_intermediate_destination()
         elif self.method == "docking":
-            self._update_docking_destination_note()
+            if self.action == "restore":
+                self._refresh_docking_packages()
+            else:
+                self._update_docking_destination_note()
         self.page.update()
 
     def _set_action_options(self):
@@ -697,6 +725,8 @@ class MigrationApp:
         self.docking_card.visible = docking
         self.intermediate_card.visible = intermediate
         self.network_card.visible = network
+        self.docking_source_section.visible = docking and extracting
+        self.docking_restore_section.visible = docking and restoring
         if docking:
             self.docking_destination_field.label = (
                 "Carpeta del paquete para restaurar"
@@ -1047,8 +1077,8 @@ class MigrationApp:
         destination = (self.docking_destination_field.value or "").strip()
         if self.action == "restore":
             self.docking_destination_note.value = (
-                "Selecciona una carpeta de paquete existente; debe incluir "
-                "06_Scripts_Windows11 y el informe 00_Informe_Equipo."
+                "Se restaurará el paquete seleccionado en el perfil de destino; "
+                "puedes cambiarlo con Examinar."
             )
             return
         if destination:
@@ -1075,6 +1105,125 @@ class MigrationApp:
             candidate = base / (folder_name + "_" + username + "_" + str(suffix))
             suffix += 1
         return candidate
+
+    def _docking_package_search_root(self):
+        system_root = Path(current_profile()).anchor or Path.home().anchor
+        return Path(system_root)
+
+    def _discover_docking_packages(self, root):
+        root = Path(root)
+        packages = []
+        scan_errors = []
+        self._docking_package_scan_error = ""
+        try:
+            children = list(Path(_windows_long_path(root)).iterdir())
+        except OSError as exc:
+            self._docking_package_scan_error = str(exc)
+            self._log("No se pudo buscar paquetes Docking en {}: {}".format(root, exc))
+            return packages
+
+        for entry in children:
+            candidate = Path(_strip_windows_long_path(entry))
+            if not candidate.name.casefold().startswith("migracion_"):
+                continue
+            try:
+                details = os.lstat(_windows_long_path(candidate))
+                if getattr(details, "st_file_attributes", 0) & 0x400:
+                    continue
+                if (
+                    stat.S_ISDIR(details.st_mode)
+                    and self._is_migration_package(candidate)
+                ):
+                    packages.append(candidate)
+            except OSError as exc:
+                if len(scan_errors) < 3:
+                    scan_errors.append("{} ({})".format(candidate, exc))
+        if scan_errors:
+            self._log(
+                "AVISO: búsqueda de paquetes Docking omitió rutas inaccesibles. "
+                "Ejemplos: " + "; ".join(scan_errors)
+            )
+        return sorted(packages, key=lambda package: str(package).casefold())
+
+    def _refresh_docking_packages(self):
+        root = self._docking_package_search_root()
+        packages = self._discover_docking_packages(root)
+        current_value = (self.docking_destination_field.value or "").strip()
+        previous = self.docking_package_dropdown.value
+        for value in (current_value, previous):
+            if value and self._is_migration_package(value):
+                if value.casefold() not in {str(path).casefold() for path in packages}:
+                    packages.append(Path(value))
+        packages.sort(key=lambda package: str(package).casefold())
+        paths = [str(package) for package in packages]
+        selected = next(
+            (
+                path for value in (previous, current_value)
+                for path in paths if value and path.casefold() == value.casefold()
+            ),
+            None,
+        )
+        if selected is None and len(paths) == 1:
+            selected = paths[0]
+
+        self.docking_package_dropdown.options = [
+            ft.DropdownOption(
+                key=path,
+                text="{} — {}".format(Path(path).name, path),
+            )
+            for path in paths
+        ]
+        self.docking_package_dropdown.value = selected
+        self.docking_destination_field.value = selected or ""
+        self._docking_default_destination = ""
+        if selected:
+            self.docking_package_status.value = (
+                "Paquete seleccionado automáticamente."
+                if len(paths) == 1 else
+                "Se encontraron {} paquetes; puedes elegir otra copia si corresponde.".format(
+                    len(paths)
+                )
+            )
+        elif paths:
+            self.docking_package_status.value = (
+                "Se encontraron {} paquetes. Selecciona uno antes de restaurar.".format(len(paths))
+            )
+        elif self._docking_package_scan_error:
+            self.docking_package_status.value = (
+                "No se pudo revisar {}: {}. Usa Examinar para seleccionar el paquete."
+                .format(root, self._docking_package_scan_error)
+            )
+        else:
+            self.docking_package_status.value = (
+                "No se encontraron paquetes Migracion_* en {}. Usa Examinar para elegir otro."
+                .format(root)
+            )
+        self._update_docking_destination_note()
+
+    def _on_docking_package_change(self, event):
+        package = event.control.value
+        if package:
+            self.docking_destination_field.value = package
+            self._docking_default_destination = ""
+            self._update_docking_destination_note()
+            self.page.update()
+
+    def _add_manual_docking_package(self, package):
+        package = Path(package)
+        path = str(package)
+        options = list(self.docking_package_dropdown.options or [])
+        if not any(option.key.casefold() == path.casefold() for option in options):
+            options.append(
+                ft.DropdownOption(
+                    key=path,
+                    text="{} — {} (selección manual)".format(package.name, path),
+                )
+            )
+        self.docking_package_dropdown.options = options
+        self.docking_package_dropdown.value = path
+        self.docking_destination_field.value = path
+        self._docking_default_destination = ""
+        self.docking_package_status.value = "Paquete seleccionado manualmente."
 
     def _suggest_intermediate_destination(self):
         volume = self.intermediate_drive_dropdown.value
@@ -1228,8 +1377,11 @@ class MigrationApp:
                         "06_Scripts_Windows11\\Restaurar_Windows11.ps1 y restauracion_config.json.",
                     )
                     return
-                self.docking_destination_field.value = selected
-                self._docking_default_destination = ""
+                if self.action == "restore":
+                    self._add_manual_docking_package(selected)
+                else:
+                    self.docking_destination_field.value = selected
+                    self._docking_default_destination = ""
                 self._update_docking_destination_note()
             elif self.method == "intermediate":
                 if self.action == "restore":
@@ -1762,8 +1914,10 @@ class MigrationApp:
             except (OSError, ValueError, TypeError) as exc:
                 self._log("No se pudo leer el recuento final de archivos: " + str(exc))
             completed = code in (0, 1)
-            cancelled = code == 3
+            interrupted = (int(code) & 0xFFFFFFFF) == 0xC000013A
+            cancelled = code == 3 or interrupted
             status = (
+                "Interrumpido" if interrupted else
                 "Cancelado" if cancelled else
                 "Completado" if code == 0 else
                 "Completado con avisos" if code == 1 else
@@ -1789,6 +1943,9 @@ class MigrationApp:
                     "bloque": "Restauración del paquete",
                     "estado": status,
                     "detalle": (
+                        "PowerShell se interrumpió (Ctrl+C o cierre de consola). "
+                        "Revise el destino antes de reintentar."
+                        if interrupted else
                         "Cancelación solicitada; se copiaron {} archivo(s) antes de detenerse. "
                         "El archivo que estaba en curso se dejó terminar.".format(copied_files)
                         if cancelled else
@@ -1816,6 +1973,10 @@ class MigrationApp:
                     "Compruebe manualmente los avisos del script antes de dar por finalizada la restauración.",
                 ],
                 "recomendacion_general": (
+                    "PowerShell se interrumpió antes de confirmar el resultado. Revise los archivos "
+                    "del destino y el registro de la transacción antes de reintentar; el paquete "
+                    "original no se ha movido."
+                    if interrupted else
                     "Se conservaron los archivos ya restaurados; elija Deshacer lo copiado para revertir "
                     "esta restauración o cierre el resumen para conservarlos."
                     if cancelled else
@@ -1838,7 +1999,12 @@ class MigrationApp:
                     "Los PFX se importan en CurrentUser\\My de la cuenta con sesión iniciada, "
                     "no en el perfil de destino seleccionado."
                 )
-            if cancelled:
+            if interrupted:
+                summary["avisos"].append(
+                    "PowerShell terminó con el código de interrupción 3221225786. "
+                    "No se pudo confirmar si el archivo que estaba en curso terminó de copiarse."
+                )
+            elif cancelled:
                 summary["avisos"].append(
                     "La restauración se canceló tras copiar {} archivo(s). Los archivos de origen "
                     "del paquete no se movieron ni eliminaron.".format(copied_files)

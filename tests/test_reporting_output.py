@@ -20,6 +20,7 @@ from migration_app.reporting import (
     _format_storage_size,
     _storage_text,
     _thunderbird_profiles,
+    _write_manual_guide,
     build_report,
     write_report,
 )
@@ -212,6 +213,82 @@ class HumanReadableReportTests(unittest.TestCase):
         self.assertIn("PST", guide_text)
         self.assertIn("Certificados PFX", guide_html)
         self.assertIn("Activación de Windows y Office", guide_html)
+
+    def test_manual_guide_explains_package_files_network_and_printer_steps(self):
+        report = {
+            "equipo": {
+                "equipo": "PC-LAB",
+                "usuario_origen": "Alice",
+                "version_windows": "Windows 11 Pro",
+                "raiz_origen": "D:\\",
+                "modo_origen": "Disco conectado (offline)",
+            },
+            "red": {
+                "adaptadores": [{
+                    "nombre": "Ethernet",
+                    "dhcp": False,
+                    "ips": ["192.0.2.10"],
+                    "mascaras": ["255.255.255.0"],
+                    "puertas_enlace": ["192.0.2.1"],
+                    "dns": ["192.0.2.53"],
+                }],
+                "unidades_mapeadas": [{
+                    "letra": "Z:",
+                    "ruta_unc": r"\\fileserver\documentos",
+                }],
+            },
+            "recursos_compartidos": [{
+                "nombre": "Publico",
+                "ruta": "C:\\Publico",
+                "descripcion": "Documentos del equipo",
+            }],
+            "credenciales_windows": {"nota": "No se incluyen contraseñas."},
+            "impresoras": [{
+                "nombre": "Impresora de red",
+                "predeterminada": True,
+                "puerto": "192.0.2.40",
+                "tipo_conexion": "TCP/IP",
+            }],
+            "perfiles_correo": {
+                "outlook": [{
+                    "version_office": "12.0",
+                    "version_office_nombre": "Office 2007",
+                    "perfiles": [{
+                        "nombre": "Correo",
+                        "version_office": "12.0",
+                        "version_office_nombre": "Office 2007",
+                    }],
+                }],
+                "thunderbird": [],
+            },
+            "certificados": {"inventario": []},
+            "programas_no_microsoft": [],
+        }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "Migracion_PC-LAB_Alice"
+            report_dir = package / "00_Informe_Equipo"
+            report_dir.mkdir(parents=True)
+            _write_manual_guide(report, report_dir)
+            guide_text = (report_dir / "GUIA_PASOS_MANUALES.txt").read_text(
+                encoding="utf-8",
+            )
+
+        for expected in (
+            "Docking > Restaurar datos",
+            str(package),
+            "03_Perfil\\Alice",
+            "192.0.2.10",
+            "255.255.255.0",
+            r"\\fileserver\documentos",
+            "permisos",
+            "192.0.2.40",
+            "controlador",
+            "Microsoft 365",
+            "certmgr.msc",
+            "Activación de Windows y Office",
+        ):
+            self.assertIn(expected, guide_text)
 
     def test_connected_storage_is_reported_in_all_formats_with_manual_guides(self):
         with tempfile.TemporaryDirectory() as temporary:
