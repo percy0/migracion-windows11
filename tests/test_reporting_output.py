@@ -731,6 +731,38 @@ class BrowserProfilePolicyTests(unittest.TestCase):
 
 
 class RestoreMaterialsTests(unittest.TestCase):
+    def test_transfer_material_scan_skips_embedded_migration_packages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            old_package = package / "03_Perfil" / "Usuario" / "Pictures" / "Migracion_Anterior"
+            old_package.mkdir(parents=True)
+            (old_package / "CORREO.txt").write_text(
+                "No debe previsualizarse desde un paquete antiguo.",
+                encoding="utf-8",
+            )
+
+            materials = inspect_transfer_materials(package)
+
+        self.assertEqual(materials["documentos"], [])
+
+    def test_transfer_material_scan_bounds_walk_warnings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+
+            def walk_with_errors(root, onerror):
+                for index in range(12):
+                    onerror(OSError("inaccesible-{}".format(index), str(root)))
+                yield str(root), [], []
+
+            with patch("migration_app.support_scripts.os.walk", side_effect=walk_with_errors):
+                materials = inspect_transfer_materials(package)
+
+        self.assertEqual(materials["documentos"], [])
+        self.assertEqual(len(materials["avisos"]), 1)
+        self.assertIn("12 rutas", materials["avisos"][0])
+        self.assertIn("inaccesible-0", materials["avisos"][0])
+        self.assertNotIn("inaccesible-11", materials["avisos"][0])
+
     def test_transfer_materials_are_previewed_and_browser_imports_are_mapped(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)

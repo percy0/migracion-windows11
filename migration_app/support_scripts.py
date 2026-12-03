@@ -70,18 +70,24 @@ def inspect_transfer_materials(package_root):
     documents = []
     browser_imports = []
     warnings = []
+    walk_errors = {"count": 0, "examples": []}
 
     def on_walk_error(error):
-        warnings.append(
-            "No se pudo revisar {}: {}".format(
-                getattr(error, "filename", root), error,
+        walk_errors["count"] += 1
+        if len(walk_errors["examples"]) < 5:
+            walk_errors["examples"].append(
+                "No se pudo revisar {}: {}".format(
+                    getattr(error, "filename", root), error,
+                )
             )
-        )
 
     for current, directories, filenames in os.walk(root, onerror=on_walk_error):
         directories[:] = [
             name for name in directories
-            if not (Path(current) / name).is_symlink()
+            if (
+                not (Path(current) / name).is_symlink()
+                and not name.casefold().startswith("migracion_")
+            )
         ]
         for filename in filenames:
             path = Path(current) / filename
@@ -157,6 +163,13 @@ def inspect_transfer_materials(package_root):
                 "contenido": content or "(Documento vacío.)",
                 "aviso": "",
             })
+    if walk_errors["count"]:
+        warnings.append(
+            "No se pudieron revisar {} rutas del paquete. Ejemplos: {}".format(
+                walk_errors["count"],
+                "; ".join(walk_errors["examples"]),
+            )
+        )
     return {
         "documentos": documents,
         "importaciones_navegador": browser_imports,
