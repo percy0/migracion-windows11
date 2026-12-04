@@ -1,5 +1,7 @@
 import asyncio
+import io
 import json
+import subprocess
 import threading
 import tempfile
 import unittest
@@ -278,7 +280,7 @@ class DockingRestoreTests(unittest.TestCase):
                     "importaciones_navegador": [],
                     "avisos": ["Miles de carpetas inaccesibles."],
                 },
-            ):
+            ) as inspect_materials:
                 app._start_restore()
 
             app.page.run_thread.assert_called_once()
@@ -286,6 +288,7 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[0], app._restore_worker)
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
+            inspect_materials.assert_not_called()
             app._show_restore_materials.assert_not_called()
             app._show_error.assert_not_called()
 
@@ -491,6 +494,7 @@ class RetrySummaryTests(unittest.TestCase):
             app._log = Mock()
             app._finish = Mock()
             app.tracer = SimpleNamespace(output_paths=lambda: {})
+            app.page = SimpleNamespace(run_task=Mock())
             app._restore_transfer_materials = {
                 "documentos": [{
                     "ruta": "CORREO.txt",
@@ -510,6 +514,10 @@ class RetrySummaryTests(unittest.TestCase):
             with (
                 patch("migration_app.ui.subprocess.Popen", return_value=FinishedProcess()),
                 patch("migration_app.ui.current_profile", return_value=target),
+                patch(
+                    "migration_app.ui.inspect_transfer_materials",
+                    return_value=app._restore_transfer_materials,
+                ),
             ):
                 app._restore_worker(
                     root / "package", target, transaction_id=transaction_id,
@@ -518,9 +526,78 @@ class RetrySummaryTests(unittest.TestCase):
         summary = app._finish.call_args.args[0]
         self.assertEqual(summary["aplicado"], ["PFX importado en CurrentUser\\My."])
         self.assertEqual(summary["pendiente"], ["Importar passwords.csv en Chrome."])
-        self.assertIn("contraseña de cada archivo", summary["avisos"][0])
-        self.assertNotIn("una sola vez", summary["avisos"][0])
+        self.assertTrue(any(
+            "PFX" in item and "manualmente" in item
+            for item in summary["avisos"]
+        ))
         self.assertNotIn("contraseña-privada-de-prueba", json.dumps(summary))
+
+    def test_restore_worker_hides_console_streams_progress_and_reports_file_failures(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target"
+            transaction_id = "streamed"
+            runtime = (
+                target / "AppData" / "Local" / "MigracionWindows11"
+                / "Transacciones" / transaction_id
+            )
+            runtime.mkdir(parents=True)
+            (runtime / "estado.json").write_text(
+                json.dumps({
+                    "archivos_copiados": 1,
+                    "avisos_detalle": ["Hay aplicaciones abiertas."],
+                    "fallos_detalle": [{
+                        "ruta": str(target / "Documents" / "locked.docx"),
+                        "causa": "No se pudo restaurar el archivo bloqueado.",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            process = SimpleNamespace(
+                stdout=io.StringIO(
+                    "Restaurando perfil\nCopiado correctamente: documento.txt\n"
+                ),
+                poll=lambda: 0,
+                wait=lambda: 0,
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._log = Mock()
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(output_paths=lambda: {})
+            app._restore_transfer_materials = {
+                "documentos": [],
+                "importaciones_navegador": [],
+                "avisos": [],
+            }
+
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=process) as popen,
+                patch("migration_app.ui.current_profile", return_value=target),
+            ):
+                app._restore_worker(
+                    root / "package", target, transaction_id=transaction_id,
+                )
+
+        process_kwargs = popen.call_args.kwargs
+        process_args = popen.call_args.args[0]
+        self.assertEqual(process_kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+        self.assertIs(process_kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(process_kwargs["stderr"], subprocess.STDOUT)
+        self.assertIs(process_kwargs["stdin"], subprocess.DEVNULL)
+        self.assertIn("-NonInteractive", process_args)
+        self.assertIn("CopyAll", process_args)
+        self.assertTrue(any(
+            "Copiado correctamente" in call.args[0]
+            for call in app._log.call_args_list
+        ))
+        summary = app._finish.call_args.args[0]
+        self.assertEqual(summary["estado"], "Completado con avisos")
+        self.assertEqual(
+            summary["fallos"][0]["ruta"],
+            str(target / "Documents" / "locked.docx"),
+        )
+        self.assertIn("Hay aplicaciones abiertas.", summary["avisos"])
 
     def test_restore_worker_reports_windows_control_c_exit_as_interrupted(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -580,7 +657,11 @@ class RetrySummaryTests(unittest.TestCase):
             app.cancel_event = threading.Event()
             app._active_transaction = {"directory": runtime}
             app._active_operation = "restore"
-            app._log = Mock(side_effect=[None, RuntimeError("UI logging failed")])
+            app._log = Mock(side_effect=[
+                None,
+                None,
+                RuntimeError("UI logging failed"),
+            ])
             app._finish = Mock()
             app.tracer = SimpleNamespace(output_paths=lambda: {})
 

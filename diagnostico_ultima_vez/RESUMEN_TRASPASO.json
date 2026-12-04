@@ -1,0 +1,69 @@
+{
+  "estado": "Completado",
+  "equipo_origen": "Usuario",
+  "origen": "D:\\",
+  "destino": "C:\\Migracion_DESKTOP-HF4BKT9_Usuario",
+  "bloques": [
+    {
+      "bloque": "Informe del equipo",
+      "estado": "Completado",
+      "detalle": "INFORME_PC.html, INFORME_PC.txt, INFORME_PC.json y GUIA_PASOS_MANUALES.html/.txt guardados antes de iniciar las copias."
+    },
+    {
+      "bloque": "Carpetas de la raíz del disco",
+      "clave": "root",
+      "estado": "Completado",
+      "detalle": "Robocopy: 4 operación(es) completada(s) y 0 fallida(s). Códigos: 0: sin cambios ni archivos copiados; 1: se copiaron archivos."
+    },
+    {
+      "bloque": "Programas no Microsoft",
+      "clave": "programs",
+      "estado": "Completado",
+      "detalle": "Robocopy: 17 operación(es) completada(s) y 0 fallida(s). Códigos: 0: sin cambios ni archivos copiados; 1: se copiaron archivos."
+    },
+    {
+      "bloque": "Perfil de usuario",
+      "clave": "profile",
+      "estado": "Completado",
+      "detalle": "Robocopy: 15 operación(es) completada(s) y 0 fallida(s). Códigos: 1: se copiaron archivos."
+    },
+    {
+      "bloque": "AppData y marcadores",
+      "clave": "appdata",
+      "estado": "Completado",
+      "detalle": "Robocopy: 3 operación(es) completada(s) y 0 fallida(s). Códigos: 1: se copiaron archivos."
+    },
+    {
+      "bloque": "Outlook y certificados",
+      "clave": "outlook",
+      "estado": "Completado",
+      "detalle": "Robocopy: 2 operación(es) completada(s) y 0 fallida(s). Códigos: 1: se copiaron archivos."
+    },
+    {
+      "bloque": "Scripts de restauración",
+      "clave": "scripts",
+      "estado": "Completado",
+      "detalle": "Scripts .bat, .ps1 y configuración creados en 06_Scripts_Windows11."
+    }
+  ],
+  "fallos": [],
+  "avisos": [
+    "Se omitió un punto de reanálisis para evitar seguir una unión. Causa probable: La ruta es un punto de reanálisis, enlace o unión que se omite para evitar recorridos inseguros. Acción sugerida: Comprueba el destino real de la unión y copia su contenido de forma explícita si corresponde.",
+    "Datos de navegadores: se omitieron 1 ruta(s). se omitieron archivos ausentes o inaccesibles, puntos de reanálisis o paquetes previos. Ejemplos: D:\\Users\\Usuario\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Bookmarks (archivo de perfil no encontrado). Causa probable: El perfil no contiene ese archivo; puede ser normal si el navegador no lo ha creado o no se ha usado. Acción sugerida: Comprueba si el perfil se utiliza; si no, no hace falta corregir nada. Si se esperaba ese dato, abre el navegador y vuelve a revisar el perfil.",
+    "Archivos PST/OST: se omitieron 17 ruta(s). se omitieron rutas inaccesibles, puntos de reanálisis o paquetes previos. Ejemplos: D:\\Users\\Usuario\\Configuración local (punto de reanálisis omitido), D:\\Users\\Usuario\\Cookies (punto de reanálisis omitido), D:\\Users\\Usuario\\Datos de programa (punto de reanálisis omitido). Causa probable: La ruta es un punto de reanálisis, enlace o unión que se omite para evitar recorridos inseguros. Acción sugerida: Comprueba el destino real de la unión y copia su contenido de forma explícita si corresponde.",
+    "Almacenamiento conectado: El volumen F: aparece conectado, pero no se pudo acceder a su raíz. Tampoco se pudo consultar el espacio total/libre. Causa probable: El volumen aparece conectado, pero su raíz o sus datos de espacio no pudieron consultarse. Acción sugerida: Comprueba que el disco esté conectado y desbloqueado, y que la cuenta tenga permisos; vuelve a consultar el inventario."
+  ],
+  "no_automatizado_y_alternativas": [
+    "Contraseñas de Chrome, Edge y Brave: DPAPI las vincula al equipo de origen. Expórtelas e impórtelas mediante el CSV oficial del navegador o use sincronización. Firefox: logins.json y key4.db se excluyen; use Firefox Sync o gestione las claves manualmente.",
+    "Contraseñas y tokens de correo, y rutas MAPI binarias de Outlook: pueden requerir autenticación de nuevo. Si cambia el nombre de usuario o la ruta, reasigne los archivos .pst en Outlook > Archivos de datos.",
+    "Certificados con clave privada en modo Docking offline: no se exportan; la clave puede requerir el equipo/perfil original. Use un .pfx exportado previamente o el equipo original. En modo online, solo se exportan claves privadas exportables y se requiere la contraseña PFX elegida.",
+    "Programas de terceros: reinstálelos en Windows 11 usando 02_Programas_No_Microsoft\\inventario.json o el script orientativo 02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1; las carpetas copiadas son solo respaldo y consulta.",
+    "No se extraen claves completas de Windows/Office ni se consulta el hive SAM. Para Windows, use la activación digital/OEM; para Office, inicie sesión con la cuenta asociada.",
+    "Descubrimiento de red con net view: firewall o permisos pueden impedir listar recursos. Escriba directamente la ruta UNC, por ejemplo \\\\equipo\\recurso."
+  ],
+  "recomendacion_general": "No se detectaron fallos. Conserve juntos el informe, los datos y la carpeta de scripts.",
+  "informe_txt": "C:\\Migracion_DESKTOP-HF4BKT9_Usuario\\00_Informe_Equipo\\RESUMEN_TRASPASO.txt",
+  "informe_json": "C:\\Migracion_DESKTOP-HF4BKT9_Usuario\\00_Informe_Equipo\\RESUMEN_TRASPASO.json",
+  "traza_diagnostico": "C:\\Migracion_DESKTOP-HF4BKT9_Usuario\\00_Informe_Equipo\\traza_diagnostico.jsonl",
+  "diagnostico_fallos": "C:\\Migracion_DESKTOP-HF4BKT9_Usuario\\00_Informe_Equipo\\DIAGNOSTICO_FALLOS.txt"
+}

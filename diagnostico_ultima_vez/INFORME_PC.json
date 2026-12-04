@@ -1,0 +1,575 @@
+{
+  "equipo": {
+    "equipo": "DESKTOP-NIF8CPS",
+    "usuario_ejecucion": "Usuario",
+    "usuario_origen": "Usuario",
+    "sistema_operativo": "Windows-11-10.0.26100-SP0",
+    "version_windows": "Windows 10 Pro 25H2",
+    "fecha_informe": "2026-12-03T12:33:15.896593+01:00",
+    "modo_origen": "Disco conectado (offline)",
+    "raiz_origen": "D:\\"
+  },
+  "red": {
+    "adaptadores": [
+      {
+        "nombre": "Ethernet (depurador de kernel)",
+        "dhcp": true,
+        "ips": [],
+        "mascaras": [],
+        "puertas_enlace": [],
+        "dns": []
+      },
+      {
+        "nombre": "{363cf5b4-a142-11f1-a100-806e6f6e6963}",
+        "dhcp": false,
+        "ips": [],
+        "mascaras": [],
+        "puertas_enlace": [],
+        "dns": []
+      },
+      {
+        "nombre": "Ethernet",
+        "dhcp": true,
+        "ips": [
+          "10.0.1.149"
+        ],
+        "mascaras": [
+          "255.255.255.0"
+        ],
+        "puertas_enlace": [
+          "10.0.1.1"
+        ],
+        "dns": [
+          "8.8.8.8 8.8.4.4"
+        ]
+      }
+    ],
+    "unidades_mapeadas": []
+  },
+  "almacenamiento": {
+    "volumenes": [
+      {
+        "letra": "C:",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "NTFS",
+        "tipo": "Fijo",
+        "perfiles_windows": [
+          "Users"
+        ],
+        "total_bytes": 509231661056,
+        "libre_bytes": 469410865152,
+        "usado_bytes": 39820795904,
+        "puntos_acceso": [
+          "C:\\"
+        ],
+        "estado": "Accesible"
+      },
+      {
+        "letra": "D:",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "NTFS",
+        "tipo": "Extraíble/USB",
+        "perfiles_windows": [
+          "Users"
+        ],
+        "total_bytes": 254897287168,
+        "libre_bytes": 192693866496,
+        "usado_bytes": 62203420672,
+        "puntos_acceso": [
+          "D:\\"
+        ],
+        "estado": "Accesible"
+      },
+      {
+        "letra": "F:",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "",
+        "tipo": "Óptico",
+        "perfiles_windows": [],
+        "total_bytes": null,
+        "libre_bytes": null,
+        "usado_bytes": null,
+        "puntos_acceso": [
+          "F:\\"
+        ],
+        "estado": "No accesible"
+      },
+      {
+        "letra": "",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "FAT32",
+        "tipo": "Fijo",
+        "perfiles_windows": [],
+        "total_bytes": 205520896,
+        "libre_bytes": 169050112,
+        "usado_bytes": 36470784,
+        "puntos_acceso": [
+          "\\\\?\\Volume{427e6dc0-cd36-41a1-858c-61e7b99b1f63}\\"
+        ],
+        "estado": "Sin letra; punto de acceso disponible"
+      },
+      {
+        "letra": "",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "NTFS",
+        "tipo": "Fijo",
+        "perfiles_windows": [],
+        "total_bytes": 2755825664,
+        "libre_bytes": 2189778944,
+        "usado_bytes": 566046720,
+        "puntos_acceso": [
+          "\\\\?\\Volume{6c176f3c-c94f-462e-b5f1-39bb3b54496e}\\"
+        ],
+        "estado": "Sin letra; punto de acceso disponible"
+      },
+      {
+        "letra": "",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "FAT32",
+        "tipo": "Fijo",
+        "perfiles_windows": [],
+        "total_bytes": 100663296,
+        "libre_bytes": 65849344,
+        "usado_bytes": 34813952,
+        "puntos_acceso": [
+          "\\\\?\\Volume{90a4dbb8-db23-40e3-ada4-5a509e341b7b}\\"
+        ],
+        "estado": "Sin letra; punto de acceso disponible"
+      },
+      {
+        "letra": "",
+        "etiqueta": "(sin etiqueta)",
+        "sistema_archivos": "NTFS",
+        "tipo": "Fijo",
+        "perfiles_windows": [],
+        "total_bytes": 934277120,
+        "libre_bytes": 120713216,
+        "usado_bytes": 813563904,
+        "puntos_acceso": [
+          "\\\\?\\Volume{db6a965c-c4d5-4f12-a46d-6e09544e188a}\\"
+        ],
+        "estado": "Sin letra; punto de acceso disponible"
+      }
+    ],
+    "discos_fisicos": [
+      {
+        "numero": 1,
+        "modelo": "ASMT ASM1156-PM",
+        "tipo_interfaz": "USB",
+        "tamaño_bytes": 256060514304,
+        "estado": "Online",
+        "salud": "Healthy",
+        "letras": [
+          "D:"
+        ],
+        "particiones": [
+          {
+            "numero": 1,
+            "letra": "",
+            "tamaño_bytes": 209715200,
+            "tipo": "System",
+            "gpt_tipo": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "es_particion_sistema": true,
+            "puntos_acceso": [
+              "\\\\?\\Volume{427e6dc0-cd36-41a1-858c-61e7b99b1f63}\\"
+            ]
+          },
+          {
+            "numero": 2,
+            "letra": "",
+            "tamaño_bytes": 16777216,
+            "tipo": "Reserved",
+            "gpt_tipo": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            "es_particion_sistema": true,
+            "puntos_acceso": []
+          },
+          {
+            "numero": 3,
+            "letra": "D:",
+            "tamaño_bytes": 254897291264,
+            "tipo": "Basic",
+            "gpt_tipo": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            "es_particion_sistema": false,
+            "puntos_acceso": [
+              "D:\\",
+              "\\\\?\\Volume{0ec87110-a2b3-47a8-b221-b1e488cdfc05}\\"
+            ]
+          },
+          {
+            "numero": 4,
+            "letra": "",
+            "tamaño_bytes": 934281216,
+            "tipo": "Recovery",
+            "gpt_tipo": "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+            "es_particion_sistema": true,
+            "puntos_acceso": [
+              "\\\\?\\Volume{db6a965c-c4d5-4f12-a46d-6e09544e188a}\\"
+            ]
+          }
+        ]
+      },
+      {
+        "numero": 0,
+        "modelo": "SKHynix_HFS512GEJ9X102N",
+        "tipo_interfaz": "NVMe",
+        "tamaño_bytes": 512110190592,
+        "estado": "Online",
+        "salud": "Healthy",
+        "letras": [
+          "C:"
+        ],
+        "particiones": [
+          {
+            "numero": 1,
+            "letra": "",
+            "tamaño_bytes": 104857600,
+            "tipo": "System",
+            "gpt_tipo": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "es_particion_sistema": true,
+            "puntos_acceso": [
+              "\\\\?\\Volume{90a4dbb8-db23-40e3-ada4-5a509e341b7b}\\"
+            ]
+          },
+          {
+            "numero": 2,
+            "letra": "",
+            "tamaño_bytes": 16777216,
+            "tipo": "Reserved",
+            "gpt_tipo": "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            "es_particion_sistema": true,
+            "puntos_acceso": []
+          },
+          {
+            "numero": 3,
+            "letra": "C:",
+            "tamaño_bytes": 509231664128,
+            "tipo": "Basic",
+            "gpt_tipo": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+            "es_particion_sistema": false,
+            "puntos_acceso": [
+              "C:\\",
+              "\\\\?\\Volume{6168a102-6794-4ae0-b752-cb474ac1d8e7}\\"
+            ]
+          },
+          {
+            "numero": 4,
+            "letra": "",
+            "tamaño_bytes": 2755826176,
+            "tipo": "Recovery",
+            "gpt_tipo": "de94bba4-06d1-4d40-a16a-bfd50179d6ac",
+            "es_particion_sistema": true,
+            "puntos_acceso": [
+              "\\\\?\\Volume{6c176f3c-c94f-462e-b5f1-39bb3b54496e}\\"
+            ]
+          }
+        ]
+      }
+    ],
+    "avisos": [
+      "El volumen F: aparece conectado, pero no se pudo acceder a su raíz. Tampoco se pudo consultar el espacio total/libre."
+    ]
+  },
+  "recursos_compartidos": [
+    {
+      "nombre": "Users",
+      "ruta": "C:\\Users",
+      "descripcion": "Configuración del hive offline"
+    }
+  ],
+  "impresoras": [
+    {
+      "nombre": "Microsoft Print to PDF",
+      "predeterminada": true,
+      "compartida": false,
+      "puerto": "No disponible (offline)",
+      "tipo_conexion": "No disponible"
+    },
+    {
+      "nombre": "OneNote (Desktop)",
+      "predeterminada": false,
+      "compartida": false,
+      "puerto": "No disponible (offline)",
+      "tipo_conexion": "No disponible"
+    }
+  ],
+  "programas_no_microsoft": [
+    {
+      "nombre": "Autofirma",
+      "editor": "Gobierno de España",
+      "version": "1.9",
+      "ruta": ""
+    },
+    {
+      "nombre": "Mozilla Firefox (x64 es-ES)",
+      "editor": "Mozilla",
+      "version": "158.0.1",
+      "ruta": "C:\\Program Files\\Mozilla Firefox"
+    },
+    {
+      "nombre": "Mozilla Maintenance Service",
+      "editor": "Mozilla",
+      "version": "158.0.1",
+      "ruta": ""
+    },
+    {
+      "nombre": "WinRAR 7.23 (64-bit)",
+      "editor": "win.rar GmbH",
+      "version": "7.23.0",
+      "ruta": "C:\\Program Files\\WinRAR"
+    },
+    {
+      "nombre": "Microsoft Windows Application Compatibility Fix Database",
+      "editor": "",
+      "version": "",
+      "ruta": ""
+    },
+    {
+      "nombre": "Java 8 Update 513 (64-bit)",
+      "editor": "Oracle Corporation",
+      "version": "8.0.5130.4",
+      "ruta": "C:\\Program Files\\Java\\jre1.8.0_513\\"
+    },
+    {
+      "nombre": "PDFgear 3.0.1",
+      "editor": "PDFgear",
+      "version": "3.0.1",
+      "ruta": "C:\\Program Files\\PDFgear\\"
+    },
+    {
+      "nombre": "AnyDesk",
+      "editor": "AnyDesk Software GmbH",
+      "version": "ad 7.0.16",
+      "ruta": "\"C:\\Program Files (x86)\\AnyDesk\""
+    },
+    {
+      "nombre": "Google Chrome",
+      "editor": "Google LLC",
+      "version": "158.0.8127.89",
+      "ruta": "C:\\Program Files\\Google\\Chrome\\Application"
+    },
+    {
+      "nombre": "Java Auto Updater",
+      "editor": "Oracle Corporation",
+      "version": "2.8.513.4",
+      "ruta": ""
+    },
+    {
+      "nombre": "Intel(R) Processor Graphics",
+      "editor": "Intel Corporation",
+      "version": "20.19.15.5126",
+      "ruta": "C:\\Program Files (x86)\\Intel\\Intel(R) Processor Graphics"
+    },
+    {
+      "nombre": "Realtek High Definition Audio Driver",
+      "editor": "Realtek Semiconductor Corp.",
+      "version": "6.0.1.7548",
+      "ruta": "C:\\Program Files\\Realtek\\Audio\\HDA"
+    }
+  ],
+  "office": {
+    "instalaciones": [
+      {
+        "producto": "ProPlus2021Volume",
+        "version": "16.0.14334.21048",
+        "origen": "Click-to-Run"
+      },
+      {
+        "producto": "Microsoft Office LTSC Professional Plus 2021 - es-es",
+        "version": "16.0.14334.21048",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Office 64-bit Components 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Shared 64-bit MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Office 16 Click-to-Run Licensing Component",
+        "version": "16.0.14334.21048",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Office 16 Click-to-Run Extensibility Component",
+        "version": "16.0.14334.21048",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Office 16 Click-to-Run Localization Component",
+        "version": "16.0.14334.20974",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Enterprise 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Access MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Excel MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office PowerPoint MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Publisher MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Outlook MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Word MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (Catalan) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (English) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (French) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (Portuguese (Brazil)) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (Basque) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (Galician) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proof (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Proofing (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Enterprise 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office InfoPath MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Shared MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office OneNote MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Complemento Guardar como PDF de Microsoft para programas de Microsoft Office 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      },
+      {
+        "producto": "Microsoft Office Groove MUI (Spanish) 2007",
+        "version": "12.0.4518.1014",
+        "origen": "Uninstall"
+      }
+    ],
+    "cuentas": [],
+    "activacion": [
+      {
+        "estado": "No consultada",
+        "detalle": "La activación requiere consultar el Windows en ejecución."
+      }
+    ]
+  },
+  "credenciales_windows": {
+    "estado": "No consultado",
+    "usuario": "",
+    "elementos": [],
+    "nota": "No se accede a Credential Manager del equipo conectado en modo offline; las credenciales del disco de origen no están disponibles para este inventario."
+  },
+  "perfiles_correo": {
+    "thunderbird": [],
+    "outlook": [
+      {
+        "registro": "Software\\Microsoft\\Office\\16.0\\Outlook\\Profiles",
+        "version_office": "16.0",
+        "version_office_nombre": "Office 2016/2019/2021 o Microsoft 365",
+        "perfiles": [
+          {
+            "nombre": "Outlook",
+            "ruta_registro": "Software\\Microsoft\\Office\\16.0\\Outlook\\Profiles\\Outlook",
+            "version_office": "16.0",
+            "version_office_nombre": "Office 2016/2019/2021 o Microsoft 365",
+            "cuentas_detectadas": [
+              "Libreta de direcciones de Outlook",
+              "mediterraneoinformatica.com",
+              "no-reply@mediterraneoinformatica.com"
+            ]
+          }
+        ]
+      }
+    ],
+    "nota_outlook": "Se enumeran los perfiles y valores de cuenta legibles del registro; algunos datos de Outlook se almacenan en estructuras MAPI y pueden requerir reautenticación."
+  },
+  "certificados": {
+    "inventario": [
+      {
+        "almacen": "Perfil offline: CurrentUser\\My",
+        "asunto": "Certificado detectado (metadatos no disponibles)",
+        "huella": "FAF54588548F638F9F75BFEC8C958E368AF4BAEA",
+        "tiene_clave_privada": "desconocido",
+        "exportable": false,
+        "nota": "La clave privada offline puede estar protegida por DPAPI."
+      }
+    ],
+    "nota": "En modo docking no se exportan certificados privados del perfil offline: la clave puede estar protegida por DPAPI y requerir el equipo/perfil original. Los almacenes y claves protegidos no son equivalentes a archivos PFX."
+  },
+  "notas_credenciales": "Chrome, Edge y Brave: no se copian Login Data ni Cookies porque su protección DPAPI está ligada al equipo de origen; también se excluyen variantes -wal/-journal y cachés. Para migrar contraseñas Chromium, use la sincronización o exportación CSV oficial desde el navegador de origen y proteja el archivo exportado. Firefox: no se copian logins.json ni key4.db porque las claves no se pueden descifrar fiablemente en otro equipo/perfil; use Firefox Sync o gestione las claves manualmente. No se inspecciona el SAM ni se migran tokens.",
+  "no_automatizado_y_alternativas": [
+    "Contraseñas de Chrome, Edge y Brave: DPAPI las vincula al equipo de origen. Expórtelas e impórtelas mediante el CSV oficial del navegador o use sincronización. Firefox: logins.json y key4.db se excluyen; use Firefox Sync o gestione las claves manualmente.",
+    "Contraseñas y tokens de correo, y rutas MAPI binarias de Outlook: pueden requerir autenticación de nuevo. Si cambia el nombre de usuario o la ruta, reasigne los archivos .pst en Outlook > Archivos de datos.",
+    "Certificados con clave privada en modo Docking offline: no se exportan; la clave puede requerir el equipo/perfil original. Use un .pfx exportado previamente o el equipo original. En modo online, solo se exportan claves privadas exportables y se requiere la contraseña PFX elegida.",
+    "Programas de terceros: reinstálelos en Windows 11 usando 02_Programas_No_Microsoft\\inventario.json o el script orientativo 02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1; las carpetas copiadas son solo respaldo y consulta.",
+    "No se extraen claves completas de Windows/Office ni se consulta el hive SAM. Para Windows, use la activación digital/OEM; para Office, inicie sesión con la cuenta asociada.",
+    "Descubrimiento de red con net view: firewall o permisos pueden impedir listar recursos. Escriba directamente la ruta UNC, por ejemplo \\\\equipo\\recurso."
+  ],
+  "limitaciones": [
+    "Almacenamiento conectado: El volumen F: aparece conectado, pero no se pudo acceder a su raíz. Tampoco se pudo consultar el espacio total/libre."
+  ]
+}

@@ -105,11 +105,34 @@ class HumanReadableReportTests(unittest.TestCase):
 
         self.assertEqual(inventory["volumenes"][0]["etiqueta"], "(sin etiqueta)")
         self.assertEqual(len(inventory["avisos"]), 1)
-        self.assertIn("elseif ($null -eq $total -or $null -eq $free)", scripts[0])
+        self.assertIn("($null -eq $total -or $null -eq $free)", scripts[0])
         self.assertIn("$volumeLabel = '(sin etiqueta)'", scripts[0])
         self.assertIn("$isNonUserPartition", scripts[0])
         self.assertIn("-not $isNonUserPartition", scripts[0])
         self.assertIn(".Trim('{}')", scripts[0])
+
+    def test_connected_storage_does_not_warn_for_optical_drive_without_media(self):
+        returned_inventory = {
+            "volumenes": [],
+            "discos_fisicos": [],
+            "avisos": [],
+        }
+        scripts = []
+
+        def capture_script(script, **_kwargs):
+            scripts.append(script)
+            return returned_inventory
+
+        with (
+            patch("migration_app.reporting.os.name", "nt"),
+            patch("migration_app.reporting._powershell_json", side_effect=capture_script),
+        ):
+            inventory = _connected_storage_inventory()
+
+        self.assertEqual(inventory["avisos"], [])
+        self.assertIn("$isOptical = [int]$volume.DriveType -eq 5", scripts[0])
+        self.assertIn("$opticalWithoutMedia = $isOptical", scripts[0])
+        self.assertIn("-not $opticalWithoutMedia", scripts[0])
 
     def test_outlook_inventory_finds_legacy_office_profile_registry_paths(self):
         legacy_path = r"Software\Microsoft\Office\12.0\Outlook\Profiles"
@@ -763,6 +786,23 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("inaccesible-0", materials["avisos"][0])
         self.assertNotIn("inaccesible-11", materials["avisos"][0])
 
+    def test_transfer_material_scan_skips_paths_over_length_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            (package / ("long-" * 8)).mkdir()
+            path_limit = len(str(package)) + 5
+
+            with patch(
+                "migration_app.support_scripts.TRANSFER_SCAN_PATH_LIMIT",
+                path_limit,
+            ):
+                materials = inspect_transfer_materials(package)
+
+        self.assertTrue(any(
+            "1 ruta(s) de más de {} caracteres".format(path_limit) in warning
+            for warning in materials["avisos"]
+        ))
+
     def test_transfer_materials_are_previewed_and_browser_imports_are_mapped(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
@@ -809,8 +849,18 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertNotIn("secret", "\n".join(documents.values()))
 
     def test_restore_script_prompts_per_pfx_and_prepares_browser_imports(self):
-        self.assertIn("Get-ChildItem -LiteralPath $root -Filter '*.pfx' -File -Recurse", RESTORE_PS)
+        self.assertIn("$transferFiles | Where-Object { $_.Extension -ieq '.pfx' }", RESTORE_PS)
+        self.assertIn("function Get-RestorePackageFiles([string]$Path)", RESTORE_PS)
+        self.assertIn("$entry.Name -like 'Migracion_*'", RESTORE_PS)
+        self.assertIn("Se omite un paquete de migracion anidado", RESTORE_PS)
+        self.assertIn("$entry.FullName.Length -gt 240", RESTORE_PS)
+        self.assertNotIn("-File -Recurse", RESTORE_PS)
         self.assertIn('Read-Host "Contraseña para $relativePfxPath" -AsSecureString', RESTORE_PS)
+        self.assertIn("[switch]$NonInteractive", RESTORE_PS)
+        self.assertIn("PFX pendiente de importación manual", RESTORE_PS)
+        self.assertIn("Copiando archivo: $Source -> $Target", RESTORE_PS)
+        self.assertIn("Copiado correctamente [$script:CurrentCopyCategory]", RESTORE_PS)
+        self.assertIn("fallos_detalle = @($script:FailureMessages.ToArray())", RESTORE_PS)
         self.assertIn("-CertStoreLocation Cert:\\CurrentUser\\My", RESTORE_PS)
         self.assertIn("-Password $password -Exportable", RESTORE_PS)
         self.assertNotIn("Contraseña única para todos", RESTORE_PS)

@@ -1,0 +1,71 @@
+GUÍA DE PASOS MANUALES PARA WINDOWS 11
+========================================
+Elija el paquete, restaure los datos y complete las comprobaciones siguientes.
+
+1. Antes de empezar: elegir paquete y perfil de destino
+   - Equipo antiguo: DESKTOP-NIF8CPS | usuario: Usuario | Windows: Windows 10 Pro 25H2 | disco origen: D:\ | modo: Disco conectado (offline).
+   - Carpeta del paquete: C:\Migracion_DESKTOP-HF4BKT9_Usuario
+   - Conserve una copia intacta del paquete. En la aplicación elija Docking > Restaurar datos; seleccione el paquete detectado, el usuario de Windows de destino y marque la confirmación antes de pulsar Restaurar paquete.
+   - La búsqueda local muestra carpetas Migracion_* de la raíz del disco del sistema. Si no aparece, pulse Examinar y seleccione la carpeta que contiene 06_Scripts_Windows11\Restaurar_Windows11.ps1 y restauracion_config.json.
+   - Durante la restauración no seleccione el disco antiguo ni el perfil de origen: elija el perfil de Windows nuevo donde deben quedar los datos.
+   - Si no puede usar la aplicación, abra el paquete en el Explorador de archivos y siga los pasos siguientes; copie solo los datos indicados, no toda la carpeta del sistema.
+
+2. Archivos personales: Escritorio, Documentos y fotos
+   - En el paquete abra C:\Migracion_DESKTOP-HF4BKT9_Usuario\03_Perfil\Usuario. En otra ventana abra la carpeta del usuario de destino, normalmente C:\Users\<usuario nuevo>.
+   - Copie Escritorio a Escritorio, Documentos a Documentos, Descargas a Descargas, Imágenes a Imágenes, Música a Música y Vídeos a Vídeos. Si los nombres aparecen en inglés, use Desktop, Documents, Downloads, Pictures, Music y Videos.
+   - Si Windows pregunta qué hacer con un archivo que ya existe, elija conservar ambas versiones hasta comprobarlas; no reemplace carpetas completas sin revisar su contenido.
+   - No copie 01_Raiz_Disco\Windows, Program Files ni todo el disco antiguo sobre C:. No copie AppData completo manualmente; use la restauración automática para los ajustes compatibles.
+
+3. Navegadores: marcadores y contraseñas
+   - Los datos de perfil guardados por el programa están bajo C:\Migracion_DESKTOP-HF4BKT9_Usuario\04_AppData\Usuario\Navegadores. Abra Chrome, Edge, Brave o Firefox con la cuenta del usuario de destino y compruebe primero los marcadores.
+   - Para importar marcadores HTML: Chrome/Brave -> Marcadores -> Administrador de marcadores -> menú -> Importar; Edge -> Favoritos -> menú -> Importar favoritos; Firefox -> Ctrl+Shift+O -> Importar y respaldar -> Importar marcadores desde HTML.
+   - Para contraseñas use el gestor de contraseñas del navegador -> Configuración -> Importar desde archivo CSV, si esa opción está disponible, o active la sincronización oficial. El CSV no se importa automáticamente a la base cifrada.
+   - No abra ni envíe el CSV por correo. Tras confirmar que las contraseñas aparecen en el navegador, elimine el CSV del paquete de forma segura. No copie Login Data, Cookies, logins.json ni key4.db entre equipos.
+
+4. Correo, Outlook y archivos PST
+   - Abra Outlook y agregue la cuenta de correo con la contraseña actual; las contraseñas y tokens no se transfieren. Envíe y reciba un mensaje de prueba.
+   - Después de configurar la cuenta, abra Archivo -> Abrir y exportar -> Abrir archivo de datos de Outlook y seleccione el .pst restaurado, normalmente en Documentos\Outlook Files. También puede asignarlo en Archivo -> Configuración de la cuenta -> Archivos de datos.
+   - Si no encuentra el PST, abra el Explorador dentro del paquete y busque *.pst. Si hay un CORREO.txt, consulte sus datos de cuenta en privado; no lo importe como archivo de configuración ni comparta sus contraseñas.
+   - Los archivos .ost son cachés: normalmente se vuelven a crear al iniciar sesión y sincronizar. No los use como sustituto del .pst.
+   - Perfiles detectados: Outlook detectado: Outlook (Office 2016/2019/2021 o Microsoft 365 16.0).; Thunderbird detectado: ninguno.
+
+5. Red, unidades mapeadas y carpetas compartidas
+   - Datos del equipo de origen: Equipo antiguo: DESKTOP-NIF8CPS | usuario: Usuario | Windows: Windows 10 Pro 25H2 | disco origen: D:\ | modo: Disco conectado (offline).
+   - Ethernet (depurador de kernel) | modo: automática (DHCP) | IP: no registrado | máscara: no registrado | puerta de enlace: no registrado | DNS: no registrado
+   - {363cf5b4-a142-11f1-a100-806e6f6e6963} | modo: manual/estática | IP: no registrado | máscara: no registrado | puerta de enlace: no registrado | DNS: no registrado
+   - Ethernet | modo: automática (DHCP) | IP: 10.0.1.149 | máscara: 255.255.255.0 | puerta de enlace: 10.0.1.1 | DNS: 8.8.8.8 8.8.4.4
+   - Carpeta compartida Users -> ruta C:\Users; descripción: Configuración del hive offline.
+   - No se accede a Credential Manager del equipo conectado en modo offline; las credenciales del disco de origen no están disponibles para este inventario.
+   - Si el adaptador usaba DHCP/automático, deje la asignación automática en el equipo nuevo. Si era una IP manual, abra Configuración -> Red e Internet -> Ethernet/Wi-Fi -> Asignación de IP -> Editar -> Manual e introduzca IP, máscara, puerta de enlace y DNS de la línea correspondiente; confirme primero con el administrador de red que esos valores siguen libres.
+   - Para conectar una unidad: Explorador de archivos -> Este equipo -> … -> Conectar a unidad de red; elija la letra y escriba la ruta UNC indicada arriba, marque Volver a conectar al iniciar sesión e inicie sesión cuando se solicite.
+   - Para recrear una carpeta compartida, cree o localice la carpeta, clic derecho -> Propiedades -> Compartir -> Uso compartido avanzado -> Permisos. Revise también la pestaña Seguridad. El informe no guarda la lista de permisos; consúltela en el PC antiguo y conceda solo los accesos necesarios.
+   - Las credenciales guardadas solo identifican destinos y usuarios; escriba de nuevo las contraseñas en Windows cuando se soliciten.
+
+6. Impresoras: puerto, controlador y predeterminada
+   - Impresoras detectadas: Microsoft Print to PDF | predeterminada: sí | puerto/IP: No disponible (offline) | conexión: No disponible | controlador: no incluido en este informe.; OneNote (Desktop) | predeterminada: no | puerto/IP: No disponible (offline) | conexión: No disponible | controlador: no incluido en este informe.
+   - En el PC antiguo, si falta el controlador en el informe, abra Configuración -> Bluetooth y dispositivos -> Impresoras y escáneres -> impresora -> Propiedades de impresora -> Opciones avanzadas y anote el nombre del controlador.
+   - En el equipo nuevo, descargue el controlador solo desde Windows Update o el sitio oficial del fabricante. Para una impresora de red elija Agregar dispositivo -> Agregar manualmente -> Agregar mediante dirección TCP/IP e introduzca el puerto/IP del informe; para una impresora compartida escriba \\servidor\impresora.
+   - Imprima una página de prueba. En Impresoras y escáneres abra la impresora correcta y elija Establecer como predeterminada si así se indica en el inventario.
+   - El inventario actual no captura el controlador ni los permisos de impresión; si el puerto aparece como no disponible, consúltelo en el equipo antiguo antes de desconectarlo.
+
+7. Certificados PFX
+   - Si la aplicación importó el PFX, compruébelo con Win+R -> certmgr.msc -> Personal -> Certificados. La importación automática corresponde al usuario que ejecutó la restauración.
+   - Para importarlo manualmente, busque el .pfx en el paquete, haga doble clic -> Usuario actual -> escriba la contraseña -> seleccione el almacén Personal. Marque Permitir exportar la clave privada solo si necesita exportarla después y confía en el archivo.
+   - Los certificados sin PFX y las claves privadas de un Windows conectado en modo Docking offline no se pueden reconstruir desde el informe; use el PC/perfil original o solicite el PFX a quien lo emitió.
+   - Certificados detectados: Certificado detectado (metadatos no disponibles) | almacén: Perfil offline: CurrentUser\My | clave privada: sí | exportable: no/no detectado.
+
+8. Reinstalación de programas
+   - Instale cada programa con su instalador oficial; no copie su carpeta desde Program Files esperando que quede instalado.
+   - Consulte 02_Programas_No_Microsoft\inventario.json para nombres y versiones. El script 02_Programas_No_Microsoft\instalar_winget_sugerido.ps1 es solo una referencia: revise cada comando antes de ejecutarlo.
+   - Compruebe licencias, complementos y preferencias al abrir cada programa.
+   - Programas detectados: Autofirma, Mozilla Firefox (x64 es-ES), Mozilla Maintenance Service, WinRAR 7.23 (64-bit), Microsoft Windows Application Compatibility Fix Database, Java 8 Update 513 (64-bit), PDFgear 3.0.1, AnyDesk, Google Chrome, Java Auto Updater, Intel(R) Processor Graphics, Realtek High Definition Audio Driver
+
+9. Activación de Windows y Office
+   - Compruebe la activación de Windows mediante Configuración -> Sistema -> Activación; use la licencia digital u OEM del equipo.
+   - Abra Office e inicie sesión con la cuenta asociada a la licencia; complete la activación si se solicita.
+   - Si la licencia no se reactiva automáticamente, contacte al administrador o proveedor de licencias. No busque ni copie claves desde archivos del sistema.
+
+10. Revisión final y protección de datos
+   - Compruebe documentos, fotos, correo, marcadores, unidades, carpetas compartidas, impresoras, certificados y programas antes de borrar o reutilizar el disco antiguo.
+   - Abra CORREO.txt u otros documentos con datos de acceso solo en privado. No comparta el paquete ni el CSV de contraseñas; elimine copias temporales cuando termine y cambie cualquier contraseña que se haya expuesto.
+   - Anote las tareas que no se pudieron completar y conserve el informe hasta que el usuario confirme que puede trabajar con el equipo nuevo.
