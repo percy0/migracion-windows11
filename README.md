@@ -128,14 +128,15 @@ datos porque su cifrado depende de DPAPI, App-Bound Encryption o NSS. Los HTML
 y CSV permanecen en la carpeta de traspaso; no se dejan copias en el Escritorio.
 El resumen indica los CSV pendientes de importar y limpiar de forma segura.
 
-Los documentos reconocibles de correo y ficha de equipo/red se muestran en
-pantalla durante la restauración y en el resumen final. Su contenido puede
-incluir credenciales: solo se conserva en memoria para presentarlo y no se
-incluye en las trazas, diagnósticos ni el JSON del resumen.
+Los documentos reconocibles de correo y ficha de equipo/red se muestran en el
+resumen final, no en una ventana aparte durante la copia. Los informes de
+diagnóstico y la guía manual no se previsualizan. El contenido puede incluir
+credenciales: solo se conserva en memoria para presentarlo y no se incluye en
+las trazas, diagnósticos ni el JSON del resumen.
 
-Al restaurar, si un archivo ya existe en el destino, PowerShell pregunta para
-cada archivo si se omite, se reemplaza o se guarda como `nombre copia.ext`
-(añade un número si ese nombre también existe). **Cancelar tarea** termina el
+Al restaurar desde la aplicación, si un archivo ya existe en el destino se
+conserva y el restaurado se guarda como `nombre copia.ext` (añade un número si
+ese nombre también existe). **Cancelar tarea** termina el
 archivo actual antes de detener la restauración; no mueve ni elimina los
 archivos del paquete; el resumen indica cuántos se copiaron y permite conservar
 la copia parcial o deshacerla. **Deshacer última restauración** también está
@@ -150,6 +151,15 @@ del registro de Outlook ni certificados PFX. Al cancelar una extracción a red
 o USB, la carpeta parcial permanece en ese destino y el resumen indica su ruta;
 no hay restauración en el PC que deshacer. Al cerrar la aplicación se pide
 confirmación, y una tarea en curso debe finalizar o cancelarse de forma segura.
+
+Al finalizar una restauración, el resumen pregunta si quieres borrar los
+diagnósticos guardados en `%LOCALAPPDATA%\MigracionWindows11\Diagnosticos` y
+todas las transacciones del perfil de destino seleccionado. Al borrarlas se
+pierde la posibilidad de deshacer las restauraciones registradas; los archivos
+restaurados y el paquete no se eliminan. Si eliges conservarlas, el botón
+**Borrar datos locales** permite eliminarlas más tarde. Tras borrar los
+diagnósticos, no se guardarán nuevos diagnósticos durante esa ejecución de la
+aplicación; vuelve a iniciarla para reactivar ese registro.
 
 ## Informes y errores
 

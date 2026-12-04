@@ -163,6 +163,8 @@ class StepTracer:
             if os.environ.get("LOCALAPPDATA")
             else Path(tempfile.gettempdir()) / "MigracionWindows11" / "Diagnosticos"
         )
+        self.diagnostics_root = fallback_root
+        self._persistence_disabled = False
         self.trace_path = (
             Path(explicit_path) if explicit_path
             else fallback_root / session_id / "traza_diagnostico.jsonl"
@@ -211,6 +213,8 @@ class StepTracer:
                 self._output_errors.append(
                     "No se pudo mostrar el evento de traza en stdout: {}".format(exc)
                 )
+        if self._persistence_disabled:
+            return
         try:
             trace_path = Path(_windows_long_path(self.trace_path))
             trace_path.parent.mkdir(parents=True, exist_ok=True)
@@ -591,6 +595,8 @@ class StepTracer:
             raise
 
     def write_diagnostics(self):
+        if self._persistence_disabled:
+            return self.diagnostic_path
         issues = self.issues()
         errors = [issue for issue in issues if issue["estado"] == "error"]
         warnings = [issue for issue in issues if issue["estado"] == "aviso"]
@@ -664,6 +670,40 @@ class StepTracer:
                 raise OSError(self._output_errors[-1]) from fallback_error
         return self.diagnostic_path
 
+    def delete_diagnostics(self):
+        with self._lock:
+            root = self.diagnostics_root
+            expected_parent = root.parent
+            if (
+                root.name.casefold() != "diagnosticos"
+                or expected_parent.name.casefold() != "migracionwindows11"
+            ):
+                raise ValueError("La ruta de diagnósticos no es una carpeta administrada.")
+            try:
+                root.resolve().relative_to(expected_parent.resolve())
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError("La ruta de diagnósticos no es segura para borrar.") from exc
+
+            for directory in (expected_parent, root):
+                try:
+                    info = os.lstat(directory)
+                except FileNotFoundError:
+                    continue
+                attributes = getattr(info, "st_file_attributes", 0)
+                if stat.S_ISLNK(info.st_mode) or attributes & 0x400:
+                    raise ValueError(
+                        "Se rechazó borrar una carpeta de diagnóstico que es un punto de "
+                        "reanálisis: " + str(directory)
+                    )
+
+            removed = root.exists()
+            if removed:
+                if not root.is_dir():
+                    raise ValueError("La ruta de diagnósticos no es una carpeta.")
+                shutil.rmtree(root)
+            self._persistence_disabled = True
+            return removed
+
     def finalize(self):
         if not self._closed:
             self.record("Cierre de la aplicación", "ok", detail="La aplicación terminó.")
@@ -671,6 +711,11 @@ class StepTracer:
         return self.write_diagnostics()
 
     def output_paths(self):
+        if self._persistence_disabled:
+            return {
+                "traza_diagnostico": "",
+                "diagnostico_fallos": "",
+            }
         return {
             "traza_diagnostico": str(self.trace_path),
             "diagnostico_fallos": str(self.diagnostic_path),
@@ -682,6 +727,12 @@ class StepTracer:
                 {key: value for key, value in issue.items() if key != "_key"}
                 for issue in self._issues
             ]
+
+    def clear_issues(self):
+        with self._lock:
+            self._issues.clear()
+            self._issue_keys.clear()
+            self._last_diagnostic_counts = None
 
     def synchronize_summary(self, summary):
         failures = list(summary.get("fallos", []))

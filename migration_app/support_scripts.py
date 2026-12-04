@@ -23,6 +23,12 @@ TRANSFER_INFO_TERMS = re.compile(
     r"(?:^|[^a-z0-9])pc(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
+TRANSFER_REPORT_FILENAMES = frozenset({
+    "diagnostico_fallos.txt",
+    "guia_pasos_manuales.txt",
+    "resumen_traspaso.json",
+    "resumen_traspaso.txt",
+})
 BROWSER_IMPORT_TERMS = {
     ".html": re.compile(r"bookmark|marcador|favorit", re.IGNORECASE),
     ".csv": re.compile(
@@ -107,6 +113,8 @@ def inspect_transfer_materials(package_root):
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(root)
+            if path.name.casefold() in TRANSFER_REPORT_FILENAMES:
+                continue
             kind = _browser_import_kind(path)
             if kind:
                 normalized_path = re.sub(
@@ -458,6 +466,17 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
   if (Test-Path -LiteralPath $Target -PathType Container) {
     throw "El destino ya es una carpeta: $Target"
   }
+  try {
+    $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
+    $sourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+  } catch {
+    if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {
+      Write-Host "Omitido (el archivo ya no existe en el paquete): $Source"
+      Add-RestoreWarning "Se omitió un archivo que ya no existe en el paquete: $Source"
+      return
+    }
+    throw
+  }
   $targetExisted = Test-Path -LiteralPath $Target -PathType Leaf
   if ($targetExisted) {
     $existingTarget = Get-Item -LiteralPath $Target -Force -ErrorAction Stop
@@ -477,8 +496,6 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
   Write-Host "Copiando archivo: $Source -> $Target"
   $parent = Split-Path -Parent $Target
   Ensure-RestoreDirectory $parent
-  $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
-  $sourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
   $backupPath = $null
   if ($targetExisted) {
     $backupDirectory = Join-Path $script:TransactionDirectory 'originales'

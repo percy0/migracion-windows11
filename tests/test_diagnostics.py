@@ -60,6 +60,28 @@ class StepTracerTests(unittest.TestCase):
         self.assertIn("D:\\Users\\Alice\\Documents", document)
         self.assertEqual(len(terminal.getvalue().splitlines()), len(events))
 
+    def test_deleting_diagnostics_prevents_recreation_during_this_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "MigracionWindows11" / "Diagnosticos"
+            tracer = StepTracer(trace_enabled=False)
+            tracer.diagnostics_root = root
+            tracer.trace_path = root / "session" / "traza_diagnostico.jsonl"
+            tracer.diagnostic_path = root / "session" / "DIAGNOSTICO_FALLOS.txt"
+            tracer._emergency_trace_path = tracer.trace_path
+            tracer.record("Prueba", "ok")
+            tracer.write_diagnostics()
+
+            self.assertTrue(root.is_dir())
+            self.assertTrue(tracer.delete_diagnostics())
+            tracer.record("Evento posterior", "ok")
+            tracer.finalize()
+
+            self.assertFalse(root.exists())
+            self.assertEqual(
+                tracer.output_paths(),
+                {"traza_diagnostico": "", "diagnostico_fallos": ""},
+            )
+
     def test_diagnoses_common_windows_failures_and_paths(self):
         cases = (
             (PermissionError(5, "Access is denied"), "", None, "Acceso denegado"),
@@ -123,6 +145,26 @@ class StepTracerTests(unittest.TestCase):
             and "Fallos detectados: 1" in event["detail"]
             for event in events
         ))
+
+    def test_clearing_issues_prevents_old_failures_from_reappearing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            tracer.record_issue(
+                "error",
+                "Marca la confirmación antes de restaurar en este equipo.",
+                step="Validación de parámetros de restauración",
+            )
+            tracer.clear_issues()
+            summary = {
+                "estado": "Completado",
+                "fallos": [],
+                "avisos": [],
+            }
+
+            tracer.synchronize_summary(summary)
+
+        self.assertEqual(summary["fallos"], [])
+        self.assertEqual(tracer.issues(), [])
 
     def test_warning_summary_is_idempotent_clean_and_counted_once(self):
         with tempfile.TemporaryDirectory() as temporary:
