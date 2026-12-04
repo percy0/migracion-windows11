@@ -100,6 +100,27 @@ class StepTracerTests(unittest.TestCase):
                 self.assertIn(expected.casefold(), result["causa_probable"].casefold())
                 self.assertTrue(result["accion_sugerida"])
 
+    def test_specific_windows_errors_take_precedence_over_cancel_text(self):
+        cases = (
+            (PermissionError(5, "cancel: access is denied"), "Acceso denegado"),
+            (FileNotFoundError(2, "cancel: file not found"), "no existe"),
+            (OSError(3, "cancel: path not found"), "no encuentra la ruta"),
+            (OSError(32, "cancel: sharing violation"), "bloqueado"),
+        )
+        for error, expected in cases:
+            with self.subTest(error=error):
+                result = StepTracer.diagnose_failure(error=error)
+                self.assertIn(expected.casefold(), result["causa_probable"].casefold())
+
+    def test_record_issue_uses_index_to_return_duplicate_issue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            first = tracer.record_issue("error", "Permission denied", path="D:\\data")
+            second = tracer.record_issue("error", "Permission denied", path="D:\\data")
+
+        self.assertIs(second, first)
+        self.assertEqual(len(tracer.issues()), 1)
+
     def test_localized_missing_registry_key_is_not_a_real_failure(self):
         result = SimpleNamespace(
             returncode=1,

@@ -15,6 +15,12 @@ from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
+from .support_scripts import (
+    PROGRAMS_DIRECTORY_NAME,
+    PROGRAM_INVENTORY_NAME,
+    WINGET_INSTALLER_NAME,
+)
+
 
 OUTLOOK_PROFILE_REGISTRY_PATHS = tuple(
     (
@@ -85,8 +91,13 @@ NO_AUTOMATIZADO_ALTERNATIVAS = (
     "Certificados con clave privada en modo Docking offline: no se exportan; la clave puede "
     "requerir el equipo/perfil original. Use un .pfx exportado previamente o el equipo original. "
     "En modo online, solo se exportan claves privadas exportables y se requiere la contraseña PFX elegida.",
-    r"Programas de terceros: reinstálelos en Windows 11 usando 02_Programas_No_Microsoft\inventario.json "
-    r"o el script orientativo 02_Programas_No_Microsoft\instalar_winget_sugerido.ps1; "
+    "Programas de terceros: reinstálelos en Windows 11 usando {}\\{} o el script "
+    "orientativo {}\\{}; ".format(
+        PROGRAMS_DIRECTORY_NAME,
+        PROGRAM_INVENTORY_NAME,
+        PROGRAMS_DIRECTORY_NAME,
+        WINGET_INSTALLER_NAME,
+    ) +
     "las carpetas copiadas son solo respaldo y consulta.",
     "No se extraen claves completas de Windows/Office ni se consulta el hive SAM. Para Windows, "
     "use la activación digital/OEM; para Office, inicie sesión con la cuenta asociada.",
@@ -288,6 +299,19 @@ def _is_directory(path):
         return stat.S_ISDIR(Path(_windows_long_path(path)).stat().st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return False
+
+
+def _offline_share_path(data):
+    if not isinstance(data, (list, tuple)):
+        return None
+    return next(
+        (
+            part[5:]
+            for part in data
+            if isinstance(part, str) and part.casefold().startswith("path=")
+        ),
+        "",
+    )
 
 
 def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tracer=None):
@@ -562,10 +586,13 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                                     index += 1
                                 except OSError:
                                     break
-                                path = next(
-                                    (part[5:] for part in data if part.lower().startswith("path=")),
-                                    "",
-                                )
+                                path = _offline_share_path(data)
+                                if path is None:
+                                    errors.append(
+                                        "El recurso compartido {} tiene una lista de valores no válida."
+                                        .format(name)
+                                    )
+                                    path = ""
                                 output["recursos_compartidos"].append({
                                     "nombre": name, "ruta": path,
                                     "descripcion": "Configuración del hive offline",
@@ -749,7 +776,10 @@ foreach ($store in @('Cert:\CurrentUser\My','Cert:\LocalMachine\My')) {
 }
 """
     try:
-        return _powershell_json(script, timeout=60)
+        inventory = _powershell_json(script, timeout=60)
+        if not isinstance(inventory, list):
+            raise RuntimeError("La consulta de certificados devolvió un formato no reconocido.")
+        return inventory
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return [{"nota": "No se pudo consultar el almacén de certificados del equipo actual."}]
 
@@ -766,7 +796,7 @@ try {
     $masks = @($cfg.IPv4Address | ForEach-Object {
       try { $p=[int]$_.PrefixLength; $b=[byte[]](0,0,0,0); for($i=0;$i -lt 4;$i++){ $n=[Math]::Min(8,[Math]::Max(0,$p-($i*8))); $b[$i]=[byte]($(if($n -eq 0){0}else{256-[Math]::Pow(2,8-$n)})) }; ([System.Net.IPAddress]::new($b)).ToString() } catch { '' }
     })
-    $adapters += [pscustomobject]@{ nombre=$cfg.InterfaceAlias; dhcp=($iface.Dhcp -eq 'Enabled'); ips=$ips; mascaras=$masks; puertas_enlace=$gateway; dns=$dns }
+    $adapters += [pscustomobject]@{ nombre=$cfg.InterfaceAlias; dhcp=(@($iface)[0].Dhcp -eq 'Enabled'); ips=$ips; mascaras=$masks; puertas_enlace=$gateway; dns=$dns }
   }
 } catch {
   try {
@@ -809,7 +839,10 @@ foreach ($root in @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*
 }
 $result = [pscustomobject]@{ adaptadores=$adapters; unidades_red=$mapped; carpetas_compartidas=$shares; impresoras=$printers; programas_no_microsoft=$software }
 """
-    return _powershell_json(script)
+    inventory = _powershell_json(script)
+    if not isinstance(inventory, dict):
+        raise RuntimeError("El inventario de Windows devolvió un formato no reconocido.")
+    return inventory
 
 
 def _connected_storage_inventory():
@@ -1036,7 +1069,16 @@ $result = [pscustomobject]@{
 }
 """
     inventory = _powershell_json(script, timeout=60)
+    if not isinstance(inventory, dict):
+        raise RuntimeError("El inventario de almacenamiento devolvió un formato no reconocido.")
+    for key in ("volumenes", "discos_fisicos", "avisos"):
+        if not isinstance(inventory.get(key), list):
+            raise RuntimeError(
+                "El inventario de almacenamiento no contiene una lista válida de {}.".format(key)
+            )
     for volume in inventory.get("volumenes", []):
+        if not isinstance(volume, dict):
+            continue
         label = volume.get("etiqueta")
         if label is None or not str(label).strip():
             volume["etiqueta"] = "(sin etiqueta)"
@@ -1268,15 +1310,21 @@ def _office_inventory_online():
 
 def build_report(source_root, profile_path, username, registry_root, is_offline,
                  offline_error=None, offline_system=None):
+    offline_data = offline_system if isinstance(offline_system, dict) else {}
+
+    def as_list(value):
+        return value if isinstance(value, list) else []
+
     try:
         if is_offline:
-            offline_system = offline_system or {}
             windows = {
-                "adaptadores": offline_system.get("adaptadores", []),
+                "adaptadores": as_list(offline_data.get("adaptadores")),
                 "unidades_red": _mapped_drives(registry_root) if registry_root is not None else [],
-                "carpetas_compartidas": offline_system.get("recursos_compartidos", []),
-                "impresoras": offline_system.get("impresoras", []),
-                "programas_no_microsoft": offline_system.get("programas_no_microsoft", []),
+                "carpetas_compartidas": as_list(offline_data.get("recursos_compartidos")),
+                "impresoras": as_list(offline_data.get("impresoras")),
+                "programas_no_microsoft": as_list(
+                    offline_data.get("programas_no_microsoft")
+                ),
             }
         else:
             windows = _windows_inventory()
@@ -1302,19 +1350,27 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
         }
     for key in ("volumenes", "discos_fisicos", "avisos"):
         value = storage.get(key)
-        if value is None:
+        if key in {"volumenes", "discos_fisicos"}:
+            storage[key] = (
+                [item for item in value if isinstance(item, dict)]
+                if isinstance(value, list) else []
+            )
+        elif value is None:
             storage[key] = []
         elif not isinstance(value, list):
             storage[key] = [value]
     if is_offline:
-        office = (offline_system or {}).get("office", {
+        offline_office = offline_data.get("office")
+        office = dict(offline_office) if isinstance(offline_office, dict) else {
             "instalaciones": [],
             "cuentas": [],
             "activacion": [{
                 "estado": "No consultada",
                 "detalle": "La activación requiere consultar el Windows en ejecución.",
             }],
-        })
+        }
+        for key in ("instalaciones", "cuentas", "activacion"):
+            office[key] = as_list(office.get(key))
     else:
         office = _office_inventory_online()
 
@@ -1345,11 +1401,11 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
             }
             limitations.append(credential_inventory["nota"])
     os_info = {
-        "equipo": (offline_system or {}).get("equipo") if is_offline else platform.node(),
+        "equipo": offline_data.get("equipo") if is_offline else platform.node(),
         "usuario_ejecucion": os.environ.get("USERNAME", os.environ.get("USER", "")),
         "usuario_origen": username,
         "sistema_operativo": platform.platform(),
-        "version_windows": (offline_system or {}).get("version_windows", "") if is_offline else "",
+        "version_windows": offline_data.get("version_windows", "") if is_offline else "",
         "fecha_informe": datetime.now().astimezone().isoformat(),
         "modo_origen": "Disco conectado (offline)" if is_offline else "Equipo en ejecución",
         "raiz_origen": str(source_root),
@@ -1455,7 +1511,7 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
     }
     if windows.get("error_consulta"):
         report["limitaciones"].append("Consultas de Windows: " + windows["error_consulta"])
-    report["limitaciones"].extend((offline_system or {}).get("limitaciones", []))
+    report["limitaciones"].extend(as_list(offline_data.get("limitaciones")))
     return report
 
 
@@ -1861,7 +1917,10 @@ def _manual_guide_steps(report, package_root=None):
     program_details = (
         ["Programas detectados: " + ", ".join(program_names)]
         if program_names else
-        ["Consulte 02_Programas_No_Microsoft\\inventario.json; no se detectaron programas."]
+        ["Consulte {}\\{}; no se detectaron programas.".format(
+            PROGRAMS_DIRECTORY_NAME,
+            PROGRAM_INVENTORY_NAME,
+        )]
     )
     machine_details = [
         "Equipo antiguo: {} | usuario: {} | Windows: {} | disco origen: {} | modo: {}.".format(
@@ -1950,7 +2009,12 @@ def _manual_guide_steps(report, package_root=None):
             "titulo": "Reinstalación de programas",
             "instrucciones": [
                 "Instale cada programa con su instalador oficial; no copie su carpeta desde Program Files esperando que quede instalado.",
-                "Consulte 02_Programas_No_Microsoft\\inventario.json para nombres y versiones. El script 02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1 es solo una referencia: revise cada comando antes de ejecutarlo.",
+                "Consulte {}\\{} para nombres y versiones. El script {}\\{} es solo una referencia: revise cada comando antes de ejecutarlo.".format(
+                    PROGRAMS_DIRECTORY_NAME,
+                    PROGRAM_INVENTORY_NAME,
+                    PROGRAMS_DIRECTORY_NAME,
+                    WINGET_INSTALLER_NAME,
+                ),
                 "Compruebe licencias, complementos y preferencias al abrir cada programa.",
             ] + program_details,
         },

@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,9 +15,12 @@ from migration_app.reporting import (
     _credential_metadata,
     _credential_inventory_online,
     _connected_storage_inventory,
+    _certificate_inventory,
     _offline_certificate_files,
+    _offline_share_path,
     _outlook_profiles,
     _powershell,
+    _windows_inventory,
     _format_storage_size,
     _storage_text,
     _thunderbird_profiles,
@@ -26,6 +30,7 @@ from migration_app.reporting import (
 )
 from migration_app.support_scripts import (
     RESTORE_PS,
+    _write_winget_helper,
     create_support_scripts,
     delete_generated_package,
     inspect_transfer_materials,
@@ -46,6 +51,11 @@ class PowerShellEncodingTests(unittest.TestCase):
         self.assertIn("[System.Text.UTF8Encoding]::new($false)", decoded_script)
         self.assertIn("tamaño", decoded_script)
         self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+
+    def test_offline_share_path_ignores_non_iterable_and_non_string_values(self):
+        self.assertIsNone(_offline_share_path(None))
+        self.assertIsNone(_offline_share_path(42))
+        self.assertEqual(_offline_share_path(["invalid", "Path=D:\\Shared"]), "D:\\Shared")
 
 
 class HumanReadableReportTests(unittest.TestCase):
@@ -76,6 +86,32 @@ class HumanReadableReportTests(unittest.TestCase):
             inventory["volumenes"][0]["usado_bytes"],
             125622902784,
         )
+
+    def test_power_shell_null_results_are_reported_as_invalid_inventory(self):
+        with patch("migration_app.reporting._powershell_json", return_value=None):
+            certificates = _certificate_inventory()
+            with (
+                patch("migration_app.reporting.os.name", "nt"),
+                self.assertRaisesRegex(RuntimeError, "almacenamiento"),
+            ):
+                _connected_storage_inventory()
+            with self.assertRaisesRegex(RuntimeError, "inventario de Windows"):
+                _windows_inventory()
+
+        self.assertEqual(len(certificates), 1)
+        self.assertIn("No se pudo consultar", certificates[0]["nota"])
+
+    def test_windows_inventory_selects_one_dhcp_interface_value(self):
+        scripts = []
+
+        def capture_script(script, **_kwargs):
+            scripts.append(script)
+            return {}
+
+        with patch("migration_app.reporting._powershell_json", side_effect=capture_script):
+            _windows_inventory()
+
+        self.assertIn("@($iface)[0].Dhcp -eq 'Enabled'", scripts[0])
 
     def test_connected_storage_uses_volume_placeholders_and_consolidated_access_warning(self):
         returned_inventory = {
@@ -564,6 +600,47 @@ class CredentialInventoryTests(unittest.TestCase):
         self.assertEqual(report["credenciales_windows"]["estado"], "No consultado")
         self.assertFalse(report["credenciales_windows"]["elementos"])
 
+    def test_offline_report_normalizes_none_collections_before_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            offline_system = {
+                "adaptadores": None,
+                "recursos_compartidos": None,
+                "impresoras": None,
+                "programas_no_microsoft": None,
+                "office": {
+                    "instalaciones": None,
+                    "cuentas": None,
+                    "activacion": None,
+                },
+                "limitaciones": None,
+            }
+            storage = {
+                "volumenes": None,
+                "discos_fisicos": None,
+                "avisos": None,
+            }
+            with (
+                patch("migration_app.reporting._connected_storage_inventory", return_value=storage),
+                patch("migration_app.reporting._offline_certificate_files", return_value=[]),
+                patch("migration_app.reporting._thunderbird_profiles", return_value=[]),
+            ):
+                report = build_report(
+                    root, profile, "Alice", None, True,
+                    offline_system=offline_system,
+                )
+                write_report(report, root / "00_Informe_Equipo")
+
+        self.assertEqual(report["red"]["adaptadores"], [])
+        self.assertEqual(report["recursos_compartidos"], [])
+        self.assertEqual(report["impresoras"], [])
+        self.assertEqual(report["programas_no_microsoft"], [])
+        self.assertEqual(report["office"]["instalaciones"], [])
+        self.assertEqual(report["almacenamiento"]["volumenes"], [])
+        self.assertEqual(report["almacenamiento"]["avisos"], [])
+
     def test_support_scripts_include_credentials_to_review_without_passwords(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "package"
@@ -755,6 +832,27 @@ class BrowserProfilePolicyTests(unittest.TestCase):
 
 
 class RestoreMaterialsTests(unittest.TestCase):
+    def test_winget_helper_quotes_names_and_strips_injected_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            _write_winget_helper(
+                package,
+                {"programas_no_microsoft": [{
+                    "nombre": "Vendor 'App'\nwinget.exe uninstall --all",
+                }]},
+            )
+            script = (
+                package
+                / "02_Programas_No_Microsoft"
+                / "instalar_winget_sugerido.ps1"
+            ).read_text(encoding="utf-8-sig")
+
+        self.assertIn("winget.exe install --name 'Vendor ''App''", script)
+        self.assertFalse(any(
+            line.startswith("winget.exe uninstall")
+            for line in script.splitlines()
+        ))
+
     def test_consumes_only_a_validated_standalone_migration_package(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -812,6 +910,33 @@ class RestoreMaterialsTests(unittest.TestCase):
             )
 
             materials = inspect_transfer_materials(package)
+
+        self.assertEqual(materials["documentos"], [])
+
+    def test_transfer_material_scan_skips_windows_reparse_points(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            junction = package / "junction"
+            junction.mkdir()
+            (junction / "CORREO.txt").write_text(
+                "No debe revisarse a través de una unión.",
+                encoding="utf-8",
+            )
+            real_lstat = os.lstat
+
+            def mark_as_reparse_point(path):
+                if Path(path) == junction:
+                    return SimpleNamespace(
+                        st_mode=stat.S_IFDIR,
+                        st_file_attributes=0x400,
+                    )
+                return real_lstat(path)
+
+            with patch(
+                "migration_app.support_scripts.os.lstat",
+                side_effect=mark_as_reparse_point,
+            ):
+                materials = inspect_transfer_materials(package)
 
         self.assertEqual(materials["documentos"], [])
 
@@ -933,12 +1058,22 @@ class RestoreMaterialsTests(unittest.TestCase):
                     "recursos_compartidos": [],
                 },
                 "Prueba",
+                source_profile_path=Path("E:/Perfiles/Prueba"),
             )
             restore_path = (
                 destination / "06_Scripts_Windows11" / "Restaurar_Windows11.ps1"
             )
             raw = restore_path.read_bytes()
             script = raw.decode("utf-8-sig")
+            programs_dir = destination / "02_Programas_No_Microsoft"
+            config = json.loads(
+                (destination / "06_Scripts_Windows11" / "restauracion_config.json")
+                .read_text(encoding="utf-8")
+            )
+            program_paths = config["programas_no_microsoft"]
+            winget_helper_exists = (
+                programs_dir / "instalar_winget_sugerido.ps1"
+            ).is_file()
 
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
         self.assertIn("Contraseña para", script)
@@ -947,6 +1082,18 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertNotIn("\ufffd", script)
         self.assertNotIn("\u00c3", script)
         self.assertNotIn("\u00c2", script)
+        self.assertEqual(program_paths["directorio"], "02_Programas_No_Microsoft")
+        self.assertEqual(
+            program_paths["inventario"],
+            "02_Programas_No_Microsoft\\inventario.json",
+        )
+        self.assertEqual(
+            program_paths["script_winget"],
+            "02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1",
+        )
+        self.assertTrue(winget_helper_exists)
+        self.assertEqual(config["perfil_origen"], str(Path("E:/Perfiles/Prueba")))
+        self.assertIn("$config.perfil_origen", script)
 
 
 if __name__ == "__main__":

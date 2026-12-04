@@ -37,10 +37,14 @@ from .engine import (
 )
 from .support_scripts import (
     RESTORE_PS,
-    delete_generated_package,
     inspect_transfer_materials,
 )
-from .transactions import delete_all_transactions, latest_transaction, revert_transaction
+from .transactions import (
+    count_journal_entries,
+    delete_all_transactions,
+    latest_transaction,
+    revert_transaction,
+)
 
 
 _run_tracer = None
@@ -57,6 +61,12 @@ class MigrationApp:
         self._cleanup_target_profile = current_profile()
         self._exit_confirmation_open = False
         self._pending_log_messages = []
+        self._pending_log_lock = threading.Lock()
+        self._log_flush_scheduled = False
+        self._ui_loop = None
+        self._pending_progress_updates = {}
+        self._pending_progress_lock = threading.Lock()
+        self._progress_flush_scheduled = False
         self._restore_transfer_materials = {
             "documentos": [],
             "importaciones_navegador": [],
@@ -797,7 +807,8 @@ class MigrationApp:
     def _on_refresh(self, _event):
         self.refresh_volumes()
 
-    def _on_discover_network(self, _event):
+    async def _on_discover_network(self, _event):
+        self._ui_loop = asyncio.get_running_loop()
         self.network_discovery_button.disabled = True
         self.network_discovery_status.value = "Buscando equipos y carpetas compartidas visibles…"
         self.page.update()
@@ -872,7 +883,7 @@ class MigrationApp:
                     )
         except (OSError, subprocess.TimeoutExpired) as exc:
             errors.append(str(exc))
-        self.page.run_task(self._complete_network_discovery, shares, errors)
+        self._schedule_ui_task(self._complete_network_discovery, shares, errors)
 
     async def _complete_network_discovery(self, shares, errors):
         self.network_discovery_button.disabled = False
@@ -1014,19 +1025,27 @@ class MigrationApp:
                 break
 
     def _update_undo_availability(self):
-        if not hasattr(self, "undo_button"):
+        undo_button = getattr(self, "undo_button", None)
+        if undo_button is None:
+            return
+        if getattr(self, "restore_user_dropdown", None) is None:
+            undo_button.visible = False
+            undo_button.disabled = getattr(self, "running", False)
             return
         try:
             profile = self._restore_target_profile()
             transaction = latest_transaction(profile)
         except (MigrationError, OSError, ValueError) as exc:
             transaction = None
-            if self.page.controls:
+            page = getattr(self, "page", None)
+            if page is not None and getattr(page, "controls", None):
                 self._log("No se pudo leer el registro de deshacer: " + str(exc))
-        self.undo_button.visible = (
-            self.action == "restore" and not self.running and transaction is not None
+        undo_button.visible = (
+            getattr(self, "action", None) == "restore"
+            and not getattr(self, "running", False)
+            and transaction is not None
         )
-        self.undo_button.disabled = self.running
+        undo_button.disabled = getattr(self, "running", False)
 
     @staticmethod
     def _is_migration_package(path):
@@ -1463,6 +1482,7 @@ class MigrationApp:
                     self.docking_destination_field.value = destination
                     self._docking_default_destination = destination
                     self._update_docking_destination_note()
+                    self.page.update()
                 if not is_admin():
                     self._log(
                         "AVISO: permisos de administrador recomendados para leer NTUSER.DAT.",
@@ -1482,6 +1502,7 @@ class MigrationApp:
                     destination = str(self._unique_package_directory(volume))
                     self.intermediate_destination_field.value = destination
                     self._intermediate_default_destination = destination
+                    self.page.update()
                 profile_path = current_profile()
                 profile_name = current_user_name()
                 source_root = Path(profile_path.anchor)
@@ -1672,6 +1693,10 @@ class MigrationApp:
         return controls
 
     def _begin(self, message):
+        try:
+            self._ui_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         self.cancel_event.clear()
         self.running = True
         self._operation_started_at = time.monotonic()
@@ -1915,10 +1940,22 @@ class MigrationApp:
                 reader = threading.Thread(target=read_restore_output, daemon=True)
                 reader.start()
                 output_finished = False
-                while not output_finished or reader.is_alive():
+                reader_joined = False
+                reader_timeout_reported = False
+                while not output_finished:
                     try:
                         output_line = output_queue.get(timeout=1)
                     except queue.Empty:
+                        if process.poll() is not None and not reader_joined:
+                            reader.join(timeout=5)
+                            reader_joined = True
+                            if reader.is_alive():
+                                reader_timeout_reported = True
+                                process_cleanup_warnings.append(
+                                    "El lector de salida de restauración no terminó en 5 segundos; "
+                                    "se continuó sin esperar al descriptor."
+                                )
+                                break
                         continue
                     if output_line is None:
                         output_finished = True
@@ -1932,7 +1969,13 @@ class MigrationApp:
                         self._log("ERROR: " + output_line.split(":", 1)[-1].strip())
                     elif output_line.strip():
                         self._log(output_line)
-                reader.join()
+                if not reader_joined:
+                    reader.join(timeout=5)
+                if reader.is_alive() and not reader_timeout_reported:
+                    process_cleanup_warnings.append(
+                        "El lector de salida de restauración no terminó en 5 segundos; "
+                        "se continuó sin esperar al descriptor."
+                    )
             else:
                 last_message = start
                 while process.poll() is None:
@@ -2189,17 +2232,6 @@ class MigrationApp:
                 )
             except (OSError, ValueError) as exc:
                 cleanup_errors.append("No se pudieron eliminar los diagnósticos: {}".format(exc))
-            try:
-                package_removed = delete_generated_package(package)
-                if package_removed:
-                    self._log("Paquete de migración eliminado tras completar la restauración.")
-                elif package.exists():
-                    cleanup_errors.append(
-                        "No se eliminó el origen: no es una carpeta Migracion_* independiente "
-                        "y validada. Se conservó para no borrar el disco o recurso de origen."
-                    )
-            except (OSError, ValueError) as exc:
-                cleanup_errors.append("No se pudo eliminar el paquete de migración: {}".format(exc))
             if cleanup_errors:
                 summary["estado"] = "Completado con avisos"
                 summary["bloques"][0]["estado"] = "Completado con avisos"
@@ -2213,8 +2245,12 @@ class MigrationApp:
                     "independiente."
                 )
             else:
+                self._log(
+                    "Se conservaron el paquete de migración y sus archivos de origen."
+                )
                 summary["bloques"][0]["detalle"] += (
-                    " Se eliminaron las transacciones, los diagnósticos y el paquete de migración."
+                    " Se eliminaron las transacciones y los diagnósticos; "
+                    "el paquete de migración se conservó."
                 )
         self._finish(summary)
 
@@ -2234,11 +2270,9 @@ class MigrationApp:
             transaction = latest_transaction(profile)
             if transaction is None:
                 raise MigrationError("No hay una restauración disponible para deshacer.")
-            with transaction["journal"].open("r", encoding="utf-8-sig") as journal:
-                file_count = sum(
-                    1 for line in journal
-                    if line.strip() and json.loads(line).get("tipo") == "archivo"
-                )
+            file_count = count_journal_entries(
+                transaction["journal"], "archivo",
+            )
         except (MigrationError, OSError, ValueError, TypeError) as exc:
             self._show_error(str(exc))
             return
@@ -2326,6 +2360,11 @@ class MigrationApp:
         if self.running:
             return
         profile = Path(self._cleanup_target_profile)
+
+        async def start_data_cleanup(_event):
+            self._ui_loop = asyncio.get_running_loop()
+            self._start_data_cleanup(profile)
+
         self.page.show_dialog(
             ft.AlertDialog(
                 modal=True,
@@ -2346,16 +2385,11 @@ class MigrationApp:
                     ft.FilledButton(
                         content="Eliminar datos",
                         icon=ft.Icons.DELETE_OUTLINE,
-                        on_click=lambda _: self._start_data_cleanup(profile),
+                        on_click=start_data_cleanup,
                     ),
                 ],
             )
         )
-
-    def _cleanup_from_summary(self, _event):
-        profile = Path(self._cleanup_target_profile)
-        self._close_summary_dialog()
-        self._start_data_cleanup(profile)
 
     def _start_data_cleanup(self, profile):
         self._cleanup_target_profile = Path(profile)
@@ -2378,7 +2412,7 @@ class MigrationApp:
             diagnostics_removed = self.tracer.delete_diagnostics()
         except (OSError, ValueError) as exc:
             errors.append("Diagnósticos: " + str(exc))
-        self.page.run_task(
+        self._schedule_ui_task(
             self._finish_data_cleanup,
             profile,
             transactions_removed,
@@ -2549,7 +2583,7 @@ class MigrationApp:
         return "{} s".format(seconds)
 
     def _transfer_progress(self, elapsed, estimate):
-        self.page.run_task(self._update_transfer_progress, elapsed, estimate)
+        self._queue_progress_update("transfer", elapsed, estimate)
 
     async def _progress_clock(self, clock_id):
         while self.running and clock_id == self._progress_clock_id:
@@ -2557,60 +2591,120 @@ class MigrationApp:
             await asyncio.sleep(1)
 
     def _render_progress_clock(self, update=True):
+        time_control = getattr(self, "transfer_time_text", None)
+        progress_control = getattr(self, "progress", None)
+        if time_control is None and progress_control is None:
+            return
         now = time.monotonic()
         elapsed = (
             max(0, now - self._operation_started_at)
-            if self._operation_started_at is not None else 0
+            if getattr(self, "_operation_started_at", None) is not None else 0
         )
-        if self._remaining_at_update is None:
-            total_text = "calculando" if self._elapsed_at_update is None else "no disponible"
+        remaining_at_update = getattr(self, "_remaining_at_update", None)
+        elapsed_at_update = getattr(self, "_elapsed_at_update", None)
+        if remaining_at_update is None:
+            total_text = "calculando" if elapsed_at_update is None else "no disponible"
             remaining_text = total_text
         else:
             remaining = max(
                 0,
-                self._remaining_at_update
-                - max(0, now - (self._remaining_updated_at or now)),
+                remaining_at_update
+                - max(0, now - (getattr(self, "_remaining_updated_at", None) or now)),
             )
             total_text = self._format_duration(elapsed + remaining)
             remaining_text = self._format_duration(remaining)
 
-        self.transfer_time_text.value = (
-            "Duración total aprox.: {} | transcurrido: {} | restante aprox.: {}".format(
-                total_text,
-                self._format_duration(elapsed),
-                remaining_text,
+        if time_control is not None:
+            time_control.value = (
+                "Duración total aprox.: {} | transcurrido: {} | restante aprox.: {}".format(
+                    total_text,
+                    self._format_duration(elapsed),
+                    remaining_text,
+                )
             )
-        )
 
+        estimated_total = getattr(self, "_estimated_total_seconds", None)
         if (
-            self._estimated_total_seconds is not None
-            and self._estimated_total_seconds > 0
-            and self._elapsed_at_update is not None
+            estimated_total is not None
+            and estimated_total > 0
+            and elapsed_at_update is not None
+            and progress_control is not None
         ):
-            operation_elapsed = self._elapsed_at_update + max(
-                0, now - (self._remaining_updated_at or now),
+            operation_elapsed = elapsed_at_update + max(
+                0, now - (getattr(self, "_remaining_updated_at", None) or now),
             )
             time_progress = min(
                 0.99,
-                operation_elapsed / self._estimated_total_seconds,
+                operation_elapsed / estimated_total,
             )
-            current_progress = self.progress.value
-            self.progress.value = max(
+            current_progress = progress_control.value
+            progress_control.value = max(
                 float(current_progress) if current_progress is not None else 0,
                 time_progress,
             )
-        if update:
-            self.page.update()
+        page = getattr(self, "page", None)
+        if update and page is not None:
+            page.update()
 
     def _step_progress(self, message, value=None):
-        self.page.run_task(self._update_step_progress, message, value)
+        self._queue_progress_update("step", message, value)
 
-    async def _update_step_progress(self, message, value):
-        self.status_text.value = str(message)
-        self.progress.value = value
-        self._render_progress_clock()
+    def _queue_progress_update(self, kind, *values):
+        lock = getattr(self, "_pending_progress_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pending_progress_lock = lock
+        with lock:
+            updates = getattr(self, "_pending_progress_updates", None)
+            if updates is None:
+                updates = {}
+                self._pending_progress_updates = updates
+            updates[kind] = values
+            if getattr(self, "_progress_flush_scheduled", False):
+                return
+            self._progress_flush_scheduled = True
 
-    async def _update_transfer_progress(self, elapsed, estimate):
+        loop = getattr(self, "_ui_loop", None)
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError as exc:
+                with lock:
+                    self._progress_flush_scheduled = False
+                raise RuntimeError(
+                    "No está disponible el bucle de interfaz para actualizar el progreso."
+                ) from exc
+        loop.call_soon_threadsafe(self._flush_progress_updates)
+
+    def _flush_progress_updates(self):
+        lock = getattr(self, "_pending_progress_lock", None)
+        if lock is None:
+            return
+        with lock:
+            updates = getattr(self, "_pending_progress_updates", {})
+            self._pending_progress_updates = {}
+            self._progress_flush_scheduled = False
+        if not updates or not getattr(self, "running", False):
+            return
+        for kind, values in updates.items():
+            if kind == "step":
+                self._update_step_progress(*values)
+            elif kind == "transfer":
+                self._update_transfer_progress(*values)
+        self._render_progress_clock(update=False)
+        page = getattr(self, "page", None)
+        if page is not None:
+            page.update()
+
+    def _update_step_progress(self, message, value):
+        status_control = getattr(self, "status_text", None)
+        progress_control = getattr(self, "progress", None)
+        if status_control is not None:
+            status_control.value = str(message)
+        if progress_control is not None:
+            progress_control.value = value
+
+    def _update_transfer_progress(self, elapsed, estimate):
         now = time.monotonic()
         self._elapsed_at_update = max(0, elapsed)
         self._estimated_total_seconds = estimate
@@ -2618,8 +2712,9 @@ class MigrationApp:
             max(0, estimate - elapsed) if estimate is not None else None
         )
         self._remaining_updated_at = now
-        self.transfer_time_text.visible = True
-        self._render_progress_clock()
+        time_control = getattr(self, "transfer_time_text", None)
+        if time_control is not None:
+            time_control.visible = True
 
     @staticmethod
     def _fatal_summary(source, destination, error, retry):
@@ -2642,7 +2737,7 @@ class MigrationApp:
         }
 
     def _finish(self, summary):
-        self.page.run_task(self._finish_on_ui, summary)
+        self._schedule_ui_task(self._finish_on_ui, summary)
 
     async def _finish_on_ui(self, summary):
         for failure in summary.get("fallos", []):
@@ -2664,46 +2759,64 @@ class MigrationApp:
             self._log("AVISO: no se pudo escribir el documento de diagnóstico: " + str(exc))
         summary.update(self.tracer.output_paths())
         self.running = False
-        self._progress_clock_id += 1
+        self._progress_clock_id = getattr(self, "_progress_clock_id", 0) + 1
         self._active_operation = None
-        self.start_button.disabled = False
-        self.cancel_button.visible = False
-        self.cancel_button.disabled = False
-        self.cleanup_button.disabled = False
+        for control_name, attributes in (
+            ("start_button", {"disabled": False}),
+            ("cancel_button", {"visible": False, "disabled": False}),
+            ("cleanup_button", {"disabled": False}),
+        ):
+            control = getattr(self, control_name, None)
+            if control is not None:
+                for attribute, value in attributes.items():
+                    setattr(control, attribute, value)
         self._active_transaction = None
         completed = (
-            summary["estado"] in {"Completado", "Completado con avisos"}
-            or summary["estado"].startswith("Deshecho")
+            summary.get("estado") in {"Completado", "Completado con avisos"}
+            or str(summary.get("estado", "")).startswith("Deshecho")
         )
-        if self._remaining_at_update is None:
+        progress_control = getattr(self, "progress", None)
+        if getattr(self, "_remaining_at_update", None) is None:
             self._elapsed_at_update = 0
         if completed:
-            self.progress.value = 1.0
+            if progress_control is not None:
+                progress_control.value = 1.0
             self._remaining_at_update = 0
             self._remaining_updated_at = time.monotonic()
-        if summary["estado"] == "Completado":
-            self.status_text.value = "Proceso completado"
-        elif summary["estado"] == "Completado con avisos":
-            self.status_text.value = "Proceso completado con avisos"
-        elif summary["estado"] == "Cancelado":
-            self.status_text.value = "Tarea cancelada"
-        elif summary["estado"].startswith("Deshecho"):
-            self.status_text.value = summary["estado"]
+        estado = str(summary.get("estado", "Fallido"))
+        if estado == "Completado":
+            status_message = "Proceso completado"
+        elif estado == "Completado con avisos":
+            status_message = "Proceso completado con avisos"
+        elif estado == "Cancelado":
+            status_message = "Tarea cancelada"
+        elif estado.startswith("Deshecho"):
+            status_message = estado
         else:
-            self.status_text.value = "Proceso finalizado con errores"
-        self._render_progress_clock(update=False)
-        self._update_undo_availability()
+            status_message = "Proceso finalizado con errores"
+        status_control = getattr(self, "status_text", None)
+        if status_control is not None:
+            status_control.value = status_message
+        if progress_control is not None or getattr(self, "transfer_time_text", None) is not None:
+            self._render_progress_clock(update=False)
+        if getattr(self, "undo_button", None) is not None:
+            self._update_undo_availability()
         await self._append_log(
-            "Trazado de pasos: " + summary["traza_diagnostico"]
+            "Trazado de pasos: " + str(summary.get("traza_diagnostico", ""))
         )
         await self._append_log(
-            "Diagnóstico de fallos: " + summary["diagnostico_fallos"]
+            "Diagnóstico de fallos: " + str(summary.get("diagnostico_fallos", ""))
         )
-        await self._append_log(self.status_text.value)
-        self.page.update()
-        self._show_summary(summary)
+        await self._append_log(status_message)
+        page = getattr(self, "page", None)
+        if page is not None:
+            page.update()
+            self._show_summary(summary)
 
     def _show_summary(self, summary):
+        page = getattr(self, "page", None)
+        if page is None:
+            return
         lines = [
             "Estado: {}".format(summary.get("estado", "Desconocido")),
             "Origen: {}".format(summary.get("origen", "")),
@@ -2866,21 +2979,6 @@ class MigrationApp:
                 ft.Text("\n".join(lines).lstrip(), selectable=True, size=13)
             )
 
-        if summary.get("operacion") == "restore":
-            summary_controls.extend([
-                ft.Divider(),
-                ft.Text("LIMPIEZA DE DATOS LOCALES", size=14, weight=ft.FontWeight.BOLD),
-                ft.Text(
-                    "¿Quieres borrar los diagnósticos guardados en AppData\\Local y todas las "
-                    "transacciones guardadas para el perfil de destino seleccionado? Al hacerlo se "
-                    "eliminan las copias de seguridad y ya no podrás deshacer esas "
-                    "restauraciones. Los archivos restaurados y el paquete no se borran. "
-                    "Si eliges conservarlos, puedes usar «Borrar datos locales» más tarde.",
-                    selectable=True,
-                    size=13,
-                ),
-            ])
-
         cancelled_restore_has_undo = False
         if summary.get("operacion") == "restore" and summary.get("estado") == "Cancelado":
             try:
@@ -2893,15 +2991,7 @@ class MigrationApp:
                 self._log("No se pudo comprobar el deshacer de la restauración: " + str(exc))
         if summary.get("operacion") == "restore":
             actions = [
-                ft.TextButton(
-                    content="No, conservar datos",
-                    on_click=self._close_summary_dialog,
-                ),
-                ft.FilledButton(
-                    content="Sí, eliminar datos",
-                    icon=ft.Icons.DELETE_OUTLINE,
-                    on_click=self._cleanup_from_summary,
-                ),
+                ft.TextButton(content="Cerrar", on_click=self._close_summary_dialog),
             ]
             if cancelled_restore_has_undo:
                 actions.insert(
@@ -2946,10 +3036,15 @@ class MigrationApp:
             actions=actions,
             actions_alignment=ft.MainAxisAlignment.END,
         )
-        self.page.show_dialog(dialog)
+        show_dialog = getattr(page, "show_dialog", None)
+        if callable(show_dialog):
+            show_dialog(dialog)
 
     def _close_summary_dialog(self, _event=None):
-        self.page.pop_dialog()
+        page = getattr(self, "page", None)
+        pop_dialog = getattr(page, "pop_dialog", None)
+        if callable(pop_dialog):
+            pop_dialog()
         self._restore_transfer_materials = {
             "documentos": [],
             "importaciones_navegador": [],
@@ -2977,22 +3072,31 @@ class MigrationApp:
         self._start_backup(previous_summary=summary)
 
     def _show_error(self, message):
-        issue = self.tracer.record_issue(
-            "error",
-            message,
-            step="Validación de la interfaz",
-        )
-        try:
-            self.tracer.write_diagnostics()
-        except OSError as exc:
-            message += "\nNo se pudo guardar el diagnóstico: {}".format(exc)
-        message = "{}\n\nCausa probable: {}\nAcción sugerida: {}".format(
-            message,
-            issue["causa_probable"],
-            issue["accion_sugerida"],
-        )
-        self.status_text.value = "Revisa los datos indicados antes de continuar."
+        tracer = getattr(self, "tracer", None)
+        issue = None
+        if tracer is not None:
+            issue = tracer.record_issue(
+                "error",
+                message,
+                step="Validación de la interfaz",
+            )
+            try:
+                tracer.write_diagnostics()
+            except OSError as exc:
+                message += "\nNo se pudo guardar el diagnóstico: {}".format(exc)
+        if issue is not None:
+            message = "{}\n\nCausa probable: {}\nAcción sugerida: {}".format(
+                message,
+                issue.get("causa_probable", "No determinada."),
+                issue.get("accion_sugerida", "Revise el detalle indicado."),
+            )
+        status_control = getattr(self, "status_text", None)
+        if status_control is not None:
+            status_control.value = "Revisa los datos indicados antes de continuar."
         self._log("ERROR: " + message)
+        page = getattr(self, "page", None)
+        if page is None:
+            return
         dialog = ft.AlertDialog(
             modal=True,
             title=ft.Text("No se puede iniciar"),
@@ -3001,38 +3105,102 @@ class MigrationApp:
                 ft.TextButton(content="Entendido", on_click=lambda _: self.page.pop_dialog())
             ],
         )
-        self.page.show_dialog(dialog)
-        self.page.update()
+        show_dialog = getattr(page, "show_dialog", None)
+        if callable(show_dialog):
+            show_dialog(dialog)
+        update = getattr(page, "update", None)
+        if callable(update):
+            update()
 
     def _log(self, message):
         message = str(message)
         normalized = message.lstrip().casefold()
+        tracer = getattr(self, "tracer", None)
         if (
             normalized.startswith(("aviso:", "error"))
             and "causa probable:" not in normalized
+            and tracer is not None
         ):
             status = "error" if normalized.startswith("error") else "aviso"
-            issue = self.tracer.record_issue(status, message)
+            issue = tracer.record_issue(status, message)
             message += "\nCausa probable: {} Acción sugerida: {}".format(
                 issue["causa_probable"], issue["accion_sugerida"],
             )
-        self.page.run_task(self._append_log, message)
+        page = getattr(self, "page", None)
+        lock = getattr(self, "_pending_log_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pending_log_lock = lock
+        with lock:
+            pending = getattr(self, "_pending_log_messages", None)
+            if pending is None:
+                pending = []
+                self._pending_log_messages = pending
+            pending.append(message)
+            log_control = getattr(self, "log_text", None)
+            if log_control is None:
+                log_control = getattr(self, "log_box", None)
+            schedule_flush = (
+                page is not None
+                and log_control is not None
+                and not getattr(self, "_log_flush_scheduled", False)
+            )
+            if schedule_flush:
+                self._log_flush_scheduled = True
+        if schedule_flush:
+            self._schedule_ui_task(self._append_log)
 
-    async def _append_log(self, message):
-        if not hasattr(self, "_pending_log_messages"):
-            self._pending_log_messages = []
-        self._pending_log_messages.append(str(message))
-        await asyncio.sleep(0.05)
-        pending_messages = self._pending_log_messages
-        self._pending_log_messages = []
-        if not pending_messages:
+    def _schedule_ui_task(self, handler, *args):
+        page = getattr(self, "page", None)
+        if page is None:
             return
-        lines = (self.log_text.value or "").splitlines()
+        loop = getattr(self, "_ui_loop", None)
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if loop is not None and current_loop is not loop:
+            if loop.is_closed():
+                raise RuntimeError("El bucle de interfaz ya está cerrado.")
+            loop.call_soon_threadsafe(page.run_task, handler, *args)
+            return
+        page.run_task(handler, *args)
+
+    async def _append_log(self, message=None):
+        lock = getattr(self, "_pending_log_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pending_log_lock = lock
+        if message is not None:
+            with lock:
+                pending = getattr(self, "_pending_log_messages", None)
+                if pending is None:
+                    pending = []
+                    self._pending_log_messages = pending
+                pending.append(str(message))
+        await asyncio.sleep(0.05)
+        log_control = getattr(self, "log_text", None)
+        if log_control is None:
+            log_control = getattr(self, "log_box", None)
+        if log_control is None or not hasattr(log_control, "value"):
+            with lock:
+                self._log_flush_scheduled = False
+            return
+        with lock:
+            pending_messages = getattr(self, "_pending_log_messages", [])
+            if not pending_messages:
+                self._log_flush_scheduled = False
+                return
+            self._pending_log_messages = []
+            self._log_flush_scheduled = False
+        lines = (log_control.value or "").splitlines()
         if lines == ["El registro de actividad y el resumen final aparecerán aquí."]:
             lines.clear()
         lines.extend(pending_messages)
-        self.log_text.value = "\n".join(lines[-250:])
-        self.page.update()
+        log_control.value = "\n".join(lines[-250:])
+        page = getattr(self, "page", None)
+        if page is not None:
+            page.update()
 
 
 def main(page: ft.Page):
