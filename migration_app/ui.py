@@ -35,7 +35,11 @@ from .engine import (
     valid_profile_path,
     validate_destination,
 )
-from .support_scripts import RESTORE_PS, inspect_transfer_materials
+from .support_scripts import (
+    RESTORE_PS,
+    delete_generated_package,
+    inspect_transfer_materials,
+)
 from .transactions import delete_all_transactions, latest_transaction, revert_transaction
 
 
@@ -1834,7 +1838,10 @@ class MigrationApp:
         process_cleanup_warnings = []
         try:
             self._log("Analizando el paquete antes de iniciar la copia…")
-            transfer_materials = inspect_transfer_materials(package)
+            transfer_materials = inspect_transfer_materials(
+                package,
+                progress_callback=self._log,
+            )
             self._restore_transfer_materials = transfer_materials
             if transfer_materials.get("documentos") or transfer_materials.get("importaciones_navegador"):
                 self._log(
@@ -2109,6 +2116,9 @@ class MigrationApp:
                     "No se abrieron los ajustes del navegador porque se seleccionó otro usuario; "
                     "hágalo desde la sesión de ese usuario."
                 )
+            if summary["avisos"] and summary["estado"] == "Completado":
+                summary["estado"] = "Completado con avisos"
+                summary["bloques"][0]["estado"] = "Completado con avisos"
         except Exception as exc:
             summary = self._fatal_summary(
                 str(package), str(target_profile), str(exc),
@@ -2154,6 +2164,58 @@ class MigrationApp:
                     self._log("No se pudo retirar el script temporal de restauración: " + str(exc))
         if process_cleanup_warnings:
             summary.setdefault("avisos", []).extend(process_cleanup_warnings)
+        if (
+            summary.get("operacion") == "restore"
+            and summary.get("estado") == "Completado"
+            and not summary.get("fallos")
+            and not summary.get("avisos")
+        ):
+            cleanup_errors = []
+            try:
+                transactions_removed = delete_all_transactions(target_profile)
+                self._log(
+                    "Transacciones de AppData eliminadas."
+                    if transactions_removed else
+                    "No había transacciones de AppData que eliminar."
+                )
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append("No se pudieron eliminar las transacciones: {}".format(exc))
+            try:
+                diagnostics_removed = self.tracer.delete_diagnostics()
+                self._log(
+                    "Diagnósticos de AppData eliminados."
+                    if diagnostics_removed else
+                    "No había diagnósticos de AppData que eliminar."
+                )
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append("No se pudieron eliminar los diagnósticos: {}".format(exc))
+            try:
+                package_removed = delete_generated_package(package)
+                if package_removed:
+                    self._log("Paquete de migración eliminado tras completar la restauración.")
+                elif package.exists():
+                    cleanup_errors.append(
+                        "No se eliminó el origen: no es una carpeta Migracion_* independiente "
+                        "y validada. Se conservó para no borrar el disco o recurso de origen."
+                    )
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append("No se pudo eliminar el paquete de migración: {}".format(exc))
+            if cleanup_errors:
+                summary["estado"] = "Completado con avisos"
+                summary["bloques"][0]["estado"] = "Completado con avisos"
+                summary["bloques"][0]["detalle"] += (
+                    " La restauración terminó, pero no se completó toda la limpieza."
+                )
+                summary["avisos"].extend(cleanup_errors)
+                summary["recomendacion_general"] = (
+                    "Revise los avisos de limpieza. Los archivos restaurados se conservaron; "
+                    "el origen solo se elimina cuando puede validarse como carpeta de paquete "
+                    "independiente."
+                )
+            else:
+                summary["bloques"][0]["detalle"] += (
+                    " Se eliminaron las transacciones, los diagnósticos y el paquete de migración."
+                )
         self._finish(summary)
 
     def _confirm_undo_from_summary(self, _event, profile):

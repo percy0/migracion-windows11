@@ -530,10 +530,73 @@ class RetrySummaryTests(unittest.TestCase):
         ))
         self.assertNotIn("contraseña-privada-de-prueba", json.dumps(summary))
 
+    def test_clean_restore_consumes_package_and_local_transaction_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target"
+            package = root / "Migracion_Origen"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").write_text("script", encoding="utf-8")
+            (scripts / "restauracion_config.json").write_text("{}", encoding="utf-8")
+            (package / "datos.txt").write_text("dato", encoding="utf-8")
+            transaction_id = "clean"
+            runtime = (
+                target / "AppData" / "Local" / "MigracionWindows11"
+                / "Transacciones" / transaction_id
+            )
+            runtime.mkdir(parents=True)
+            (runtime / "estado.json").write_text(
+                json.dumps({"archivos_copiados": 1}),
+                encoding="utf-8",
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._log = Mock()
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(
+                output_paths=lambda: {},
+                delete_diagnostics=Mock(return_value=True),
+            )
+
+            class FinishedProcess:
+                def poll(self):
+                    return 0
+
+                def wait(self):
+                    return 0
+
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=FinishedProcess()),
+                patch("migration_app.ui.current_profile", return_value=target),
+                patch(
+                    "migration_app.ui.inspect_transfer_materials",
+                    return_value={
+                        "documentos": [],
+                        "importaciones_navegador": [],
+                        "avisos": [],
+                    },
+                ),
+            ):
+                app._restore_worker(
+                    package, target, transaction_id=transaction_id,
+                )
+
+            summary = app._finish.call_args.args[0]
+            self.assertEqual(summary["estado"], "Completado")
+            self.assertFalse(package.exists())
+            self.assertFalse(runtime.parent.exists())
+            app.tracer.delete_diagnostics.assert_called_once_with()
+
     def test_restore_worker_hides_console_streams_progress_and_reports_file_failures(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             target = root / "target"
+            package = root / "Migracion_ConAvisos"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").write_text("script", encoding="utf-8")
+            (scripts / "restauracion_config.json").write_text("{}", encoding="utf-8")
             transaction_id = "streamed"
             runtime = (
                 target / "AppData" / "Local" / "MigracionWindows11"
@@ -574,8 +637,11 @@ class RetrySummaryTests(unittest.TestCase):
                 patch("migration_app.ui.current_profile", return_value=target),
             ):
                 app._restore_worker(
-                    root / "package", target, transaction_id=transaction_id,
+                    package, target, transaction_id=transaction_id,
                 )
+
+            self.assertTrue(package.exists())
+            self.assertTrue(runtime.parent.exists())
 
         process_kwargs = popen.call_args.kwargs
         process_args = popen.call_args.args[0]
