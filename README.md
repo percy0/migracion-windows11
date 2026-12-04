@@ -64,12 +64,20 @@ para seleccionar paquetes más profundos. Un paquete válido contiene
 ### Carpeta compartida en red
 
 Indica la ruta UNC de la carpeta compartida (`\\equipo\recurso`) y elige si
-vas a extraer o restaurar. Al extraer puedes crear automáticamente una carpeta
-única `Migracion_<Equipo>`; la interfaz muestra el destino sugerido y añade un
-sufijo si esa carpeta ya existe. Al restaurar, al seleccionar una compartición
-o pulsar Intro en la ruta, se buscan paquetes en la raíz y hasta dos niveles de
-subcarpetas; si hay varios, puedes elegir cuál restaurar. La aplicación comprueba
-que la ruta de destino sea accesible y escribible antes de iniciar la copia.
+vas a extraer o restaurar. **Para extraer, ejecuta la aplicación en el PC de
+origen**: se copia el perfil del equipo donde está abierta, no el del PC que
+aloja la carpeta compartida. Al extraer, la aplicación crea automáticamente
+dentro del recurso una carpeta única `Migracion_<Equipo>`; muestra el destino
+sugerido y añade un sufijo si esa carpeta ya existe. El recurso compartido debe
+existir y ser accesible desde ambos equipos; el equipo que ejecuta la extracción
+necesita permiso de escritura. Puede estar alojado en el PC de origen o en el de
+destino; la aplicación crea la carpeta del paquete en el PC que aloja el recurso,
+pero no configura la compartición de Windows. Después, ejecuta la aplicación en
+el PC de destino para restaurar el paquete. Al restaurar, al seleccionar una
+compartición o pulsar Intro en la ruta, se buscan paquetes en la raíz y hasta dos
+niveles de subcarpetas; si hay varios, puedes elegir cuál restaurar. La aplicación
+comprueba que la ruta de destino sea accesible y escribible antes de iniciar la
+copia.
 **Buscar en red** intenta listar equipos y carpetas compartidas visibles mediante
 Windows; el descubrimiento de red, el firewall o los permisos pueden impedir que
 aparezcan. También puedes escribir la ruta UNC directamente.

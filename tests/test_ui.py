@@ -246,7 +246,6 @@ class SuggestedDestinationTests(unittest.TestCase):
         app.action = "backup"
         app.network_path_field = SimpleNamespace(value=r"\\servidor\traspasos")
         app.network_path_note = SimpleNamespace(value="")
-        app.auto_exchange_folder = SimpleNamespace(value=True)
         app._unique_package_directory = Mock(return_value=destination)
         app._show_error = Mock()
         app._log = Mock()
@@ -261,6 +260,7 @@ class SuggestedDestinationTests(unittest.TestCase):
         ):
             app._start_backup()
 
+            app._unique_package_directory.assert_called_once_with(r"\\servidor\traspasos")
         validate.assert_called_once_with(str(destination))
         self.assertIn(str(destination), app.network_path_note.value)
         app.page.update.assert_called_once_with()
@@ -303,7 +303,6 @@ class NetworkPackageDetectionTests(unittest.TestCase):
         app.network_path_note = SimpleNamespace(value="")
         app.network_package_dropdown = SimpleNamespace(options=[], value=None)
         app.network_package_status = SimpleNamespace(value="")
-        app.auto_exchange_folder = SimpleNamespace(value=True)
         app._migration_folder_name = Mock(return_value="Migracion_PC")
         app.page = SimpleNamespace(update=Mock(), run_thread=Mock())
 
@@ -399,7 +398,6 @@ class DockingRestoreTests(unittest.TestCase):
         app.docking_destination_field = SimpleNamespace(label="", hint_text="")
         app.intermediate_output_section = SimpleNamespace(visible=True)
         app.intermediate_restore_section = SimpleNamespace(visible=True)
-        app.auto_exchange_folder = SimpleNamespace(visible=True)
         app.network_path_field = SimpleNamespace(label="")
         app.network_discovery_button = SimpleNamespace(visible=True)
         app.network_share_dropdown = SimpleNamespace(visible=True, options=[])
