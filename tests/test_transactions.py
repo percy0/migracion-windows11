@@ -4,9 +4,12 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from migration_app.transactions import (
     TRANSACTION_ROOT,
+    _replace_from_backup,
+    count_journal_entries,
     delete_all_transactions,
     latest_transaction,
     revert_transaction,
@@ -61,6 +64,27 @@ class RevertTransactionTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_journal_entry_count_does_not_decode_full_json_lines(self):
+        journal = self.transaction / "large-journal.jsonl"
+        lines = [
+            json.dumps({
+                "tipo": "directorio",
+                "ruta": 'un texto que contiene "tipo":"archivo"',
+            }),
+            json.dumps({
+                "tipo": "archivo",
+                "destino": "D:/Users/Alice/" + ("archivo" * 1000),
+            }),
+            json.dumps({"tipo": "archivo", "destino": "D:/Users/Alice/otro"}),
+        ]
+        journal.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        with patch(
+            "migration_app.transactions.json.loads",
+            side_effect=AssertionError("No debería decodificar objetos completos"),
+        ):
+            self.assertEqual(count_journal_entries(journal, "archivo"), 2)
+
     def test_reverts_replacements_and_new_files(self):
         result = revert_transaction(self.profile)
 
@@ -79,6 +103,34 @@ class RevertTransactionTests(unittest.TestCase):
         self.assertEqual(self.new_file.read_text(encoding="utf-8"), "user change")
         self.assertEqual(len(result["omitidos"]), 1)
         self.assertIsNotNone(latest_transaction(self.profile))
+
+    def test_blocked_file_does_not_stop_reverting_other_entries(self):
+        with patch(
+            "migration_app.transactions._replace_from_backup",
+            side_effect=PermissionError("archivo en uso"),
+        ):
+            result = revert_transaction(self.profile)
+
+        self.assertFalse(self.new_file.exists())
+        self.assertEqual(self.original.read_text(encoding="utf-8"), "restored copy")
+        self.assertEqual(result["eliminados"], 1)
+        self.assertEqual(result["restaurados"], 0)
+        self.assertTrue(any("archivo en uso" in error for error in result["errores"]))
+        self.assertIsNotNone(latest_transaction(self.profile))
+
+    def test_failed_replace_restores_read_only_mode_and_removes_temporary_file(self):
+        self.original.chmod(0o444)
+
+        with patch(
+            "migration_app.transactions.os.replace",
+            side_effect=PermissionError("archivo bloqueado"),
+        ):
+            with self.assertRaises(PermissionError):
+                _replace_from_backup(self.backup, self.original)
+
+        self.assertEqual(self.original.read_text(encoding="utf-8"), "restored copy")
+        self.assertFalse(self.original.stat().st_mode & 0o200)
+        self.assertFalse(list(self.target_directory.glob(".traspaso-undo-*")))
 
     def test_exposes_previous_transaction_after_undoing_latest(self):
         previous_id = uuid.uuid4().hex

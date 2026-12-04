@@ -34,6 +34,11 @@ class LiveProgressTests(unittest.TestCase):
     def test_worker_progress_is_dispatched_to_ui_event_loop_and_updates_controls(self):
         app = MigrationApp.__new__(MigrationApp)
         app.page = SimpleNamespace(run_task=Mock())
+        app._ui_loop = asyncio.new_event_loop()
+        app.running = True
+        app._pending_progress_updates = {}
+        app._pending_progress_lock = threading.Lock()
+        app._progress_flush_scheduled = False
         app.status_text = SimpleNamespace(value="")
         app.progress = SimpleNamespace(value=None)
         app.transfer_time_text = SimpleNamespace(value="", visible=True)
@@ -44,15 +49,25 @@ class LiveProgressTests(unittest.TestCase):
         app._elapsed_at_update = None
         app.page.update = Mock()
 
-        app._step_progress("Copiando bloque: Perfil…", 0.6)
+        def report_progress():
+            app._step_progress("Copiando bloque: Perfil…", 0.6)
+            app._step_progress("Copiando documentos…", 0.7)
+            app._transfer_progress(5, 20)
 
-        callback, message, value = app.page.run_task.call_args.args
-        self.assertEqual(callback, app._update_step_progress)
-        self.assertEqual((message, value), ("Copiando bloque: Perfil…", 0.6))
-        asyncio.run(app._update_step_progress(message, value))
-        self.assertEqual(app.status_text.value, message)
-        self.assertEqual(app.progress.value, 0.6)
-        app.page.update.assert_called_once_with()
+        worker = threading.Thread(target=report_progress)
+        try:
+            worker.start()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            app._ui_loop.run_until_complete(asyncio.sleep(0))
+
+            self.assertEqual(app.status_text.value, "Copiando documentos…")
+            self.assertEqual(app.progress.value, 0.7)
+            self.assertEqual(app._elapsed_at_update, 5)
+            app.page.update.assert_called_once_with()
+            app.page.run_task.assert_not_called()
+        finally:
+            app._ui_loop.close()
 
     def test_timer_shows_global_elapsed_total_and_remaining_estimate(self):
         app = MigrationApp.__new__(MigrationApp)
@@ -128,7 +143,6 @@ class StartupElevationTests(unittest.TestCase):
 
         relaunch.assert_called_once_with()
         flet_run.assert_not_called()
-
     def test_failed_or_cancelled_elevation_starts_flet_without_retry(self):
         tracer = _mock_step_tracer()
         with (
@@ -157,6 +171,95 @@ class StartupElevationTests(unittest.TestCase):
         is_admin.assert_not_called()
         relaunch.assert_not_called()
         flet_run.assert_called_once()
+
+
+class SuggestedDestinationTests(unittest.TestCase):
+    def test_intermediate_suggestion_is_rendered_before_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary) / "Migracion_Anterior"
+            existing.mkdir()
+            suggested = Path(temporary) / "Migracion_Nueva"
+            app = MigrationApp.__new__(MigrationApp)
+            app.tracer = _mock_step_tracer()
+            app.page = SimpleNamespace(update=Mock())
+            app.method = "intermediate"
+            app.intermediate_drive_dropdown = SimpleNamespace(value=temporary)
+            app.intermediate_destination_field = SimpleNamespace(value=str(existing))
+            app._intermediate_default_destination = str(existing)
+            app._unique_package_directory = Mock(return_value=suggested)
+            app._show_error = Mock()
+            app._log = Mock()
+
+            with (
+                patch("migration_app.ui.current_profile", return_value=temporary),
+                patch("migration_app.ui.current_user_name", return_value="Usuario"),
+                patch(
+                    "migration_app.ui.validate_destination",
+                    side_effect=OSError("validación de prueba"),
+                ),
+            ):
+                app._start_backup()
+
+        self.assertEqual(app.intermediate_destination_field.value, str(suggested))
+        app.page.update.assert_called_once_with()
+        app._show_error.assert_called_once()
+
+    def test_existing_docking_suggestion_is_replaced_before_destination_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary) / "Migracion_Alice"
+            existing.mkdir()
+            suggested = Path(temporary) / "Migracion_Alice_2"
+            profile = Path(temporary) / "Users" / "Alice"
+            app = MigrationApp.__new__(MigrationApp)
+            app.tracer = _mock_step_tracer()
+            app.page = SimpleNamespace(update=Mock())
+            app.method = "docking"
+            app.docking_destination_field = SimpleNamespace(value=str(existing))
+            app._docking_default_destination = str(existing)
+            app.drive_dropdown = SimpleNamespace(value="D:\\")
+            app.profile_dropdown = SimpleNamespace(value="Alice")
+            app._unique_docking_destination = Mock(return_value=suggested)
+            app._update_docking_destination_note = Mock()
+            app._log = Mock()
+            app._show_error = Mock()
+
+            with (
+                patch("migration_app.ui.valid_profile_path", return_value=profile),
+                patch("migration_app.ui.is_admin", return_value=True),
+                patch(
+                    "migration_app.ui.validate_destination",
+                    side_effect=OSError("validación de prueba"),
+                ) as validate,
+            ):
+                app._start_backup()
+
+        validate.assert_called_once_with(str(suggested))
+        self.assertEqual(app.docking_destination_field.value, str(suggested))
+        app.page.update.assert_called_once_with()
+
+
+class NetworkDiscoveryDispatchTests(unittest.TestCase):
+    def test_network_worker_dispatches_completion_on_ui_loop(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app._ui_loop = asyncio.new_event_loop()
+        app.page = SimpleNamespace(run_task=Mock())
+        result = SimpleNamespace(returncode=1, stderr="sin red", stdout="")
+
+        try:
+            with patch("migration_app.ui.subprocess.run", return_value=result):
+                worker = threading.Thread(target=app._discover_network_worker)
+                worker.start()
+                worker.join(timeout=5)
+
+            self.assertFalse(worker.is_alive())
+            app.page.run_task.assert_not_called()
+            app._ui_loop.run_until_complete(asyncio.sleep(0))
+            callback, shares, errors = app.page.run_task.call_args.args
+            self.assertEqual(callback, app._complete_network_discovery)
+            self.assertEqual(shares, [])
+            self.assertIn("sin red", errors[0])
+        finally:
+            app._ui_loop.close()
 
 
 class DockingRestoreTests(unittest.TestCase):
@@ -530,7 +633,61 @@ class RetrySummaryTests(unittest.TestCase):
         ))
         self.assertNotIn("contraseña-privada-de-prueba", json.dumps(summary))
 
-    def test_clean_restore_consumes_package_and_local_transaction_data(self):
+    def test_restore_worker_joins_output_reader_with_timeout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "target"
+            target.mkdir()
+            app = MigrationApp.__new__(MigrationApp)
+            app.cancel_event = threading.Event()
+            app._log = Mock()
+            app._finish = Mock()
+            app.tracer = SimpleNamespace(
+                output_paths=lambda: {},
+                delete_diagnostics=Mock(return_value=False),
+            )
+            process = SimpleNamespace(
+                stdout=io.StringIO(""),
+                poll=lambda: 0,
+                wait=lambda: 0,
+            )
+
+            class FinishedQueue:
+                def get(self, timeout=None):
+                    return None
+
+            class FinishedReader:
+                def __init__(self):
+                    self.join_timeout = None
+
+                def start(self):
+                    pass
+
+                def join(self, timeout=None):
+                    self.join_timeout = timeout
+
+                def is_alive(self):
+                    return False
+
+            reader = FinishedReader()
+            with (
+                patch("migration_app.ui.subprocess.Popen", return_value=process),
+                patch("migration_app.ui.current_profile", return_value=target),
+                patch(
+                    "migration_app.ui.inspect_transfer_materials",
+                    return_value={
+                        "documentos": [],
+                        "importaciones_navegador": [],
+                        "avisos": [],
+                    },
+                ),
+                patch("migration_app.ui.queue.Queue", return_value=FinishedQueue()),
+                patch("migration_app.ui.threading.Thread", return_value=reader),
+            ):
+                app._restore_worker(Path(temporary) / "package", target)
+
+        self.assertEqual(reader.join_timeout, 5)
+
+    def test_clean_restore_preserves_package_and_cleans_local_transaction_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             target = root / "target"
@@ -584,7 +741,9 @@ class RetrySummaryTests(unittest.TestCase):
 
             summary = app._finish.call_args.args[0]
             self.assertEqual(summary["estado"], "Completado")
-            self.assertFalse(package.exists())
+            self.assertTrue(package.exists())
+            self.assertTrue((package / "datos.txt").is_file())
+            self.assertIn("paquete de migración se conservó", summary["bloques"][0]["detalle"])
             self.assertFalse(runtime.parent.exists())
             app.tracer.delete_diagnostics.assert_called_once_with()
 
@@ -795,7 +954,7 @@ class ExitConfirmationTests(unittest.TestCase):
 
 
 class CleanupPromptTests(unittest.TestCase):
-    def test_restore_summary_offers_delete_or_keep_actions(self):
+    def test_restore_summary_does_not_prompt_after_automatic_cleanup(self):
         app = MigrationApp.__new__(MigrationApp)
         app._restore_transfer_materials = {
             "documentos": [],
@@ -819,8 +978,39 @@ class CleanupPromptTests(unittest.TestCase):
 
         dialog = app.page.show_dialog.call_args.args[0]
         action_labels = [action.content for action in dialog.actions]
-        self.assertIn("No, conservar datos", action_labels)
-        self.assertIn("Sí, eliminar datos", action_labels)
+        self.assertEqual(action_labels, ["Cerrar"])
+
+
+class UiLifecycleGuardTests(unittest.TestCase):
+    def test_finish_and_error_paths_work_before_controls_are_attached(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.tracer = _mock_step_tracer()
+        app._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
+
+        asyncio.run(app._finish_on_ui({
+            "estado": "Completado",
+            "fallos": [],
+            "avisos": [],
+            "bloques": [],
+        }))
+        app._show_error("Falta un dato obligatorio.")
+
+        self.assertFalse(app.running)
+        self.assertTrue(app._pending_log_messages)
+
+    def test_activity_log_supports_log_box_alias(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.log_box = SimpleNamespace(value="")
+        app.page = SimpleNamespace(update=Mock())
+
+        asyncio.run(app._append_log("actividad"))
+
+        self.assertEqual(app.log_box.value, "actividad")
+        app.page.update.assert_called_once_with()
 
 
 class ActivityLogTests(unittest.TestCase):
@@ -857,3 +1047,19 @@ class ActivityLogTests(unittest.TestCase):
 
         self.assertEqual(app.log_text.value, "Primera\nSegunda\nTercera")
         app.page.update.assert_called_once()
+
+    def test_log_schedules_one_ui_flush_for_a_burst(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.log_text = SimpleNamespace(value="")
+        app.page = SimpleNamespace(run_task=Mock(), update=Mock())
+        app.tracer = None
+
+        app._log("Primera")
+        app._log("Segunda")
+        app._log("Tercera")
+
+        app.page.run_task.assert_called_once_with(app._append_log)
+        asyncio.run(app._append_log())
+
+        self.assertEqual(app.log_text.value, "Primera\nSegunda\nTercera")
+        app.page.update.assert_called_once_with()

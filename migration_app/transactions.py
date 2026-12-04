@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -11,6 +12,19 @@ from pathlib import Path
 
 
 TRANSACTION_ROOT = Path("AppData") / "Local" / "MigracionWindows11" / "Transacciones"
+
+
+def count_journal_entries(journal_path, entry_type):
+    """Cuenta entradas de un tipo sin decodificar cada línea JSON completa."""
+    expected_type = json.dumps(entry_type, ensure_ascii=True)
+    pattern = re.compile(
+        r'(?<!\\)"tipo"\s*:\s*{}\s*(?=,|}})'.format(re.escape(expected_type))
+    )
+    with Path(journal_path).open("r", encoding="utf-8-sig") as journal:
+        return sum(
+            1 for line in journal
+            if pattern.search(line)
+        )
 
 
 def latest_transaction(profile):
@@ -135,13 +149,54 @@ def _replace_from_backup(backup, target):
         dir=target.parent, prefix=".traspaso-undo-", delete=False
     ) as temporary:
         temporary_path = Path(temporary.name)
+    original_mode = None
+    operation_error = None
     try:
         shutil.copy2(backup, temporary_path)
         if target.exists():
-            target.chmod(target.stat().st_mode | 0o200)
+            original_mode = target.stat().st_mode
+            if not original_mode & stat.S_IWUSR:
+                target.chmod(original_mode | stat.S_IWUSR)
         os.replace(temporary_path, target)
+    except OSError as exc:
+        operation_error = exc
+        if original_mode is not None and target.exists():
+            try:
+                target.chmod(original_mode)
+            except OSError as restore_error:
+                raise OSError(
+                    "{}; no se pudieron restaurar los atributos originales: {}"
+                    .format(exc, restore_error)
+                ) from exc
+        raise
     finally:
-        temporary_path.unlink(missing_ok=True)
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError as cleanup_error:
+            if operation_error is not None:
+                raise OSError(
+                    "{}; tampoco se pudo limpiar el temporal {}: {}"
+                    .format(operation_error, temporary_path, cleanup_error)
+                ) from operation_error
+            raise
+
+
+def _remove_restored_file(target):
+    original_mode = target.stat().st_mode
+    try:
+        if not original_mode & stat.S_IWUSR:
+            target.chmod(original_mode | stat.S_IWUSR)
+        target.unlink()
+    except OSError as exc:
+        if target.exists() and not original_mode & stat.S_IWUSR:
+            try:
+                target.chmod(original_mode)
+            except OSError as restore_error:
+                raise OSError(
+                    "{}; no se pudieron restaurar los atributos originales: {}"
+                    .format(exc, restore_error)
+                ) from exc
+        raise
 
 
 def revert_transaction(profile):
@@ -250,8 +305,7 @@ def revert_transaction(profile):
                 _replace_from_backup(backup, target)
                 restored += 1
             else:
-                target.chmod(target.stat().st_mode | 0o200)
-                target.unlink()
+                _remove_restored_file(target)
                 removed += 1
         except OSError as exc:
             errors.append("No se pudo deshacer {}: {}".format(target, exc))

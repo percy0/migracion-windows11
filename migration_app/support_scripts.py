@@ -9,6 +9,9 @@ from pathlib import Path
 
 
 CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
+PROGRAMS_DIRECTORY_NAME = "02_Programas_No_Microsoft"
+PROGRAM_INVENTORY_NAME = "inventario.json"
+WINGET_INSTALLER_NAME = "instalar_winget_sugerido.ps1"
 FIREFOX_PROFILE_FILES = frozenset({
     "places.sqlite", "favicons.sqlite", "formhistory.sqlite", "prefs.js",
 })
@@ -97,6 +100,18 @@ def inspect_transfer_materials(package_root, progress_callback=None):
                 )
             )
 
+    def is_reparse_point(path):
+        try:
+            details = os.lstat(path)
+        except FileNotFoundError:
+            return True
+        except OSError as error:
+            on_walk_error(error)
+            return True
+        return stat.S_ISLNK(details.st_mode) or bool(
+            getattr(details, "st_file_attributes", 0) & 0x400
+        )
+
     for directory_count, (current, directories, filenames) in enumerate(
         os.walk(root, onerror=on_walk_error), 1,
     ):
@@ -109,7 +124,7 @@ def inspect_transfer_materials(package_root, progress_callback=None):
         kept_directories = []
         for name in directories:
             path = current_path / name
-            if path.is_symlink():
+            if is_reparse_point(path):
                 continue
             if name.casefold() in TRANSFER_SCAN_EXCLUDED_DIRECTORIES:
                 continue
@@ -126,7 +141,7 @@ def inspect_transfer_materials(package_root, progress_callback=None):
             if len(str(path)) > TRANSFER_SCAN_PATH_LIMIT:
                 skipped_long += 1
                 continue
-            if path.is_symlink() or not path.is_file():
+            if is_reparse_point(path) or not path.is_file():
                 continue
             relative = path.relative_to(root)
             if path.name.casefold() in TRANSFER_REPORT_FILENAMES:
@@ -1220,10 +1235,15 @@ foreach ($reg in $config.registros_outlook) {
     $importPath = $path
     $normalizedPath = $null
     try {
-      $sourceProfileRoots = @(
-        "C:\Users\$($config.usuario_origen)",
-        "C:\Usuarios\$($config.usuario_origen)"
-      )
+      $sourceProfileRoots = @()
+      if ($config.perfil_origen) {
+        $sourceProfileRoots += [string]$config.perfil_origen
+      }
+      if ($config.usuario_origen) {
+        $sourceProfileRoots += "C:\Users\$($config.usuario_origen)"
+        $sourceProfileRoots += "C:\Usuarios\$($config.usuario_origen)"
+      }
+      $sourceProfileRoots = @($sourceProfileRoots | Select-Object -Unique)
       $needsProfileNormalization = $config.usuario_origen -and
         -not ($sourceProfileRoots | Where-Object { $_ -ieq $TargetProfile })
       $needsRegistryRedirect = $targetRegistryRoot -ne 'HKEY_CURRENT_USER'
@@ -1470,16 +1490,17 @@ Read-Host 'Pulse Intro para cerrar'
 
 
 def _clean_app_name(raw_name):
-    cleaned = re.sub(r"\s*\([^)]*\)\s*", " ", str(raw_name or ""))
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw_name or ""))
+    cleaned = re.sub(r"\s*\([^)]*\)\s*", " ", cleaned)
     cleaned = re.sub(r"\s+v?\d+(?:\.\d+){1,4}.*$", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -")
     return cleaned
 
 
 def _write_winget_helper(destination, report):
-    programs_dir = destination / "02_Programas_No_Microsoft"
+    programs_dir = destination / PROGRAMS_DIRECTORY_NAME
     programs_dir.mkdir(parents=True, exist_ok=True)
-    helper_path = programs_dir / "instalar_winget_sugerido.ps1"
+    helper_path = programs_dir / WINGET_INSTALLER_NAME
 
     seen = set()
     entries = []
@@ -1493,7 +1514,9 @@ def _write_winget_helper(destination, report):
         entries.append((clean, str(item.get("nombre", "")).strip()))
 
     lines = [
-        "# Script orientativo generado automáticamente desde inventario.json",
+        "# Script orientativo generado automáticamente desde {}".format(
+            PROGRAM_INVENTORY_NAME,
+        ),
         "# Revisa cada línea antes de ejecutar: algunos programas requieren instalador propio o licencia.",
         "$ErrorActionPreference = 'Continue'",
         "if (-not (Get-Command winget.exe -ErrorAction SilentlyContinue)) {",
@@ -1503,7 +1526,10 @@ def _write_winget_helper(destination, report):
     ]
     for clean, original in entries:
         escaped = clean.replace("'", "''")
-        lines.append(f"# Original: {original}")
+        original_comment = " ".join(
+            re.sub(r"[\x00-\x1f\x7f]+", " ", original).split()
+        )
+        lines.append("# Original: " + original_comment)
         lines.append(
             f"winget.exe install --name '{escaped}' --silent "
             "--accept-package-agreements --accept-source-agreements"
@@ -1511,7 +1537,7 @@ def _write_winget_helper(destination, report):
     helper_path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
 
 
-def create_support_scripts(destination, report, profile_name):
+def create_support_scripts(destination, report, profile_name, source_profile_path=None):
     scripts_dir = destination / "06_Scripts_Windows11"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     _write_winget_helper(destination, report)
@@ -1647,12 +1673,19 @@ def create_support_scripts(destination, report, profile_name):
                 }
     config = {
         "usuario_origen": profile_name,
+        "perfil_origen": (
+            str(source_profile_path) if source_profile_path is not None else ""
+        ),
         "carpetas_raiz": root_folders,
         "archivos_raiz": root_files,
         "programas_no_microsoft": {
-            "directorio": "02_Programas_No_Microsoft",
-            "inventario": "02_Programas_No_Microsoft\\inventario.json",
-            "script_winget": "02_Programas_No_Microsoft\\instalar_winget_sugerido.ps1",
+            "directorio": PROGRAMS_DIRECTORY_NAME,
+            "inventario": "{}\\{}".format(
+                PROGRAMS_DIRECTORY_NAME, PROGRAM_INVENTORY_NAME,
+            ),
+            "script_winget": "{}\\{}".format(
+                PROGRAMS_DIRECTORY_NAME, WINGET_INSTALLER_NAME,
+            ),
         },
         "carpetas_usuario": folders,
         "carpetas_perfil_extra": profile_extras,

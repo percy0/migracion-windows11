@@ -31,6 +31,8 @@ from .support_scripts import (
     CHROMIUM_PROFILE_FILES,
     FIREFOX_CACHE_DIRECTORIES,
     FIREFOX_PROFILE_FILES,
+    PROGRAMS_DIRECTORY_NAME,
+    PROGRAM_INVENTORY_NAME,
     create_support_scripts,
 )
 
@@ -68,6 +70,13 @@ PROGRAM_EXCLUDES = {
     "windows sidebar", "windows portable devices", "windows multimedia platform",
     "windows security", "dotnet", "msbuild", "reference assemblies",
 }
+PROGRAM_COPY_EXCLUDED_DIRS = frozenset({
+    ".git", ".hg", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".venv", "__pycache__", "bower_components", "cache", "caches",
+    "code cache", "crash reports", "crashpad", "env", "envs",
+    "gpucache", "log", "logs", "node_modules", "shadercache", "temp",
+    "tmp", "venv", "virtualenv",
+})
 COPY_BLOCKS = (
     ("root", "Carpetas de la raíz del disco"),
     ("programs", "Programas no Microsoft"),
@@ -149,7 +158,7 @@ class StepTracer:
         self._lock = threading.RLock()
         self._local = threading.local()
         self._issues = []
-        self._issue_keys = set()
+        self._issue_keys = {}
         self._last_diagnostic_counts = None
         self._output_errors = []
         self._closed = False
@@ -283,10 +292,7 @@ class StepTracer:
         if code is None and match:
             code = int(match.group(1))
 
-        if "cancel" in text:
-            cause = "La operación se detuvo porque se solicitó su cancelación."
-            action = "Si faltan datos, vuelve a iniciar el bloque correspondiente."
-        elif code == 5 or isinstance(error, PermissionError) or any(
+        if code == 5 or isinstance(error, PermissionError) or any(
             marker in text for marker in ("access is denied", "acceso denegado")
         ):
             cause = "Acceso denegado: la cuenta actual no puede leer o modificar la ruta."
@@ -325,6 +331,12 @@ class StepTracer:
             else:
                 cause = "Otro proceso mantiene el archivo abierto o bloqueado."
                 action = "Cierra la aplicación que usa el archivo y vuelve a ejecutar ese paso."
+        elif code == 2 or isinstance(error, FileNotFoundError):
+            cause = "El archivo o directorio ya no existe o no estaba disponible al recorrerlo."
+            action = "Confirma que el origen sigue conectado; si fue un archivo temporal, puede omitirse."
+        elif "cancel" in text:
+            cause = "La operación se detuvo porque se solicitó su cancelación."
+            action = "Si faltan datos, vuelve a iniciar el bloque correspondiente."
         elif any(
             marker in text for marker in (
                 "unable to find", "could not find", "cannot find",
@@ -406,9 +418,6 @@ class StepTracer:
             else:
                 cause = "El comando terminó con un código de salida distinto de cero."
                 action = "Revisa la salida del comando y los permisos/ruta; corrige la causa y reintenta el paso."
-        elif code == 2 or isinstance(error, FileNotFoundError):
-            cause = "El archivo o directorio ya no existe o no estaba disponible al recorrerlo."
-            action = "Confirma que el origen sigue conectado; si fue un archivo temporal, puede omitirse."
         else:
             cause = "No se pudo identificar una causa específica automáticamente."
             action = "Revisa el error original, la ruta, los permisos y el espacio disponible."
@@ -437,9 +446,9 @@ class StepTracer:
             )
         )
         with self._lock:
-            for issue in self._issues:
-                if issue["_key"] == key:
-                    return issue
+            issue = self._issue_keys.get(key)
+            if issue is not None:
+                return issue
             issue = {
                 "_key": key,
                 "estado": status,
@@ -450,6 +459,7 @@ class StepTracer:
                 **diagnosis,
             }
             self._issues.append(issue)
+            self._issue_keys[key] = issue
             self.record(
                 step, status, operation, path,
                 detail=original_message if status == "aviso" else message,
@@ -1062,22 +1072,36 @@ def open_browser_password_manager(log):
 def detect_volumes():
     """Unidades accesibles, priorizando discos con un perfil de Windows."""
     drives = []
-    kernel32 = ctypes.windll.kernel32
-    kernel32.GetLogicalDrives.restype = ctypes.c_uint
-    bitmask = kernel32.GetLogicalDrives()
-    get_drive_type = kernel32.GetDriveTypeW
-    get_drive_type.argtypes = [ctypes.c_wchar_p]
-    get_drive_type.restype = ctypes.c_uint
-    system_drive = os.environ.get("SystemDrive", "").upper()
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetLogicalDrives.restype = ctypes.c_uint
+        bitmask = kernel32.GetLogicalDrives()
+        get_drive_type = kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [ctypes.c_wchar_p]
+        get_drive_type.restype = ctypes.c_uint
+    except (AttributeError, OSError):
+        return []
+    system_drive = os.path.normcase(os.environ.get("SystemDrive", "").rstrip("\\/"))
     for index in range(26):
         if not (bitmask & (1 << index)):
             continue
         letter = chr(ord("A") + index)
         root = letter + ":\\"
-        drive_type = get_drive_type(root)
-        if drive_type in (2, 3) and root.rstrip("\\").upper() != system_drive:
-            if os.path.isdir(root):
-                drives.append((not has_windows_profile(root), root))
+        try:
+            drive_type = get_drive_type(root)
+            if (
+                drive_type not in (2, 3, 4)
+                or os.path.normcase(root.rstrip("\\/")) == system_drive
+                or not os.path.isdir(root)
+            ):
+                continue
+        except OSError:
+            continue
+        try:
+            has_profile = has_windows_profile(root)
+        except OSError:
+            has_profile = False
+        drives.append((not has_profile, root))
     drives.sort(key=lambda drive: (drive[0], drive[1].casefold()))
     return [root for _, root in drives]
 
@@ -1141,6 +1165,8 @@ def relaunch_as_admin():
 
 
 def format_bytes(num_bytes):
+    if num_bytes is None:
+        return "no disponible"
     value = float(max(0, int(num_bytes)))
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if value < 1024 or unit == "TB":
@@ -1149,12 +1175,19 @@ def format_bytes(num_bytes):
 
 
 def get_free_space_bytes(target_path):
-    """Devuelve bytes libres en el volumen que aloja target_path."""
-    probe = Path(target_path)
-    while not probe.exists() and probe.parent != probe:
-        probe = probe.parent
-    usage = shutil.disk_usage(str(probe))
-    return usage.free
+    """Devuelve bytes libres o None si el volumen no se puede consultar."""
+    try:
+        probe = Path(target_path)
+        while True:
+            if probe.exists():
+                break
+            parent = probe.parent
+            if parent == probe:
+                return None
+            probe = parent
+        return shutil.disk_usage(str(probe)).free
+    except (OSError, ValueError):
+        return None
 
 
 @contextmanager
@@ -1298,8 +1331,13 @@ class MigrationEngine:
 
     def check_capacity_fits(self, required_bytes):
         """Comprueba si required_bytes + margen caben en el disco de destino."""
-        needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
+        needed = (
+            int(required_bytes) + MIN_FREE_MARGIN_BYTES
+            if required_bytes is not None else None
+        )
         free_bytes = get_free_space_bytes(self.destination)
+        if free_bytes is None or needed is None:
+            return True, free_bytes, needed
         return free_bytes >= needed, free_bytes, needed
 
     def execute(self):
@@ -1312,11 +1350,16 @@ class MigrationEngine:
         try:
             summary = self._execute_inner()
         except Exception as exc:
+            exception_text = str(exc).strip().casefold()
             existing_error = any(
                 issue["estado"] == "error"
+                and bool(exception_text)
+                and bool(str(issue["error_original"]).strip())
                 and (
-                    str(exc).casefold() in issue["error_original"].casefold()
-                    or issue["error_original"].casefold() in str(exc).casefold()
+                    exception_text
+                    in str(issue["error_original"]).strip().casefold()
+                    or str(issue["error_original"]).strip().casefold()
+                    in exception_text
                 )
                 for issue in self.tracer.issues()
             )
@@ -1493,11 +1536,16 @@ class MigrationEngine:
             try:
                 total_bytes = self._estimate_copy_bytes()
             except OSError as exc:
-                total_bytes = 0
+                total_bytes = None
                 self._record_preparation_warning(self.source_root, exc)
                 self.log("AVISO: no se pudo medir el tamaño de los datos: " + str(exc))
 
         fits, free_bytes, needed_bytes = self.check_capacity_fits(total_bytes)
+        if free_bytes is None:
+            self.log(
+                "AVISO: no se pudo consultar el espacio libre del destino; "
+                "se comprobó el acceso de escritura, pero no se pudo validar la capacidad."
+            )
         self.log(
             "Tamaño estimado: {} | Necesario (con margen): {} | Libre en destino: {}.".format(
                 format_bytes(total_bytes),
@@ -1643,7 +1691,7 @@ class MigrationEngine:
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
                       excluded_paths=(), report_missing=False,
                       top_level_files_only=False):
-            path = Path(_windows_long_path(path))
+            path = Path(_windows_long_path(path, force=True))
             excluded_names = {name.casefold() for name in excluded_dirs}
             allowed_names = (
                 {name.casefold() for name in file_names} if file_names is not None else None
@@ -1752,12 +1800,14 @@ class MigrationEngine:
                         scan_is_dir(folder, include_missing=True)
                         and not is_locked_system_file(folder)
                         and lower not in PROGRAM_EXCLUDES
+                        and lower not in PROGRAM_COPY_EXCLUDED_DIRS
                         and not lower.startswith("windows ")
                         and not lower.startswith("microsoft ")
                         and not lower.startswith("migracion_")
                     ):
                         total += tree_size(
                             folder,
+                            excluded_dirs=PROGRAM_COPY_EXCLUDED_DIRS,
                             excluded_paths=(self.destination,),
                             report_missing=True,
                         )
@@ -1925,8 +1975,8 @@ class MigrationEngine:
         progress_total = len(COPY_BLOCKS) + 1
         with self.tracer.step(
             "Generación del inventario de programas",
-            operation="inventario.json",
-            path=self.destination / "02_Programas_No_Microsoft" / "inventario.json",
+            operation=PROGRAM_INVENTORY_NAME,
+            path=self.destination / PROGRAMS_DIRECTORY_NAME / PROGRAM_INVENTORY_NAME,
         ):
             self._write_program_inventory(report)
         actions = {
@@ -1971,7 +2021,12 @@ class MigrationEngine:
         self._notify_status("Generando scripts de restauración…")
         scripts_result = self._run_block(
             "Scripts de restauración",
-            lambda: create_support_scripts(self.destination, report, self.profile_name),
+            lambda: create_support_scripts(
+                self.destination,
+                report,
+                self.profile_name,
+                source_profile_path=_strip_windows_long_path(self.profile_path),
+            ),
             detail="Scripts .bat, .ps1 y configuración creados en 06_Scripts_Windows11.",
             key="scripts",
         )
@@ -1999,9 +2054,9 @@ class MigrationEngine:
         })
 
     def _write_program_inventory(self, report):
-        inventory_dir = self.destination / "02_Programas_No_Microsoft"
+        inventory_dir = self.destination / PROGRAMS_DIRECTORY_NAME
         inventory_dir.mkdir(parents=True, exist_ok=True)
-        (inventory_dir / "inventario.json").write_text(
+        (inventory_dir / PROGRAM_INVENTORY_NAME).write_text(
             json.dumps(report.get("programas_no_microsoft", []), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -2302,7 +2357,9 @@ class MigrationEngine:
             self.log("Omitido archivo del sistema o hive del Registro: " + str(source))
             return
         try:
-            source_is_dir = stat.S_ISDIR(os.stat(_windows_long_path(source)).st_mode)
+            source_is_dir = stat.S_ISDIR(
+                os.stat(_windows_long_path(source, force=True)).st_mode
+            )
         except (FileNotFoundError, NotADirectoryError):
             self.log("Omitido (no existe): " + str(source))
             return
@@ -2318,34 +2375,38 @@ class MigrationEngine:
         if not source_is_dir:
             self.log("Omitido (no existe): " + str(source))
             return
-        Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
+        Path(_windows_long_path(target, force=True)).mkdir(parents=True, exist_ok=True)
         command = [
-            "robocopy.exe", _windows_long_path(source), _windows_long_path(target),
+            "robocopy.exe",
+            _windows_long_path(source, force=True),
+            _windows_long_path(target, force=True),
             "/E", "/ZB", "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
         command.extend(["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS))
         command.extend([
             "/XD",
-            _windows_long_path(self.source_root / "Windows" / "System32" / "config"),
+            _windows_long_path(
+                self.source_root / "Windows" / "System32" / "config",
+                force=True,
+            ),
         ])
         try:
-            source_resolved = Path(_windows_long_path(source)).resolve()
-            target_resolved = Path(_windows_long_path(target)).resolve()
-            source_key = _path_key(source_resolved)
-            target_key = _path_key(target_resolved)
+            source_key = _path_key(source)
+            target_key = _path_key(target)
             if os.path.commonpath([source_key, target_key]) == source_key:
                 if target_key == source_key:
                     self.log("Omitido para evitar copiar una carpeta sobre sí misma: " + str(source))
                     return
                 exclude_dirs = list(exclude_dirs or []) + [
-                    Path(_windows_long_path(self.destination)).resolve()
+                    Path(_windows_long_path(self.destination, force=True))
                 ]
         except (OSError, ValueError):
             pass
         if exclude_dirs:
             command.extend(["/XD"] + [
-                _windows_long_path(path) if Path(path).is_absolute() else os.fspath(path)
+                _windows_long_path(path, force=True)
+                if Path(path).is_absolute() else os.fspath(path)
                 for path in exclude_dirs
             ])
         if files:
@@ -2359,6 +2420,9 @@ class MigrationEngine:
         )
         process = None
         reader = None
+        reader_started = False
+        reader_joined = False
+        reader_timeout_reported = False
         cancelled = False
         try:
             process = subprocess.Popen(
@@ -2379,6 +2443,7 @@ class MigrationEngine:
 
             reader = threading.Thread(target=read_output, daemon=True)
             reader.start()
+            reader_started = True
             last_report = time.monotonic()
             while process.poll() is None:
                 if (
@@ -2404,13 +2469,19 @@ class MigrationEngine:
                     self.log("  Robocopy sigue trabajando…")
                     last_report = time.monotonic()
                 self._report_progress()
-            reader.join()
+            reader.join(timeout=5)
+            reader_joined = True
+            if reader.is_alive():
+                reader_timeout_reported = True
+                reader_errors.append(
+                    TimeoutError("El lector de salida de Robocopy superó los 5 segundos.")
+                )
             while not output_lines.empty():
                 line = output_lines.get()
                 if line.strip():
                     self.log("  " + line.strip())
             code = process.wait()
-            if process.stdout is not None:
+            if process.stdout is not None and not reader.is_alive():
                 process.stdout.close()
             if reader_errors:
                 self._record_warning_summary(
@@ -2514,11 +2585,25 @@ class MigrationEngine:
                         operation="robocopy.exe",
                         error=cleanup_error,
                     )
-                if reader is not None:
-                    reader.join()
+                if reader is not None and reader_started and not reader_joined:
+                    reader.join(timeout=5)
+                    reader_joined = True
+                if (
+                    reader is not None
+                    and reader.is_alive()
+                    and not reader_timeout_reported
+                ):
+                    self.tracer.record_issue(
+                        "aviso",
+                        "El lector de salida de Robocopy no terminó en 5 segundos.",
+                        step="Cierre de Robocopy",
+                        path=source,
+                        operation="robocopy.exe",
+                    )
                 if (
                     process.stdout is not None
                     and not process.stdout.closed
+                    and (reader is None or not reader.is_alive())
                 ):
                     try:
                         process.stdout.close()
@@ -2580,8 +2665,13 @@ class MigrationEngine:
                 self._record_preparation_warning(item, exc)
 
     def _copy_programs(self):
-        inventory_dir = self.destination / "02_Programas_No_Microsoft"
+        inventory_dir = self.destination / PROGRAMS_DIRECTORY_NAME
         Path(_windows_long_path(inventory_dir)).mkdir(parents=True, exist_ok=True)
+        excluded_program_dirs = sorted(PROGRAM_COPY_EXCLUDED_DIRS)
+        self.log(
+            "En las carpetas de programas se omiten cachés, logs, entornos temporales "
+            "(venv, node_modules) y metadatos de desarrollo."
+        )
         roots = [self.source_root / "Program Files", self.source_root / "Program Files (x86)"]
         roots += [self.source_root / "Archivos de programa", self.source_root / "Archivos de programa (x86)"]
         unreadable = 0
@@ -2629,12 +2719,15 @@ class MigrationEngine:
                 if self.cancel_event and self.cancel_event.is_set():
                     self._record_warning_summary(
                         "Carpetas de programas", unreadable, examples,
-                        "se omitieron elementos inaccesibles; consulte inventario.json.",
+                        "se omitieron elementos inaccesibles; consulte {}.".format(
+                            PROGRAM_INVENTORY_NAME,
+                        ),
                     )
                     return
                 lower = folder.name.casefold()
                 if (
                     lower in PROGRAM_EXCLUDES
+                    or lower in PROGRAM_COPY_EXCLUDED_DIRS
                     or lower.startswith("windows ")
                     or lower.startswith("microsoft ")
                     or lower.startswith("migracion_")
@@ -2656,16 +2749,23 @@ class MigrationEngine:
                     if (
                         stat.S_ISDIR(folder_mode)
                         and lower not in PROGRAM_EXCLUDES
+                        and lower not in PROGRAM_COPY_EXCLUDED_DIRS
                         and not lower.startswith("windows ")
                         and not lower.startswith("microsoft ")
                         and not lower.startswith("migracion_")
                     ):
-                        self._robocopy(folder, inventory_dir / root.name / folder.name)
+                        self._robocopy(
+                            folder,
+                            inventory_dir / root.name / folder.name,
+                            exclude_dirs=excluded_program_dirs,
+                        )
                 except OSError as exc:
                     record_unreadable(folder, exc)
         self._record_warning_summary(
             "Carpetas de programas", unreadable, examples,
-            "se omitieron elementos inaccesibles; consulte inventario.json.",
+            "se omitieron elementos inaccesibles; consulte {}.".format(
+                PROGRAM_INVENTORY_NAME,
+            ),
         )
 
     def _copy_profile(self):
@@ -2688,10 +2788,11 @@ class MigrationEngine:
                     self.log("Omitida la carpeta de destino dentro del perfil: " + str(item))
                     continue
                 if stat.S_ISDIR(details.st_mode):
+                    excluded_migration_dirs = self._migration_package_directories(item)
                     self._robocopy(
                         item,
                         target / item.name,
-                        exclude_dirs=["Migracion_*"],
+                        exclude_dirs=excluded_migration_dirs,
                     )
                 elif stat.S_ISREG(details.st_mode):
                     self._robocopy(item.parent, target, files=[item.name])
@@ -2699,6 +2800,37 @@ class MigrationEngine:
                 self._record_permission_failure(item, exc)
             except OSError as exc:
                 self._record_preparation_warning(item, exc)
+
+    def _migration_package_directories(self, root):
+        excluded = []
+
+        def on_walk_error(error):
+            path = getattr(error, "filename", None) or root
+            self._record_preparation_warning(path, error)
+
+        for current, directories, _ in os.walk(
+            _windows_long_path(root, force=True),
+            topdown=True,
+            onerror=on_walk_error,
+        ):
+            for name in list(directories):
+                path = Path(current) / name
+                try:
+                    details = os.lstat(_windows_long_path(path, force=True))
+                except FileNotFoundError:
+                    directories.remove(name)
+                    continue
+                except OSError as exc:
+                    self._record_preparation_warning(path, exc)
+                    directories.remove(name)
+                    continue
+                if stat.S_ISLNK(details.st_mode) or _is_reparse_point(path, details):
+                    directories.remove(name)
+                    continue
+                if name.casefold().startswith("migracion_"):
+                    excluded.append(path)
+                    directories.remove(name)
+        return excluded
 
     def _copy_appdata(self):
         appdata = self.profile_path / "AppData"
@@ -3316,8 +3448,25 @@ class MigrationEngine:
             self.log("Certificados offline no exportados: la clave privada puede depender de DPAPI/perfil original.")
 
     def _export_certificates(self, output_dir):
+        if not self.cert_password:
+            message = (
+                "No se exportaron certificados PFX: hace falta una contraseña no vacía "
+                "elegida por el usuario."
+            )
+            self.log("AVISO: " + message)
+            self.failures.append(self._failure(
+                self.current_block,
+                message,
+                "Vuelva a iniciar la extracción, active la exportación PFX e indique una "
+                "contraseña segura antes de repetir el bloque de certificados.",
+                source=output_dir,
+            ))
+            return
         output_dir.mkdir(parents=True, exist_ok=True)
         script = r"""
+if ([string]::IsNullOrEmpty($env:TRASPASO_PFX_PASSWORD)) {
+  throw 'No se exportan certificados PFX con contraseña vacía.'
+}
 $password = ConvertTo-SecureString $env:TRASPASO_PFX_PASSWORD -AsPlainText -Force
 $rows = @()
 foreach ($store in @('Cert:\CurrentUser\My','Cert:\LocalMachine\My')) {
@@ -3362,6 +3511,10 @@ $rows | ConvertTo-Json -Depth 4 -Compress
                 rows = []
             if isinstance(rows, dict):
                 rows = [rows]
+            if not isinstance(rows, list) or any(
+                not isinstance(item, dict) for item in rows
+            ):
+                raise ValueError("PowerShell devolvió un inventario PFX con formato no válido.")
             failures = [item for item in rows if not item.get("exportado")]
             for item in failures:
                 self.failures.append(self._failure(
@@ -3376,8 +3529,16 @@ $rows | ConvertTo-Json -Depth 4 -Compress
                 ))
             exported = len(rows) - len(failures)
             self.log("Certificados PFX exportados: {}; no exportados: {}.".format(exported, len(failures)))
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            self.log("No se pudo completar exportación de certificados: " + str(exc))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            message = "No se pudo completar exportación de certificados: " + str(exc)
+            self.log("AVISO: " + message)
+            self.failures.append(self._failure(
+                self.current_block,
+                message,
+                "Compruebe que PowerShell y los almacenes de certificados están accesibles; "
+                "después vuelva a ejecutar la exportación con una contraseña PFX.",
+                source=output_dir,
+            ))
 
     def _path_inside_destination(self, path):
         try:
@@ -3407,7 +3568,7 @@ def validate_destination(destination, required_bytes=None):
     if required_bytes is not None:
         needed = int(required_bytes) + MIN_FREE_MARGIN_BYTES
         free_bytes = get_free_space_bytes(path)
-        if free_bytes < needed:
+        if free_bytes is not None and free_bytes < needed:
             raise MigrationError(
                 "Espacio insuficiente en destino ({}): se requieren {} (incluyendo margen) "
                 "y solo hay {} libres.".format(

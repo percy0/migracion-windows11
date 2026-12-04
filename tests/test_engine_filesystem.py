@@ -10,12 +10,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
+import migration_app.engine as engine_module
 from migration_app.engine import (
     MigrationEngine,
+    detect_volumes,
+    format_bytes,
+    get_free_space_bytes,
     is_locked_system_file,
     offline_hive,
     relaunch_as_admin,
     unlock_profile_folder,
+    validate_destination,
     valid_profile_path,
 )
 from migration_app.reporting import (
@@ -400,6 +405,116 @@ class CopyResilienceTests(unittest.TestCase):
             robocopy.assert_not_called()
             self.assertEqual(estimated, 0)
 
+    def test_program_copy_and_estimate_exclude_cache_logs_and_environments(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            program = source / "Program Files" / "Vendor" / "Example"
+            profile = source / "Users" / "Alice"
+            for directory in ("Cache", "Logs", "venv", "node_modules"):
+                excluded = program / directory
+                excluded.mkdir(parents=True)
+                (excluded / "large.bin").write_bytes(b"excluded")
+            program.mkdir(parents=True, exist_ok=True)
+            (program / "application.exe").write_bytes(b"kept")
+            profile.mkdir(parents=True)
+            engine = self._engine(source, profile, Path(temporary) / "output")
+            engine.blocks = {"programs": True}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_programs()
+                estimated = engine._estimate_copy_bytes()
+
+            robocopy.assert_called_once()
+            excluded_dirs = set(robocopy.call_args.kwargs["exclude_dirs"])
+            self.assertTrue({"cache", "logs", "venv", "node_modules"} <= excluded_dirs)
+            self.assertEqual(estimated, len(b"kept"))
+
+    def test_certificate_export_requires_a_nonempty_password(self):
+        messages = []
+        engine = self._engine(Path("D:/"), Path("D:/Users/Alice"), Path("D:/output"), messages.append)
+
+        with patch("migration_app.engine.subprocess.run") as run:
+            engine._export_certificates(Path("D:/output/certificates"))
+
+        run.assert_not_called()
+        self.assertTrue(engine.failures)
+        self.assertTrue(any("contraseña no vacía" in message for message in messages))
+
+    def test_certificate_export_records_non_json_powershell_output(self):
+        messages = []
+        engine = self._engine(
+            Path("D:/"), Path("D:/Users/Alice"), Path("D:/output"), messages.append,
+        )
+        engine.cert_password = "test-password"
+        result = SimpleNamespace(returncode=0, stdout="PowerShell warning", stderr="")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("migration_app.engine.subprocess.run", return_value=result):
+                engine._export_certificates(Path(temporary) / "certificates")
+
+        self.assertTrue(engine.failures)
+        self.assertIn("No se pudo completar exportación de certificados", messages[-1])
+
+    def test_execute_empty_exception_message_does_not_match_unrelated_issue(self):
+        engine = self._engine(Path("D:/"), Path("D:/Users/Alice"), Path("D:/output"))
+        engine.tracer = Mock()
+        token = object()
+        engine.tracer.begin_step.return_value = token
+        engine.tracer.issues.return_value = [{
+            "estado": "error",
+            "error_original": "Un error distinto",
+        }]
+        engine._execute_inner = Mock(side_effect=RuntimeError(""))
+        engine._write_diagnostics_safely = Mock()
+
+        with self.assertRaisesRegex(RuntimeError, "^$"):
+            engine.execute()
+
+        engine.tracer.end_step.assert_called_once_with(
+            token,
+            "error",
+            "",
+            error=engine._execute_inner.side_effect,
+            record_issue=True,
+        )
+
+
+    def test_unavailable_space_is_unknown_not_zero_and_does_not_block_network_destinations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "share"
+            with patch(
+                "migration_app.engine.shutil.disk_usage",
+                side_effect=OSError("el servidor no consulta espacio"),
+            ):
+                self.assertIsNone(get_free_space_bytes(destination))
+                self.assertEqual(format_bytes(None), "no disponible")
+                validate_destination(destination, required_bytes=100)
+
+        engine = self._engine(
+            Path("C:/"), Path("C:/Users/Alice"), Path("Z:/share"),
+        )
+        with patch("migration_app.engine.get_free_space_bytes", return_value=None):
+            fits, free_bytes, needed = engine.check_capacity_fits(100)
+
+        self.assertTrue(fits)
+        self.assertIsNone(free_bytes)
+        self.assertGreater(needed, 100)
+
+    def test_detect_volumes_skips_unready_drives_and_includes_ready_network_drives(self):
+        roots = {"C:\\": 3, "D:\\": 3, "E:\\": 2, "Z:\\": 4}
+        mask = sum(1 << (ord(root[0]) - ord("A")) for root in roots)
+        kernel32 = SimpleNamespace(
+            GetLogicalDrives=Mock(return_value=mask),
+            GetDriveTypeW=Mock(side_effect=lambda root: roots[root]),
+        )
+        with (
+            patch.object(engine_module.ctypes, "windll", SimpleNamespace(kernel32=kernel32), create=True),
+            patch("migration_app.engine.os.path.isdir", side_effect=lambda root: root != "E:\\"),
+            patch("migration_app.engine.has_windows_profile", side_effect=lambda root: root == "D:\\"),
+            patch.dict("os.environ", {"SystemDrive": "C:"}),
+        ):
+            self.assertEqual(detect_volumes(), ["D:\\", "Z:\\"])
+
     def test_profile_copy_and_estimate_skip_nested_migration_packages(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D"
@@ -437,7 +552,11 @@ class CopyResilienceTests(unittest.TestCase):
                 call for call in profile_copy_calls
                 if Path(call.args[0]).name == "Pictures"
             )
-            self.assertIn("Migracion_*", picture_call.kwargs["exclude_dirs"])
+            self.assertIn(
+                Path(engine_module._windows_long_path(nested_package, force=True)),
+                picture_call.kwargs["exclude_dirs"],
+            )
+            self.assertNotIn("Migracion_*", picture_call.kwargs["exclude_dirs"])
 
     def test_robocopy_terminates_and_drains_output_on_cancel(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -486,7 +605,18 @@ class CopyResilienceTests(unittest.TestCase):
                     return self.returncode
 
             process = FakeProcess()
-            with patch("migration_app.engine.subprocess.Popen", return_value=process):
+            real_thread = threading.Thread
+            join_timeouts = []
+
+            class TrackingThread(real_thread):
+                def join(self, timeout=None):
+                    join_timeouts.append(timeout)
+                    return super().join(timeout)
+
+            with (
+                patch("migration_app.engine.subprocess.Popen", return_value=process) as popen,
+                patch("migration_app.engine.threading.Thread", TrackingThread),
+            ):
                 engine._robocopy(source, destination / "Documents")
 
             self.assertTrue(process.terminated)
@@ -495,6 +625,11 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertTrue(any("copy completed" in message for message in messages))
             self.assertFalse(engine.failures)
             self.assertTrue(any("cancelación" in message for message in messages))
+            self.assertEqual(join_timeouts, [5])
+            if os.name == "nt":
+                command = popen.call_args.args[0]
+                self.assertTrue(command[1].startswith("\\\\?\\"))
+                self.assertTrue(command[2].startswith("\\\\?\\"))
 
     def test_robocopy_codes_are_classified_in_block_results(self):
         with tempfile.TemporaryDirectory() as temporary:
