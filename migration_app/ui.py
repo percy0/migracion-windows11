@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import platform
+import queue
 import re
 import stat
 import subprocess
@@ -470,7 +471,8 @@ class MigrationApp:
         self.restore_controls = ft.Column(
             controls=[
                 ft.Text(
-                    "Revisa el paquete y cierra las aplicaciones que vayan a restaurarse.",
+                    "Cierra las aplicaciones que vayan a restaurarse. Si algún archivo sigue "
+                    "bloqueado, la copia continuará y el informe indicará la ruta y el error.",
                     color=ft.Colors.BLUE_GREY_700,
                 ),
                 ft.Text(
@@ -1551,7 +1553,6 @@ class MigrationApp:
             if not self.restore_confirmation.value:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
-            transfer_materials = inspect_transfer_materials(package)
         except (AttributeError, MigrationError, OSError) as exc:
             self.tracer.end_step(
                 validation_token, "error", str(exc), error=exc,
@@ -1560,7 +1561,11 @@ class MigrationApp:
             return
 
         self.tracer.end_step(validation_token, detail="Parámetros de restauración válidos.")
-        self._restore_transfer_materials = transfer_materials
+        self._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
         transaction_id = uuid.uuid4().hex
         self._active_transaction = {
             "id": transaction_id,
@@ -1570,11 +1575,6 @@ class MigrationApp:
         }
         self._begin("Restaurando el paquete en {}…".format(target_profile.name))
         self._active_operation = "restore"
-        if (
-            transfer_materials.get("documentos")
-            or transfer_materials.get("importaciones_navegador")
-        ):
-            self._show_restore_materials()
         self.page.run_thread(
             self._restore_worker,
             package,
@@ -1688,6 +1688,10 @@ class MigrationApp:
         )
         self._restore_materials_dialog_open = True
         self.page.show_dialog(dialog)
+
+    async def _show_restore_materials_on_ui(self):
+        self._show_restore_materials()
+        self.page.update()
 
     def _close_restore_materials_dialog(self):
         if getattr(self, "_restore_materials_dialog_open", False):
@@ -1855,11 +1859,20 @@ class MigrationApp:
         runtime_script = None
         runtime_directory = None
         process = None
+        output_tail = []
         process_cleanup_warnings = []
         try:
+            self._log("Analizando el paquete antes de iniciar la copia…")
+            transfer_materials = inspect_transfer_materials(package)
+            self._restore_transfer_materials = transfer_materials
+            if (
+                transfer_materials.get("documentos")
+                or transfer_materials.get("importaciones_navegador")
+            ):
+                self.page.run_task(self._show_restore_materials_on_ui)
             self._log(
-                "Se abrirá PowerShell para el avance, las solicitudes de certificados y "
-                "las decisiones de archivos duplicados."
+                "Restauración no interactiva: el progreso y los resultados aparecerán aquí. "
+                "Los archivos duplicados se conservarán con un nombre alternativo."
             )
             runtime_directory = (
                 target_profile
@@ -1876,6 +1889,7 @@ class MigrationApp:
                 [
                     "powershell.exe",
                     "-NoProfile",
+                    "-NonInteractive",
                     "-ExecutionPolicy",
                     "Bypass",
                     "-File",
@@ -1886,17 +1900,64 @@ class MigrationApp:
                     transaction_id,
                     "-PackageRoot",
                     str(package),
+                    "-ConflictMode",
+                    "CopyAll",
+                    "-NonInteractive",
                     "-NoPause",
                 ],
                 cwd=str(package),
-                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            last_message = start
-            while process.poll() is None:
-                time.sleep(1)
-                if time.monotonic() - last_message >= 15:
-                    self._log("Restauración en curso; revise también la ventana de PowerShell.")
-                    last_message = time.monotonic()
+            output_stream = getattr(process, "stdout", None)
+            if output_stream is not None:
+                output_queue = queue.Queue()
+
+                def read_restore_output():
+                    try:
+                        for output_line in output_stream:
+                            output_queue.put(output_line.rstrip("\r\n"))
+                    except (OSError, UnicodeError) as exc:
+                        output_queue.put(
+                            "ERROR: No se pudo leer la salida de restauración: {}".format(exc)
+                        )
+                    finally:
+                        output_queue.put(None)
+
+                reader = threading.Thread(target=read_restore_output, daemon=True)
+                reader.start()
+                output_finished = False
+                while not output_finished or reader.is_alive():
+                    try:
+                        output_line = output_queue.get(timeout=1)
+                    except queue.Empty:
+                        continue
+                    if output_line is None:
+                        output_finished = True
+                        continue
+                    output_tail.append(output_line)
+                    del output_tail[:-100]
+                    normalized = output_line.lstrip().casefold()
+                    if normalized.startswith(("warning:", "advertencia:")):
+                        self._log("AVISO: " + output_line.split(":", 1)[-1].strip())
+                    elif normalized.startswith("error:"):
+                        self._log("ERROR: " + output_line.split(":", 1)[-1].strip())
+                    elif output_line.strip():
+                        self._log(output_line)
+                reader.join()
+            else:
+                last_message = start
+                while process.poll() is None:
+                    time.sleep(1)
+                    if time.monotonic() - last_message >= 15:
+                        self._log("La restauración sigue en curso.")
+                        last_message = time.monotonic()
             code = process.wait()
             status_data = {}
             status_path = (
@@ -1931,11 +1992,73 @@ class MigrationApp:
             )
             applied_items = status_data.get("aplicado", [])
             pending_items = status_data.get("pendiente", [])
+            warning_details = status_data.get("avisos_detalle", [])
+            failure_details = status_data.get("fallos_detalle", [])
             if isinstance(applied_items, str):
                 applied_items = [applied_items]
             if isinstance(pending_items, str):
                 pending_items = [pending_items]
+            if isinstance(warning_details, str):
+                warning_details = [warning_details]
+            if not isinstance(warning_details, list):
+                warning_details = []
+            if isinstance(failure_details, dict):
+                failure_details = [failure_details]
+            if not isinstance(failure_details, list):
+                failure_details = []
+            restore_failures = []
+            for failure in failure_details:
+                if isinstance(failure, dict):
+                    cause = str(failure.get("causa") or "Fallo de restauración sin detalle.")
+                    path = str(failure.get("ruta") or "")
+                else:
+                    cause = str(failure)
+                    path = ""
+                restore_failures.append({
+                    "bloque": "Restauración del paquete",
+                    "ruta": path,
+                    "causa": cause,
+                    "reintento": (
+                        "Revise la ruta y cierre la aplicación que pueda estar usando el archivo; "
+                        "después vuelva a ejecutar la restauración."
+                    ),
+                })
+            if restore_failures and status == "Completado":
+                status = "Completado con avisos"
             transfer_materials = getattr(self, "_restore_transfer_materials", {})
+            detail = (
+                "Se copiaron {} archivo(s); {} archivo(s) no se pudieron restaurar. "
+                "Consulte los fallos detallados y la traza."
+                .format(copied_files, len(restore_failures))
+                if restore_failures else
+                "Se copiaron {} archivo(s). El script terminó sin avisos (código 0)."
+                .format(copied_files)
+                if code == 0 else
+                "Se copiaron {} archivo(s). El script terminó con avisos/incidencias (código 1)."
+                .format(copied_files)
+                if code == 1 else
+                "PowerShell se interrumpió (Ctrl+C o cierre de consola). Revise el destino antes de reintentar."
+                if interrupted else
+                "Cancelación solicitada; se copiaron {} archivo(s) antes de detenerse. "
+                "El archivo que estaba en curso se dejó terminar.".format(copied_files)
+                if cancelled else
+                "PowerShell terminó con código {}.".format(code)
+            )
+            failures = restore_failures
+            if not completed and not cancelled:
+                failure_message = "PowerShell terminó con código {}.".format(code)
+                if output_tail:
+                    failure_message += " Últimos mensajes: " + " | ".join(
+                        line for line in output_tail[-10:] if line.strip()
+                    )
+                failures.append({
+                    "bloque": "Restauración del paquete",
+                    "causa": failure_message,
+                    "reintento": (
+                        "Revise el detalle de la traza, compruebe el paquete y el perfil de destino "
+                        "y vuelva a iniciar la restauración."
+                    ),
+                })
             summary = {
                 "operacion": "restore",
                 "transaction_id": transaction_id,
@@ -1945,36 +2068,10 @@ class MigrationApp:
                 "bloques": [{
                     "bloque": "Restauración del paquete",
                     "estado": status,
-                    "detalle": (
-                        "PowerShell se interrumpió (Ctrl+C o cierre de consola). "
-                        "Revise el destino antes de reintentar."
-                        if interrupted else
-                        "Cancelación solicitada; se copiaron {} archivo(s) antes de detenerse. "
-                        "El archivo que estaba en curso se dejó terminar.".format(copied_files)
-                        if cancelled else
-                        "El script terminó sin avisos (código 0)."
-                        if code == 0 else
-                        "El script terminó con avisos/incidencias (código 1). Consulte el contador y "
-                        "los detalles en la ventana de PowerShell."
-                        if code == 1 else
-                        "PowerShell terminó con código {}. Revise los mensajes de la consola.".format(code)
-                    ),
+                    "detalle": detail,
                 }],
-                "fallos": [] if completed or cancelled else [{
-                    "bloque": "Restauración del paquete",
-                    "causa": "El script terminó con código {}.".format(code),
-                    "reintento": "Consulte la ventana PowerShell, cierre Outlook/navegadores, revise "
-                                 "permisos y rutas del informe y vuelva a pulsar Restaurar. La copia "
-                                 "puede repetirse; no elimina archivos que ya existan.",
-                }],
-                "avisos": [
-                    (
-                        "Si hay PFX, PowerShell solicitará por separado la contraseña de cada archivo."
-                        if restoring_current_user else
-                        "Los certificados PFX no se importan en el perfil seleccionado; solo en la cuenta con sesión iniciada."
-                    ),
-                    "Compruebe manualmente los avisos del script antes de dar por finalizada la restauración.",
-                ],
+                "fallos": failures,
+                "avisos": [str(item) for item in warning_details],
                 "recomendacion_general": (
                     "PowerShell se interrumpió antes de confirmar el resultado. Revise los archivos "
                     "del destino y el registro de la transacción antes de reintentar; el paquete "
@@ -1999,8 +2096,13 @@ class MigrationApp:
             )
             if pfx_count and not restoring_current_user:
                 summary["avisos"].append(
-                    "Los PFX se importan en CurrentUser\\My de la cuenta con sesión iniciada, "
-                    "no en el perfil de destino seleccionado."
+                    "Se encontraron {} PFX; permanecen en el paquete para importarlos manualmente "
+                    "desde la sesión adecuada.".format(pfx_count)
+                )
+            elif pfx_count:
+                summary["avisos"].append(
+                    "Se encontraron {} PFX; por seguridad no se solicitaron contraseñas en una "
+                    "consola. Permanecen en el paquete para importarlos manualmente.".format(pfx_count)
                 )
             if interrupted:
                 summary["avisos"].append(
@@ -2013,9 +2115,10 @@ class MigrationApp:
                     "del paquete no se movieron ni eliminaron.".format(copied_files)
                 )
             if code == 1:
-                summary["avisos"].append(
-                    "La restauración terminó, pero PowerShell contabilizó advertencias o incidencias."
-                )
+                if not summary["avisos"] and not restore_failures:
+                    summary["avisos"].append(
+                        "La restauración terminó con incidencias; consulte la traza detallada."
+                    )
             if (
                 open_password_manager and restoring_current_user and not cancelled
                 and not transfer_materials.get("importaciones_navegador")

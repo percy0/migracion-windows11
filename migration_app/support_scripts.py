@@ -55,6 +55,7 @@ BROWSER_IMPORT_PAGES = {
     },
 }
 TRANSFER_PREVIEW_LIMIT = 65536
+TRANSFER_SCAN_PATH_LIMIT = 240
 
 
 def _browser_import_kind(path):
@@ -71,6 +72,8 @@ def inspect_transfer_materials(package_root):
     browser_imports = []
     warnings = []
     walk_errors = {"count": 0, "examples": []}
+    skipped_packages = 0
+    skipped_long = 0
 
     def on_walk_error(error):
         walk_errors["count"] += 1
@@ -82,15 +85,25 @@ def inspect_transfer_materials(package_root):
             )
 
     for current, directories, filenames in os.walk(root, onerror=on_walk_error):
-        directories[:] = [
-            name for name in directories
-            if (
-                not (Path(current) / name).is_symlink()
-                and not name.casefold().startswith("migracion_")
-            )
-        ]
+        current_path = Path(current)
+        kept_directories = []
+        for name in directories:
+            path = current_path / name
+            if path.is_symlink():
+                continue
+            if name.casefold().startswith("migracion_"):
+                skipped_packages += 1
+                continue
+            if len(str(path)) > TRANSFER_SCAN_PATH_LIMIT:
+                skipped_long += 1
+                continue
+            kept_directories.append(name)
+        directories[:] = kept_directories
         for filename in filenames:
-            path = Path(current) / filename
+            path = current_path / filename
+            if len(str(path)) > TRANSFER_SCAN_PATH_LIMIT:
+                skipped_long += 1
+                continue
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(root)
@@ -170,6 +183,18 @@ def inspect_transfer_materials(package_root):
                 "; ".join(walk_errors["examples"]),
             )
         )
+    if skipped_packages:
+        warnings.append(
+            "Se omitieron {} carpeta(s) de paquetes de migración anidados "
+            "(Migracion_*) del análisis.".format(skipped_packages)
+        )
+    if skipped_long:
+        warnings.append(
+            "Se omitieron {} ruta(s) de más de {} caracteres del análisis.".format(
+                skipped_long,
+                TRANSFER_SCAN_PATH_LIMIT,
+            )
+        )
     return {
         "documentos": documents,
         "importaciones_navegador": browser_imports,
@@ -202,11 +227,16 @@ RESTORE_PS = r'''param(
   [string]$PackageRoot = '',
   [ValidateSet('Ask','OverwriteAll','SkipAll','CopyAll')]
   [string]$ConflictMode = 'Ask',
+  [switch]$NonInteractive,
   [switch]$NoPause
 )
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Continue'
 $script:WarningCount = 0
 $script:CopiedFileCount = 0
+$script:WarningMessages = [System.Collections.Generic.List[string]]::new()
+$script:FailureMessages = [System.Collections.Generic.List[object]]::new()
 $script:Cancelled = $false
 $script:ConflictMode = $ConflictMode
 $script:AppliedItems = [System.Collections.Generic.List[string]]::new()
@@ -216,6 +246,15 @@ $script:CurrentCopyCategory = 'Archivos del paquete'
 $script:PfxFoundCount = 0
 function Add-RestoreWarning([string]$Message) {
   $script:WarningCount++
+  $script:WarningMessages.Add($Message)
+  Write-Warning $Message
+}
+function Add-RestoreFailure([string]$Message, [string]$Path) {
+  $script:WarningCount++
+  $script:FailureMessages.Add([pscustomobject]@{
+    ruta = $Path
+    causa = $Message
+  })
   Write-Warning $Message
 }
 function Add-RestoreApplied([string]$Message) {
@@ -234,6 +273,13 @@ function Confirm-AndCloseBrowsers {
   if ($processes.Count -eq 0) { return $true }
   $names = ($processes | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
   Write-Host "Navegadores abiertos: $names"
+  if ($NonInteractive) {
+    Add-RestoreWarning (
+      "Hay navegadores abiertos ($names). No se cerraron automáticamente; " +
+      "los archivos que estén en uso se informarán como fallos individuales."
+    )
+    return $true
+  }
   $answer = (Read-Host '¿Cerrar ahora los navegadores antes de restaurar? [S/N]').Trim()
   if ($answer -notmatch '^(?i:s|si|sí|yes|y)$') {
     Add-RestorePending "Restauración cancelada: no se cerraron los navegadores abiertos ($names)."
@@ -420,6 +466,7 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
     }
     $choice = Resolve-DuplicateAction -Source $Source -Target $Target
     if ($choice -eq 'O') {
+      Write-Host "Omitido (ya existe): $Target"
       return
     }
     if ($choice -eq 'C') {
@@ -427,6 +474,7 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
       $targetExisted = $false
     }
   }
+  Write-Host "Copiando archivo: $Source -> $Target"
   $parent = Split-Path -Parent $Target
   Ensure-RestoreDirectory $parent
   $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
@@ -469,9 +517,7 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
       $script:CopyCounts[$script:CurrentCopyCategory] = 0
     }
     $script:CopyCounts[$script:CurrentCopyCategory]++
-    if (($script:CopiedFileCount % 10) -eq 0) {
-      Write-Host "Archivos copiados: $script:CopiedFileCount"
-    }
+    Write-Host "Copiado correctamente [$script:CurrentCopyCategory]: $Target (total: $script:CopiedFileCount)"
   } catch {
     if ($originalAttributes -and (Test-Path -LiteralPath $Target -PathType Leaf)) {
       (Get-Item -LiteralPath $Target).Attributes = $originalAttributes
@@ -489,7 +535,7 @@ function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$Excl
   try {
     $entries = @(Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop)
   } catch {
-    Add-RestoreWarning "No se pudo leer la carpeta $Source : $_"
+    Add-RestoreFailure "No se pudo leer la carpeta $Source : $_" $Source
     return
   }
   foreach ($entry in $entries) {
@@ -497,6 +543,10 @@ function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$Excl
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
     $destination = Join-Path $Target $entry.Name
     if ($entry.PSIsContainer) {
+      if ($entry.Name -like 'Migracion_*') {
+        Write-Host "Se omite un paquete de migracion anidado: $($entry.FullName)"
+        continue
+      }
       $excluded = $false
       foreach ($excludedPath in $ExcludedPaths) {
         if ($entry.FullName -ieq $excludedPath -or
@@ -512,7 +562,7 @@ function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$Excl
       try {
         Copy-RestoreFile $entry.FullName $destination
       } catch {
-        Add-RestoreWarning "No se pudo restaurar el archivo $($entry.FullName) en $destination : $_"
+        Add-RestoreFailure "No se pudo restaurar el archivo $($entry.FullName) en $destination : $_" $destination
       }
     }
   }
@@ -530,19 +580,79 @@ try {
   $configPath = Join-Path $root '06_Scripts_Windows11\restauracion_config.json'
   $config = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
 } catch {
-  Add-RestoreWarning "No se pudo leer restauracion_config.json: $_"
+  Add-RestoreFailure "No se pudo leer restauracion_config.json: $_" $configPath
   Write-Host "Restauración finalizada. Avisos/incidencias: $script:WarningCount."
   if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
   exit 1
 }
+function Get-RestorePackageFiles([string]$Path) {
+  $pending = [System.Collections.Generic.Stack[string]]::new()
+  $script:PackageScanDirectoryCount = 0
+  if ($Path.Length -gt 240) {
+    $script:PackageScanSkippedLong++
+    return
+  }
+  $pending.Push($Path)
+  while ($pending.Count -gt 0) {
+    $current = $pending.Pop()
+    $script:PackageScanDirectoryCount++
+    if (($script:PackageScanDirectoryCount % 100) -eq 1) {
+      Write-Host "Analizando el paquete: $script:PackageScanDirectoryCount carpeta(s) revisadas; actual: $current"
+    }
+    try {
+      $entries = @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)
+    } catch {
+      $script:PackageScanErrorCount++
+      if ($script:PackageScanErrorExamples.Count -lt 5) {
+        $script:PackageScanErrorExamples.Add(
+          "No se pudo revisar ${current}: $($_.Exception.Message)"
+        )
+      }
+      continue
+    }
+    foreach ($entry in $entries) {
+      if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        continue
+      }
+      if ($entry.PSIsContainer) {
+        if ($entry.Name -like 'Migracion_*') {
+          $script:PackageScanSkippedPackages++
+          continue
+        }
+        if ($entry.FullName.Length -gt 240) {
+          $script:PackageScanSkippedLong++
+          continue
+        }
+        $pending.Push($entry.FullName)
+      } elseif ($entry.FullName.Length -gt 240) {
+        $script:PackageScanSkippedLong++
+      } else {
+        Write-Output $entry
+      }
+    }
+  }
+}
 $script:BrowserImportPlan = @()
-$browserEnumerationErrors = @()
-$transferFiles = @(
-  Get-ChildItem -LiteralPath $root -File -Recurse -Force `
-    -ErrorAction SilentlyContinue -ErrorVariable +browserEnumerationErrors
-)
-foreach ($enumerationError in $browserEnumerationErrors) {
-  Add-RestoreWarning "No se pudo revisar una ruta del paquete en busca de importaciones de navegador: $enumerationError"
+$script:PackageScanErrorCount = 0
+$script:PackageScanErrorExamples = [System.Collections.Generic.List[string]]::new()
+$script:PackageScanSkippedPackages = 0
+$script:PackageScanSkippedLong = 0
+$transferFiles = @(Get-RestorePackageFiles $root)
+if ($script:PackageScanErrorCount -gt 0) {
+  $examples = $script:PackageScanErrorExamples -join '; '
+  Add-RestoreWarning (
+    "No se pudieron revisar $script:PackageScanErrorCount ruta(s) del paquete. Ejemplos: $examples"
+  )
+}
+if ($script:PackageScanSkippedPackages -gt 0) {
+  Add-RestoreWarning (
+    "Se omitieron $script:PackageScanSkippedPackages paquete(s) de migracion anidado(s) durante el analisis."
+  )
+}
+if ($script:PackageScanSkippedLong -gt 0) {
+  Add-RestoreWarning (
+    "Se omitieron $script:PackageScanSkippedLong ruta(s) de mas de 240 caracteres durante el analisis."
+  )
 }
 foreach ($file in $transferFiles) {
   $kind = $null
@@ -634,10 +744,11 @@ foreach ($item in $config.carpetas_raiz) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item
   if (Test-Path -LiteralPath $source) {
+    $target = Join-Path $env:SystemDrive (Split-Path -Leaf $item)
     try {
-      Copy-RestoreDirectory $source (Join-Path $env:SystemDrive (Split-Path -Leaf $item))
+      Copy-RestoreDirectory $source $target
     } catch {
-      Add-RestoreWarning "No se pudo restaurar la carpeta de raíz $source : $_"
+      Add-RestoreFailure "No se pudo restaurar la carpeta de raíz $source en $target : $_" $target
     }
   } else {
     Add-RestoreWarning "No se encontró en el paquete la carpeta de raíz: $source"
@@ -652,7 +763,7 @@ foreach ($item in $config.carpetas_usuario) {
     try {
       Copy-RestoreDirectory $source $target
     } catch {
-      Add-RestoreWarning "No se pudo restaurar la carpeta $source : $_"
+      Add-RestoreFailure "No se pudo restaurar la carpeta $source en $target : $_" $target
     }
   } else {
     Add-RestoreWarning "No se encontró la carpeta de usuario en el paquete: $source"
@@ -666,7 +777,7 @@ foreach ($item in $config.carpetas_perfil_extra) {
     try {
       Copy-RestoreDirectory $source $target
     } catch {
-      Add-RestoreWarning "No se pudo restaurar $source : $_"
+      Add-RestoreFailure "No se pudo restaurar $source en $target : $_" $target
     }
   } else {
     Add-RestoreWarning "No se encontró la carpeta de perfil en el paquete: $source"
@@ -676,8 +787,9 @@ foreach ($item in $config.archivos_usuario) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item
   if (Test-Path -LiteralPath $source) {
-    try { Copy-RestoreFile $source (Join-Path $env:USERPROFILE (Split-Path -Leaf $item)) }
-    catch { Add-RestoreWarning "No se pudo restaurar el archivo de usuario $source : $_" }
+    $target = Join-Path $env:USERPROFILE (Split-Path -Leaf $item)
+    try { Copy-RestoreFile $source $target }
+    catch { Add-RestoreFailure "No se pudo restaurar el archivo de usuario $source en $target : $_" $target }
   } else {
     Add-RestoreWarning "No se encontró el archivo de usuario en el paquete: $source"
   }
@@ -687,8 +799,9 @@ foreach ($item in $config.archivos_raiz) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item
   if (Test-Path -LiteralPath $source) {
-    try { Copy-RestoreFile $source (Join-Path $env:SystemDrive (Split-Path -Leaf $item)) }
-    catch { Add-RestoreWarning "No se pudo restaurar el archivo de raíz $source : $_" }
+    $target = Join-Path $env:SystemDrive (Split-Path -Leaf $item)
+    try { Copy-RestoreFile $source $target }
+    catch { Add-RestoreFailure "No se pudo restaurar el archivo de raíz $source en $target : $_" $target }
   } else {
     Add-RestoreWarning "No se encontró el archivo de raíz en el paquete: $source"
   }
@@ -762,7 +875,7 @@ if ($restoreBrowserProfiles) {
           Copy-RestoreFile $source $target
         }
       } catch {
-        Add-RestoreWarning "No se pudo restaurar el marcador $source en $target : $_"
+        Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
       }
     } else {
       Add-RestoreWarning "No se encontró el marcador del paquete: $source"
@@ -819,7 +932,7 @@ if ($restoreBrowserProfiles) {
             Copy-RestoreFile $source $target
           }
         } catch {
-          Add-RestoreWarning "No se pudo restaurar el archivo de navegador $source en $target : $_"
+          Add-RestoreFailure "No se pudo restaurar el archivo de navegador $source en $target : $_" $target
         }
       } else {
         Add-RestoreWarning "No se encontró el archivo de perfil del navegador en el paquete: $source"
@@ -842,7 +955,7 @@ foreach ($item in $config.archivos_outlook) {
     try {
       Copy-RestoreFile $source $target
     } catch {
-      Add-RestoreWarning "No se pudo restaurar el archivo de Outlook $source en $target : $_"
+      Add-RestoreFailure "No se pudo restaurar el archivo de Outlook $source en $target : $_" $target
     }
   } elseif ([IO.Path]::GetExtension($item.origen) -match '^\.(pst|ost)$') {
     Add-RestoreWarning "No se encontró el archivo Outlook del paquete: $source"
@@ -863,7 +976,7 @@ foreach ($item in $config.datos_appdata) {
     try {
       Copy-RestoreDirectory $source $target $excludePaths
     } catch {
-      Add-RestoreWarning "No se pudo restaurar AppData $source : $_"
+      Add-RestoreFailure "No se pudo restaurar AppData $source en $target : $_" $target
     }
   } else {
     Add-RestoreWarning "No se encontró la carpeta AppData del paquete: $source"
@@ -949,6 +1062,9 @@ if ($hasOffice2007Outlook) {
   if ($modernOutlookInstalled) {
     $skipOffice2007RegistryImport = $true
     Add-RestorePending 'Se omitió la importación directa del perfil de Office 2007 (12.0) en un destino Office 16/Microsoft 365. Configure un perfil nuevo en Outlook y agregue los PST restaurados en Documents\Outlook Files.'
+  } elseif ($NonInteractive) {
+    $skipOffice2007RegistryImport = $true
+    Add-RestorePending 'Se conservó el perfil heredado de Office 2007 en el paquete; no se importó automáticamente. Confirme la compatibilidad antes de configurarlo manualmente.'
   } else {
     Write-Warning 'El paquete contiene un perfil heredado de Office 2007 (12.0). Para Microsoft 365, configure un perfil nuevo y agregue los PST restaurados en Documents\Outlook Files; no importe el .reg heredado.'
     $legacyImportConfirmation = Read-Host 'Escriba IMPORTAR solo si ha confirmado que el destino es compatible con Office 2007'
@@ -1064,16 +1180,11 @@ foreach ($item in $config.archivos_outlook) {
     }
   }
 }
-$pfxEnumerationErrors = @()
 $pfxPaths = @(
-  Get-ChildItem -LiteralPath $root -Filter '*.pfx' -File -Recurse -Force `
-    -ErrorAction SilentlyContinue -ErrorVariable +pfxEnumerationErrors |
+  $transferFiles | Where-Object { $_.Extension -ieq '.pfx' } |
     Sort-Object -Property FullName
 )
 $script:PfxFoundCount = $pfxPaths.Count
-foreach ($enumerationError in $pfxEnumerationErrors) {
-  Add-RestoreWarning "No se pudo revisar una ruta del paquete en busca de certificados PFX: $enumerationError"
-}
 if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
   Write-Host "Certificados PFX encontrados en la carpeta de traspaso: $($pfxPaths.Count)"
   if (-not $targetIsCurrent) {
@@ -1083,6 +1194,10 @@ if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
     if (Test-RestoreCancellation) { break }
     $password = $null
     $relativePfxPath = $pfxFile.FullName.Substring($root.TrimEnd('\').Length).TrimStart('\')
+    if ($NonInteractive) {
+      Add-RestorePending "PFX pendiente de importación manual: no se solicitó la contraseña en una consola ($relativePfxPath)."
+      continue
+    }
     try {
       $password = Read-Host "Contraseña para $relativePfxPath" -AsSecureString
       if (-not $password -or $password.Length -eq 0) {
@@ -1161,6 +1276,8 @@ $completion = @{
   archivos_copiados = $script:CopiedFileCount
   pfx_encontrados = $script:PfxFoundCount
   avisos = $script:WarningCount
+  avisos_detalle = @($script:WarningMessages.ToArray())
+  fallos_detalle = @($script:FailureMessages.ToArray())
   aplicado = @($script:AppliedItems.ToArray())
   pendiente = @($script:PendingItems.ToArray())
 }

@@ -921,8 +921,12 @@ foreach ($volume in $logicalRows) {
     default { 'Desconocido' }
   }
   $rootPath = "$letter\"
+  $isOptical = [int]$volume.DriveType -eq 5
+  $opticalWithoutMedia = $isOptical -and
+    [string]::IsNullOrWhiteSpace([string]$volume.FileSystem) -and
+    $null -eq $volume.Size
   $isAccessible = $driveType -eq 'Red' -and $null -ne $volume.Size
-  if ($driveType -ne 'Red') {
+  if ($driveType -ne 'Red' -and -not $opticalWithoutMedia) {
     try { $isAccessible = Test-Path -LiteralPath $rootPath -PathType Container -ErrorAction Stop }
     catch { $warnings += "No se pudo comprobar el acceso a ${letter}: $($_.Exception.Message)" }
   }
@@ -939,14 +943,14 @@ foreach ($volume in $logicalRows) {
   $total = if ($null -ne $volume.Size) { [long]$volume.Size } else { $null }
   $free = if ($null -ne $volume.FreeSpace) { [long]$volume.FreeSpace } else { $null }
   $used = if ($null -ne $total -and $null -ne $free) { [Math]::Max([long]0, [long]($total - $free)) } else { $null }
-  $state = if ($isAccessible) { 'Accesible' } else { 'No accesible' }
-  if (-not $isAccessible) {
+  $state = if ($opticalWithoutMedia) { 'Sin medio (óptico)' } elseif ($isAccessible) { 'Accesible' } else { 'No accesible' }
+  if (-not $isAccessible -and -not $opticalWithoutMedia) {
     $warning = "El volumen $letter aparece conectado, pero no se pudo acceder a su raíz."
     if ($null -eq $total -or $null -eq $free) {
       $warning += " Tampoco se pudo consultar el espacio total/libre."
     }
     $warnings += $warning
-  } elseif ($null -eq $total -or $null -eq $free) {
+  } elseif (($null -eq $total -or $null -eq $free) -and -not $opticalWithoutMedia) {
     $warnings += "No se pudo consultar el espacio total/libre del volumen $letter."
   }
   $volumeLabel = [string]$volume.VolumeName

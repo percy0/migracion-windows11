@@ -44,6 +44,8 @@ El programa propone guardar el paquete en la raíz del Windows actual como
 extraer. Si hay varios perfiles, elige uno: se crea un paquete por usuario y
 ejecución. En Docking también puedes elegir **Restaurar datos**: la aplicación
 busca automáticamente paquetes `Migracion_*` en la raíz del disco del sistema.
+Al extraer, se omiten paquetes `Migracion_*` encontrados dentro del perfil para
+evitar anidarlos en la nueva copia.
 Al restaurar se ocultan los selectores del disco y perfil antiguos; elige el
 paquete detectado y el perfil de Windows de destino. Si hay varias copias,
 selecciona la correcta; si no aparece, usa **Examinar** y elige la carpeta que
@@ -85,38 +87,38 @@ iníciala con `python main.py --trace` o define `TRASPASO_TRACE=1`. Si falla
 antes de crear el destino, los archivos se guardan bajo
 `%LOCALAPPDATA%\MigracionWindows11\Diagnosticos` (o en la carpeta temporal si
 esa ubicación no está disponible).
+Al restaurar, los errores de cada archivo se incluyen con su ruta en el resumen,
+la traza JSONL y el diagnóstico de fallos.
 
 En métodos que extraen el perfil actual, puedes activar la exportación de
 certificados PFX y establecer una contraseña para los certificados exportables.
 La contraseña de extracción se usa en memoria y no se incluye en informes ni en
-la configuración del paquete. Al restaurar se buscan recursivamente todos los
-`.pfx` de la carpeta de traspaso y PowerShell solicita la contraseña de cada
-archivo por separado. Se importan en `Cert:\CurrentUser\My` con clave exportable
-(`-Exportable`); si elegiste otro perfil de destino, el almacén sigue siendo el
-de la cuenta que tiene la sesión iniciada.
+la configuración del paquete. La restauración encuentra los `.pfx`, pero no
+solicita contraseñas ni abre una consola: conserva los certificados en el
+paquete para que los importes manualmente en la sesión adecuada.
 
 El bloque AppData copia marcadores y archivos de perfil seleccionados de
 Chrome, Edge, Brave y Firefox. No copia `Login Data` ni `Cookies` de Chrome,
 Edge o Brave; usa CSV o sincronización para esas contraseñas.
 Los archivos de cada navegador se guardan y restauran desde una sola ruta:
-`04_AppData\<usuario>\Navegadores`; los marcadores forman parte de esos perfiles.
-Durante la restauración, si hay navegadores abiertos se pide permiso para
-cerrarlos normalmente y se espera hasta 60 segundos. No se fuerza el cierre; si
-se rechaza o no cierran, la restauración se cancela antes de copiar los datos.
+`04_AppData\<usuario>\Navegadores`. Durante la restauración, el progreso y cada
+archivo que se copia aparecen en **Actividad y resultado**; no se abre una
+ventana de consola. Los archivos duplicados se guardan con un nombre alternativo
+para conservar el destino existente. La aplicación no cierra navegadores:
+continúa la copia y registra cada archivo bloqueado para que puedas cerrar la
+aplicación y volver a intentarlo.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea
 cuentas. Para otro perfil se recomienda ejecutar la aplicación como
 administrador. Los archivos y ajustes de Outlook se dirigen al perfil elegido;
-los certificados PFX solo se importan en la cuenta con sesión iniciada.
+los PFX deben importarse manualmente desde la sesión adecuada.
 Antes de importar los perfiles Outlook, el script adapta las rutas de usuario de los
 archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
-Si el origen es Office 2007 (Registro 12.0) y el destino detectado es Office
-16/Microsoft 365, no se importa automáticamente el perfil `.reg` heredado:
-configura primero la cuenta en Outlook y agrega los `.pst` restaurados desde
-`Documents\Outlook Files`. Si no se detecta la versión de destino, la
-importación heredada requiere confirmación explícita.
+Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
+perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
+manualmente. Agrega los `.pst` restaurados desde `Documents\Outlook Files`.
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta
 del navegador se asocian a Chrome, Edge, Brave o Firefox. La aplicación abre el
 gestor correspondiente para preparar la importación y, si falta el perfil, el

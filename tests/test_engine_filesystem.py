@@ -400,6 +400,45 @@ class CopyResilienceTests(unittest.TestCase):
             robocopy.assert_not_called()
             self.assertEqual(estimated, 0)
 
+    def test_profile_copy_and_estimate_skip_nested_migration_packages(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D"
+            profile = source / "Users" / "Alice"
+            pictures = profile / "Pictures"
+            nested_package = pictures / "Migracion_Anterior"
+            top_level_package = profile / "Migracion_Otra"
+            pictures.mkdir(parents=True)
+            nested_package.mkdir()
+            top_level_package.mkdir()
+            (pictures / "photo.jpg").write_bytes(b"photo")
+            (nested_package / "large.bin").write_bytes(b"nested")
+            (top_level_package / "large.bin").write_bytes(b"top-level")
+            documents = profile / "Documents"
+            documents.mkdir()
+            (documents / "notes.txt").write_bytes(b"notes")
+            destination = Path(temporary) / "output"
+            engine = self._engine(source, profile, destination)
+            engine.blocks = {"profile": True}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_profile()
+                estimated = engine._estimate_copy_bytes()
+
+            self.assertEqual(estimated, len(b"photo") + len(b"notes"))
+            profile_copy_calls = [
+                call for call in robocopy.call_args_list
+                if Path(call.args[0]).parent == profile
+            ]
+            self.assertFalse(any(
+                Path(call.args[0]).name.startswith("Migracion_")
+                for call in profile_copy_calls
+            ))
+            picture_call = next(
+                call for call in profile_copy_calls
+                if Path(call.args[0]).name == "Pictures"
+            )
+            self.assertIn("Migracion_*", picture_call.kwargs["exclude_dirs"])
+
     def test_robocopy_terminates_and_drains_output_on_cancel(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D" / "Documents"

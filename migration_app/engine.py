@@ -1714,6 +1714,8 @@ class MigrationEngine:
         if self.blocks.get("profile"):
             for item in self._iterdir(self.profile_path, warn_only=True):
                 lower = item.name.casefold()
+                if lower.startswith("migracion_") and scan_is_dir(item):
+                    continue
                 if not is_locked_system_file(item) and lower not in PROFILE_STANDARD:
                     total += tree_size(
                         item,
@@ -2628,11 +2630,18 @@ class MigrationEngine:
                 lower = item.name.casefold()
                 if is_locked_system_file(item) or lower in PROFILE_STANDARD:
                     continue
+                if lower.startswith("migracion_") and stat.S_ISDIR(details.st_mode):
+                    self.log("Omitido paquete de migración anterior dentro del perfil: " + str(item))
+                    continue
                 if self._path_inside_destination(item):
                     self.log("Omitida la carpeta de destino dentro del perfil: " + str(item))
                     continue
                 if stat.S_ISDIR(details.st_mode):
-                    self._robocopy(item, target / item.name)
+                    self._robocopy(
+                        item,
+                        target / item.name,
+                        exclude_dirs=["Migracion_*"],
+                    )
                 elif stat.S_ISREG(details.st_mode):
                     self._robocopy(item.parent, target, files=[item.name])
             except PermissionError as exc:
