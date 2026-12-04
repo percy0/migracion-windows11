@@ -36,7 +36,7 @@ from .engine import (
     validate_destination,
 )
 from .support_scripts import RESTORE_PS, inspect_transfer_materials
-from .transactions import latest_transaction, revert_transaction
+from .transactions import delete_all_transactions, latest_transaction, revert_transaction
 
 
 _run_tracer = None
@@ -50,6 +50,7 @@ class MigrationApp:
         self.cancel_event = threading.Event()
         self._active_transaction = None
         self._active_operation = None
+        self._cleanup_target_profile = current_profile()
         self._exit_confirmation_open = False
         self._pending_log_messages = []
         self._restore_transfer_materials = {
@@ -57,7 +58,6 @@ class MigrationApp:
             "importaciones_navegador": [],
             "avisos": [],
         }
-        self._restore_materials_dialog_open = False
         self._progress_clock_id = 0
         self._operation_started_at = None
         self._estimated_total_seconds = None
@@ -528,11 +528,17 @@ class MigrationApp:
             on_click=self._confirm_undo,
             visible=False,
         )
+        self.cleanup_button = ft.OutlinedButton(
+            content="Borrar datos locales",
+            icon=ft.Icons.DELETE_OUTLINE,
+            on_click=self._confirm_data_cleanup,
+        )
         self.action_buttons = ft.Row(
             controls=[
                 self.start_button,
                 self.cancel_button,
                 self.undo_button,
+                self.cleanup_button,
             ],
             alignment=ft.MainAxisAlignment.END,
             wrap=True,
@@ -1425,6 +1431,7 @@ class MigrationApp:
             self._start_backup()
 
     def _start_backup(self, previous_summary=None):
+        self.tracer.clear_issues()
         validation_token = self.tracer.begin_step(
             "Validación de parámetros de extracción",
             operation="_start_backup",
@@ -1525,6 +1532,7 @@ class MigrationApp:
         self.page.run_thread(self._backup_worker, *params, previous_summary)
 
     def _start_restore(self):
+        self.tracer.clear_issues()
         validation_token = self.tracer.begin_step(
             "Validación de parámetros de restauración",
             operation="_start_restore",
@@ -1553,6 +1561,7 @@ class MigrationApp:
             if not self.restore_confirmation.value:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
+            self._cleanup_target_profile = target_profile
         except (AttributeError, MigrationError, OSError) as exc:
             self.tracer.end_step(
                 validation_token, "error", str(exc), error=exc,
@@ -1658,46 +1667,6 @@ class MigrationApp:
             )
         return controls
 
-    def _show_restore_materials(self):
-        controls = [
-            ft.Text(
-                "Información detectada en el paquete. Puede incluir credenciales; "
-                "se muestra solo en pantalla y no se añade a trazas ni registros.",
-                color=ft.Colors.DEEP_ORANGE_800,
-                selectable=True,
-            ),
-        ] + self._restore_materials_controls()
-        dialog = ft.AlertDialog(
-            modal=False,
-            title=ft.Text("Datos de correo y equipo/red"),
-            content=ft.Container(
-                content=ft.Column(
-                    controls=controls,
-                    spacing=8,
-                    scroll=ft.ScrollMode.AUTO,
-                ),
-                width=760,
-                height=520,
-            ),
-            actions=[
-                ft.TextButton(
-                    content="Cerrar",
-                    on_click=lambda _: self._close_restore_materials_dialog(),
-                ),
-            ],
-        )
-        self._restore_materials_dialog_open = True
-        self.page.show_dialog(dialog)
-
-    async def _show_restore_materials_on_ui(self):
-        self._show_restore_materials()
-        self.page.update()
-
-    def _close_restore_materials_dialog(self):
-        if getattr(self, "_restore_materials_dialog_open", False):
-            self.page.pop_dialog()
-            self._restore_materials_dialog_open = False
-
     def _begin(self, message):
         self.cancel_event.clear()
         self.running = True
@@ -1714,6 +1683,8 @@ class MigrationApp:
         self.cancel_button.visible = True
         self.cancel_button.disabled = False
         self.undo_button.disabled = True
+        if hasattr(self, "cleanup_button"):
+            self.cleanup_button.disabled = True
         self.progress_region.visible = True
         self.progress_card.visible = True
         self.progress.visible = True
@@ -1865,11 +1836,15 @@ class MigrationApp:
             self._log("Analizando el paquete antes de iniciar la copia…")
             transfer_materials = inspect_transfer_materials(package)
             self._restore_transfer_materials = transfer_materials
-            if (
-                transfer_materials.get("documentos")
-                or transfer_materials.get("importaciones_navegador")
-            ):
-                self.page.run_task(self._show_restore_materials_on_ui)
+            if transfer_materials.get("documentos") or transfer_materials.get("importaciones_navegador"):
+                self._log(
+                    "Se detectaron {} documento(s) y {} importación(es) de navegador; "
+                    "los detalles se mostrarán al terminar."
+                    .format(
+                        len(transfer_materials.get("documentos", [])),
+                        len(transfer_materials.get("importaciones_navegador", [])),
+                    )
+                )
             self._log(
                 "Restauración no interactiva: el progreso y los resultados aparecerán aquí. "
                 "Los archivos duplicados se conservarán con un nombre alternativo."
@@ -2191,6 +2166,7 @@ class MigrationApp:
         self._confirm_undo(None, profile)
 
     def _confirm_undo(self, _event, profile=None):
+        self.tracer.clear_issues()
         try:
             profile = Path(profile) if profile else self._restore_target_profile()
             transaction = latest_transaction(profile)
@@ -2284,10 +2260,111 @@ class MigrationApp:
             summary["operacion"] = "undo"
         self._finish(summary)
 
+    def _confirm_data_cleanup(self, _event):
+        if self.running:
+            return
+        profile = Path(self._cleanup_target_profile)
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Borrar datos locales de la aplicación"),
+                content=ft.Text(
+                    "Se borrarán todos los diagnósticos guardados en AppData\\Local y todas "
+                    "las transacciones guardadas para el perfil:\n{}\n\n"
+                    "Esto elimina los registros y copias de seguridad y ya no permitirá "
+                    "deshacer esas restauraciones. No se borrarán los archivos restaurados "
+                    "ni el paquete de traspaso.".format(profile),
+                    selectable=True,
+                ),
+                actions=[
+                    ft.TextButton(
+                        content="Conservar",
+                        on_click=lambda _: self.page.pop_dialog(),
+                    ),
+                    ft.FilledButton(
+                        content="Eliminar datos",
+                        icon=ft.Icons.DELETE_OUTLINE,
+                        on_click=lambda _: self._start_data_cleanup(profile),
+                    ),
+                ],
+            )
+        )
+
+    def _cleanup_from_summary(self, _event):
+        profile = Path(self._cleanup_target_profile)
+        self._close_summary_dialog()
+        self._start_data_cleanup(profile)
+
+    def _start_data_cleanup(self, profile):
+        self._cleanup_target_profile = Path(profile)
+        self.cancel_event.clear()
+        self._active_operation = "cleanup"
+        self._begin("Eliminando diagnósticos y registros de restauración…")
+        self.cancel_button.visible = False
+        self.page.update()
+        self.page.run_thread(self._cleanup_worker, self._cleanup_target_profile)
+
+    def _cleanup_worker(self, profile):
+        errors = []
+        transactions_removed = None
+        diagnostics_removed = None
+        try:
+            transactions_removed = delete_all_transactions(profile)
+        except (OSError, ValueError) as exc:
+            errors.append("Transacciones: " + str(exc))
+        try:
+            diagnostics_removed = self.tracer.delete_diagnostics()
+        except (OSError, ValueError) as exc:
+            errors.append("Diagnósticos: " + str(exc))
+        self.page.run_task(
+            self._finish_data_cleanup,
+            profile,
+            transactions_removed,
+            diagnostics_removed,
+            errors,
+        )
+
+    async def _finish_data_cleanup(
+        self, profile, transactions_removed, diagnostics_removed, errors,
+    ):
+        self.running = False
+        self._active_operation = None
+        self._progress_clock_id += 1
+        self.start_button.disabled = False
+        self.cancel_button.visible = False
+        self.cancel_button.disabled = False
+        self.cleanup_button.disabled = False
+        self._active_transaction = None
+        self._update_undo_availability()
+        transactions_status = self._cleanup_status(transactions_removed)
+        diagnostics_status = self._cleanup_status(diagnostics_removed)
+        if errors:
+            self.status_text.value = "Borrado incompleto"
+            message = (
+                "No se pudieron borrar todos los datos locales. Transacciones eliminadas: {}. "
+                "Diagnósticos de AppData\\Local eliminados: {}. {}"
+            ).format(transactions_status, diagnostics_status, " | ".join(errors))
+        else:
+            self.status_text.value = "Datos locales eliminados"
+            message = (
+                "Datos locales eliminados. Transacciones eliminadas: {}. "
+                "Diagnósticos de AppData\\Local eliminados: {}. "
+                "No se borraron archivos restaurados ni el paquete. "
+                "Los diagnósticos no se guardarán de nuevo hasta reiniciar la aplicación."
+            ).format(transactions_status, diagnostics_status)
+        await self._append_log(message)
+        self.page.update()
+
+    @staticmethod
+    def _cleanup_status(removed):
+        if removed is None:
+            return "no se pudo eliminar"
+        return "sí" if removed else "no había carpeta que borrar"
+
     def _on_cancel_task(self, _event):
         if (
             not self.running
-            or self._active_operation == "undo"
+            or self._active_operation in {"undo", "cleanup"}
             or self.cancel_event.is_set()
         ):
             return
@@ -2328,15 +2405,21 @@ class MigrationApp:
             return
         self._exit_confirmation_open = True
         if self.running:
-            message = (
-                "Hay una tarea en curso. Puedes seguir trabajando o solicitar su cancelación. "
-                "La aplicación permanecerá abierta hasta que termine la carpeta o el archivo activo."
-            )
+            if self._active_operation == "cleanup":
+                message = (
+                    "Se están eliminando los datos locales. La aplicación permanecerá "
+                    "abierta hasta que termine el borrado."
+                )
+            else:
+                message = (
+                    "Hay una tarea en curso. Puedes seguir trabajando o solicitar su cancelación. "
+                    "La aplicación permanecerá abierta hasta que termine la carpeta o el archivo activo."
+                )
             actions = [ft.TextButton(
                 content="Seguir con la tarea",
                 on_click=self._dismiss_exit_confirmation,
             )]
-            if self._active_operation != "undo":
+            if self._active_operation not in {"undo", "cleanup"}:
                 actions.append(
                     ft.OutlinedButton(
                         content="Cancelar tarea",
@@ -2524,6 +2607,7 @@ class MigrationApp:
         self.start_button.disabled = False
         self.cancel_button.visible = False
         self.cancel_button.disabled = False
+        self.cleanup_button.disabled = False
         self._active_transaction = None
         completed = (
             summary["estado"] in {"Completado", "Completado con avisos"}
@@ -2555,7 +2639,6 @@ class MigrationApp:
         )
         await self._append_log(self.status_text.value)
         self.page.update()
-        self._close_restore_materials_dialog()
         self._show_summary(summary)
 
     def _show_summary(self, summary):
@@ -2721,6 +2804,21 @@ class MigrationApp:
                 ft.Text("\n".join(lines).lstrip(), selectable=True, size=13)
             )
 
+        if summary.get("operacion") == "restore":
+            summary_controls.extend([
+                ft.Divider(),
+                ft.Text("LIMPIEZA DE DATOS LOCALES", size=14, weight=ft.FontWeight.BOLD),
+                ft.Text(
+                    "¿Quieres borrar los diagnósticos guardados en AppData\\Local y todas las "
+                    "transacciones guardadas para el perfil de destino seleccionado? Al hacerlo se "
+                    "eliminan las copias de seguridad y ya no podrás deshacer esas "
+                    "restauraciones. Los archivos restaurados y el paquete no se borran. "
+                    "Si eliges conservarlos, puedes usar «Borrar datos locales» más tarde.",
+                    selectable=True,
+                    size=13,
+                ),
+            ])
+
         cancelled_restore_has_undo = False
         if summary.get("operacion") == "restore" and summary.get("estado") == "Cancelado":
             try:
@@ -2731,21 +2829,30 @@ class MigrationApp:
                 )
             except (OSError, ValueError) as exc:
                 self._log("No se pudo comprobar el deshacer de la restauración: " + str(exc))
-        if cancelled_restore_has_undo:
+        if summary.get("operacion") == "restore":
             actions = [
                 ft.TextButton(
-                    content="Conservar lo copiado",
+                    content="No, conservar datos",
                     on_click=self._close_summary_dialog,
                 ),
                 ft.FilledButton(
-                    content="Deshacer lo copiado",
-                    icon=ft.Icons.REPLAY,
-                    on_click=lambda event: self._confirm_undo_from_summary(
-                        event,
-                        summary.get("destino"),
-                    ),
+                    content="Sí, eliminar datos",
+                    icon=ft.Icons.DELETE_OUTLINE,
+                    on_click=self._cleanup_from_summary,
                 ),
             ]
+            if cancelled_restore_has_undo:
+                actions.insert(
+                    0,
+                    ft.OutlinedButton(
+                        content="Deshacer lo copiado",
+                        icon=ft.Icons.REPLAY,
+                        on_click=lambda event: self._confirm_undo_from_summary(
+                            event,
+                            summary.get("destino"),
+                        ),
+                    ),
+                )
         else:
             actions = [
                 ft.TextButton(

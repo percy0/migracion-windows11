@@ -5,7 +5,12 @@ import unittest
 import uuid
 from pathlib import Path
 
-from migration_app.transactions import TRANSACTION_ROOT, latest_transaction, revert_transaction
+from migration_app.transactions import (
+    TRANSACTION_ROOT,
+    delete_all_transactions,
+    latest_transaction,
+    revert_transaction,
+)
 
 
 class RevertTransactionTests(unittest.TestCase):
@@ -94,6 +99,18 @@ class RevertTransactionTests(unittest.TestCase):
         latest = latest_transaction(self.profile)
         self.assertIsNotNone(latest)
         self.assertEqual(latest["id"], previous_id)
+
+    def test_deletes_all_transactions_without_touching_restored_files(self):
+        extra_transaction = self.transaction.parent / uuid.uuid4().hex
+        extra_transaction.mkdir()
+        unrelated = self.profile / "Documents" / "keep.txt"
+        unrelated.write_text("keep", encoding="utf-8")
+
+        self.assertTrue(delete_all_transactions(self.profile))
+
+        self.assertFalse(self.transaction.parent.exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
+        self.assertIsNone(latest_transaction(self.profile))
 
 
 if __name__ == "__main__":

@@ -267,7 +267,6 @@ class DockingRestoreTests(unittest.TestCase):
             app._restore_target_profile = Mock(return_value=target_profile)
             app._begin = Mock()
             app._restore_worker = Mock()
-            app._show_restore_materials = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
             app.open_password_manager = SimpleNamespace(value=False)
@@ -289,7 +288,6 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
             inspect_materials.assert_not_called()
-            app._show_restore_materials.assert_not_called()
             app._show_error.assert_not_called()
 
     def test_docking_restore_detects_a_unique_local_package(self):
@@ -728,6 +726,35 @@ class ExitConfirmationTests(unittest.TestCase):
         self.assertFalse(app.page.window.prevent_close)
         self.assertTrue(closed)
         self.assertEqual(events, [("update", window), "close"])
+
+
+class CleanupPromptTests(unittest.TestCase):
+    def test_restore_summary_offers_delete_or_keep_actions(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app._restore_transfer_materials = {
+            "documentos": [],
+            "importaciones_navegador": [],
+            "avisos": [],
+        }
+        app._cleanup_target_profile = Path("C:/Users/Test")
+        app.page = SimpleNamespace(show_dialog=Mock())
+        app._log = Mock()
+
+        app._show_summary({
+            "operacion": "restore",
+            "estado": "Completado",
+            "origen": "package",
+            "destino": "C:/Users/Test",
+            "bloques": [],
+            "fallos": [],
+            "avisos": [],
+            "recomendacion_general": "Comprobación de prueba.",
+        })
+
+        dialog = app.page.show_dialog.call_args.args[0]
+        action_labels = [action.content for action in dialog.actions]
+        self.assertIn("No, conservar datos", action_labels)
+        self.assertIn("Sí, eliminar datos", action_labels)
 
 
 class ActivityLogTests(unittest.TestCase):

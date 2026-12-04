@@ -50,6 +50,38 @@ def latest_transaction(profile):
     }
 
 
+def delete_all_transactions(profile):
+    profile = Path(profile).resolve()
+    root = profile / TRANSACTION_ROOT
+    try:
+        resolved_root = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("No se pudo resolver la carpeta de transacciones.") from exc
+    if not _is_within(resolved_root, profile):
+        raise ValueError("La carpeta de transacciones apunta fuera del perfil seleccionado.")
+
+    current = root
+    while current != profile:
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise OSError("No se pudo comprobar {}: {}".format(current, exc)) from exc
+        attributes = getattr(info, "st_file_attributes", 0)
+        if stat.S_ISLNK(info.st_mode) or attributes & 0x400:
+            raise ValueError(
+                "Se rechazó borrar una carpeta de transacciones que es un punto de reanálisis: "
+                + str(current)
+            )
+        current = current.parent
+
+    if not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise ValueError("La ruta de transacciones no es una carpeta: " + str(root))
+    shutil.rmtree(root)
+    return True
+
+
 def _file_hash(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as stream:

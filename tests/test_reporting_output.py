@@ -754,6 +754,24 @@ class BrowserProfilePolicyTests(unittest.TestCase):
 
 
 class RestoreMaterialsTests(unittest.TestCase):
+    def test_transfer_material_scan_ignores_diagnostic_and_manual_guide_reports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            report_directory = package / "00_Informe_Equipo"
+            report_directory.mkdir()
+            (report_directory / "DIAGNOSTICO_FALLOS.txt").write_text(
+                "Informe del equipo y correo de prueba.",
+                encoding="utf-8",
+            )
+            (report_directory / "GUIA_PASOS_MANUALES.txt").write_text(
+                "Ficha de red y correo de prueba.",
+                encoding="utf-8",
+            )
+
+            materials = inspect_transfer_materials(package)
+
+        self.assertEqual(materials["documentos"], [])
+
     def test_transfer_material_scan_skips_embedded_migration_packages(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
