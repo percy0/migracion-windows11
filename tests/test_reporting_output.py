@@ -346,6 +346,9 @@ class HumanReadableReportTests(unittest.TestCase):
             "controlador",
             "Microsoft 365",
             "certmgr.msc",
+            "Marcar esta clave como exportable",
+            "chrome://password-manager/settings",
+            "inicie sesión de nuevo",
             "Activación de Windows y Office",
         ):
             self.assertIn(expected, guide_text)

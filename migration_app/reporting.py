@@ -1960,15 +1960,16 @@ def _manual_guide_steps(report, package_root=None):
             "titulo": "Navegadores: marcadores y contraseñas",
             "instrucciones": [
                 "Los datos de perfil guardados por el programa están bajo {}. Abra Chrome, Edge, Brave o Firefox con la cuenta del usuario de destino y compruebe primero los marcadores.".format(browser_path),
-                "Para importar marcadores HTML: Chrome/Brave -> Marcadores -> Administrador de marcadores -> menú -> Importar; Edge -> Favoritos -> menú -> Importar favoritos; Firefox -> Ctrl+Shift+O -> Importar y respaldar -> Importar marcadores desde HTML.",
-                "Para contraseñas use el gestor de contraseñas del navegador -> Configuración -> Importar desde archivo CSV, si esa opción está disponible, o active la sincronización oficial. El CSV no se importa automáticamente a la base cifrada.",
-                "No abra ni envíe el CSV por correo. Tras confirmar que las contraseñas aparecen en el navegador, elimine el CSV del paquete de forma segura. No copie Login Data, Cookies, logins.json ni key4.db entre equipos.",
+                "Para importar marcadores HTML: Chrome -> chrome://bookmarks/ -> menú -> Importar marcadores; Edge -> edge://favorites/ -> menú -> Importar favoritos; Brave -> brave://bookmarks/ -> menú -> Importar; Firefox -> Ctrl+Shift+O -> Importar y respaldar -> Importar marcadores desde HTML.",
+                "Para importar contraseñas CSV: Chrome -> chrome://password-manager/settings; Edge -> edge://wallet/passwords; Brave -> brave://password-manager/settings; Firefox -> about:logins. En el gestor del navegador, elija Importar desde archivo/CSV (el nombre puede variar según la versión).",
+                "Si necesita exportar contraseñas en el PC de origen, use el gestor del navegador y elija Exportar a CSV. El CSV no se importa automáticamente a la base cifrada; no lo abra ni envíe por correo. Tras confirmar la importación, elimine el CSV del paquete de forma segura.",
+                "No copie Login Data, Cookies, logins.json ni key4.db entre equipos; están protegidos por el navegador y el sistema.",
             ],
         },
         {
             "titulo": "Correo, Outlook y archivos PST",
             "instrucciones": [
-                "Abra Outlook y agregue la cuenta de correo con la contraseña actual; las contraseñas y tokens no se transfieren. Envíe y reciba un mensaje de prueba.",
+                "En el equipo de destino, abra Outlook o Thunderbird e inicie sesión de nuevo con la contraseña actual; complete la verificación en dos pasos si se solicita. Las contraseñas y tokens no se transfieren.",
                 "Después de configurar la cuenta, abra Archivo -> Abrir y exportar -> Abrir archivo de datos de Outlook y seleccione el .pst restaurado, normalmente en Documentos\\Outlook Files. También puede asignarlo en Archivo -> Configuración de la cuenta -> Archivos de datos.",
                 "Si no encuentra el PST, abra el Explorador dentro del paquete y busque *.pst. Si hay un CORREO.txt, consulte sus datos de cuenta en privado; no lo importe como archivo de configuración ni comparta sus contraseñas.",
                 "Los archivos .ost son cachés: normalmente se vuelven a crear al iniciar sesión y sincronizar. No los use como sustituto del .pst.",
@@ -1999,8 +2000,9 @@ def _manual_guide_steps(report, package_root=None):
         {
             "titulo": "Certificados PFX",
             "instrucciones": [
-                "Si la aplicación importó el PFX, compruébelo con Win+R -> certmgr.msc -> Personal -> Certificados. La importación automática corresponde al usuario que ejecutó la restauración.",
-                "Para importarlo manualmente, busque el .pfx en el paquete, haga doble clic -> Usuario actual -> escriba la contraseña -> seleccione el almacén Personal. Marque Permitir exportar la clave privada solo si necesita exportarla después y confía en el archivo.",
+                "La restauración desde la interfaz deja los PFX en el paquete. Inicie sesión en la cuenta de destino y abra Win+R -> certmgr.msc -> Personal -> Certificados -> clic derecho -> Todas las tareas -> Importar.",
+                "Seleccione el archivo .pfx y el almacén Personal (Usuario actual); escriba la contraseña del PFX. En Protección de clave privada, marque «Marcar esta clave como exportable» si el asistente ofrece la opción y necesita poder exportarla de nuevo.",
+                "Marcar la clave como exportable aumenta el riesgo si alguien obtiene el PFX o el perfil. Proteja el archivo y elimine las copias temporales cuando termine. La opción solo está disponible si el PFX contiene una clave privada exportable.",
                 "Los certificados sin PFX y las claves privadas de un Windows conectado en modo Docking offline no se pueden reconstruir desde el informe; use el PC/perfil original o solicite el PFX a quien lo emitió.",
                 "Certificados detectados: " + "; ".join(certificate_details),
             ],
