@@ -237,6 +237,35 @@ class SuggestedDestinationTests(unittest.TestCase):
         self.assertEqual(app.docking_destination_field.value, str(suggested))
         app.page.update.assert_called_once_with()
 
+    def test_network_unique_folder_destination_is_shown_before_validation(self):
+        destination = Path(r"\\servidor\traspasos\Migracion_PC_Usuario")
+        app = MigrationApp.__new__(MigrationApp)
+        app.tracer = _mock_step_tracer()
+        app.page = SimpleNamespace(update=Mock())
+        app.method = "network"
+        app.action = "backup"
+        app.network_path_field = SimpleNamespace(value=r"\\servidor\traspasos")
+        app.network_path_note = SimpleNamespace(value="")
+        app.auto_exchange_folder = SimpleNamespace(value=True)
+        app._unique_package_directory = Mock(return_value=destination)
+        app._show_error = Mock()
+        app._log = Mock()
+
+        with (
+            patch("migration_app.ui.current_profile", return_value=Path("C:/Users/Test")),
+            patch("migration_app.ui.current_user_name", return_value="Usuario"),
+            patch(
+                "migration_app.ui.validate_destination",
+                side_effect=OSError("validación de prueba"),
+            ) as validate,
+        ):
+            app._start_backup()
+
+        validate.assert_called_once_with(str(destination))
+        self.assertIn(str(destination), app.network_path_note.value)
+        app.page.update.assert_called_once_with()
+        app._show_error.assert_called_once()
+
 
 class NetworkDiscoveryDispatchTests(unittest.TestCase):
     def test_network_worker_dispatches_completion_on_ui_loop(self):
@@ -262,7 +291,98 @@ class NetworkDiscoveryDispatchTests(unittest.TestCase):
             app._ui_loop.close()
 
 
+class NetworkPackageDetectionTests(unittest.TestCase):
+    def test_single_discovered_share_is_selected_and_shows_unique_destination(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.action = "backup"
+        app.method = "network"
+        app.network_discovery_button = SimpleNamespace(disabled=True)
+        app.network_share_dropdown = SimpleNamespace(options=[], value=None, visible=False)
+        app.network_discovery_status = SimpleNamespace(value="", visible=False)
+        app.network_path_field = SimpleNamespace(value="")
+        app.network_path_note = SimpleNamespace(value="")
+        app.network_package_dropdown = SimpleNamespace(options=[], value=None)
+        app.network_package_status = SimpleNamespace(value="")
+        app.auto_exchange_folder = SimpleNamespace(value=True)
+        app._migration_folder_name = Mock(return_value="Migracion_PC")
+        app.page = SimpleNamespace(update=Mock(), run_thread=Mock())
+
+        asyncio.run(app._complete_network_discovery([r"\\servidor\traspasos"], []))
+
+        self.assertEqual(app.network_share_dropdown.value, r"\\servidor\traspasos")
+        self.assertEqual(app.network_path_field.value, r"\\servidor\traspasos")
+        self.assertIn(
+            r"\\servidor\traspasos\Migracion_PC",
+            app.network_path_note.value,
+        )
+        app.page.update.assert_called_once_with()
+
+    def test_selected_share_detects_and_uses_its_unique_package(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "share"
+            package = root / "Migracion_PC"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").write_text("script", encoding="utf-8")
+            (scripts / "restauracion_config.json").write_text("{}", encoding="utf-8")
+            target_profile = Path(temporary) / "target"
+            app = MigrationApp.__new__(MigrationApp)
+            app.method = "network"
+            app.action = "restore"
+            app.network_path_field = SimpleNamespace(value=str(root))
+            app.network_package_dropdown = SimpleNamespace(
+                options=[],
+                value=None,
+                visible=False,
+            )
+            app.network_package_status = SimpleNamespace(value="", visible=False)
+            app._log = Mock()
+            app.restore_confirmation = SimpleNamespace(value=True)
+            app._restore_target_profile = Mock(return_value=target_profile)
+            app._begin = Mock()
+            app._show_error = Mock()
+            app.tracer = _mock_step_tracer()
+            app.page = SimpleNamespace(run_thread=Mock(), update=Mock())
+
+            app._on_network_share_select(
+                SimpleNamespace(control=SimpleNamespace(value=str(root)))
+            )
+            app.page.run_thread.assert_called_once_with(
+                app._network_package_discovery_worker,
+                str(root),
+            )
+            asyncio.run(app._complete_network_package_discovery(
+                str(root),
+                [package],
+                "",
+            ))
+            app._start_restore()
+
+        self.assertEqual(app.network_package_dropdown.value, str(package))
+        self.assertEqual(app.page.run_thread.call_args.args[1], package)
+        app._show_error.assert_not_called()
+
+
 class DockingRestoreTests(unittest.TestCase):
+    def test_browser_process_check_reads_tasklist_csv(self):
+        tasklist = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '"chrome.exe","1234","Console","1","1,234 K"\r\n'
+                '"msedge.exe","5678","Console","1","2,345 K"\r\n'
+                '"explorer.exe","9012","Console","1","4,567 K"\r\n'
+            ),
+            stderr="",
+        )
+        with (
+            patch("migration_app.ui.platform.system", return_value="Windows"),
+            patch("migration_app.ui.subprocess.run", return_value=tasklist) as run_process,
+        ):
+            names = MigrationApp._open_browser_process_names()
+
+        self.assertEqual(names, ("chrome", "msedge"))
+        self.assertEqual(run_process.call_args.args[0], ["tasklist.exe", "/FO", "CSV", "/NH"])
+
     def test_docking_enables_action_and_restore_confirmation(self):
         app = MigrationApp.__new__(MigrationApp)
         app.method = "docking"
@@ -284,6 +404,8 @@ class DockingRestoreTests(unittest.TestCase):
         app.network_discovery_button = SimpleNamespace(visible=True)
         app.network_share_dropdown = SimpleNamespace(visible=True, options=[])
         app.network_discovery_status = SimpleNamespace(visible=True, value="")
+        app.network_package_dropdown = SimpleNamespace(visible=True, options=[])
+        app.network_package_status = SimpleNamespace(visible=True, value="")
         app.network_source_text = SimpleNamespace(visible=True)
         app.backup_options = SimpleNamespace(visible=True)
         app.browser_options_card = SimpleNamespace(visible=True)
@@ -305,6 +427,7 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertTrue(app.restore_card.visible)
         self.assertTrue(app.restore_confirmation.value)
         self.assertFalse(app.backup_options.visible)
+        self.assertFalse(app.browser_options_card.visible)
         self.assertEqual(app.docking_destination_field.label, "Carpeta del paquete para restaurar")
 
         app.action_dropdown = SimpleNamespace(options=[])
@@ -323,6 +446,7 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertIn("raíz", app.docking_destination_field.hint_text)
         self.assertTrue(app.docking_source_section.visible)
         self.assertFalse(app.docking_restore_section.visible)
+        self.assertTrue(app.browser_options_card.visible)
 
     def test_intermediate_discovery_handles_long_paths_and_winerror_three(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -361,7 +485,7 @@ class DockingRestoreTests(unittest.TestCase):
             scripts = package / "06_Scripts_Windows11"
             scripts.mkdir(parents=True)
             (scripts / "Restaurar_Windows11.ps1").touch()
-            (scripts / "restauracion_config.json").touch()
+            (scripts / "restauracion_config.json").write_text("{}", encoding="utf-8")
             target_profile = Path(temporary) / "target-profile"
             app = MigrationApp.__new__(MigrationApp)
             app.method = "docking"
@@ -390,8 +514,42 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[0], app._restore_worker)
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
+            self.assertEqual(len(args), 4)
             inspect_materials.assert_not_called()
             app._show_error.assert_not_called()
+
+    def test_restore_does_not_start_while_browser_profiles_are_open(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").write_text("script", encoding="utf-8")
+            (scripts / "restauracion_config.json").write_text(
+                json.dumps({"navegadores": {"Chrome": {"archivos": []}}}),
+                encoding="utf-8",
+            )
+            app = MigrationApp.__new__(MigrationApp)
+            app.method = "docking"
+            app.docking_destination_field = SimpleNamespace(value=str(package))
+            app.restore_confirmation = SimpleNamespace(value=True)
+            app._restore_target_profile = Mock(return_value=Path(temporary) / "target")
+            app._begin = Mock()
+            app._show_error = Mock()
+            app.tracer = Mock()
+            app.page = SimpleNamespace(run_thread=Mock())
+
+            with patch.object(
+                MigrationApp,
+                "_open_browser_process_names",
+                return_value=("chrome",),
+            ):
+                app._start_restore()
+
+        app._show_error.assert_called_once()
+        self.assertIn("Chrome", app._show_error.call_args.args[0])
+        self.assertIn("No se ha iniciado", app._show_error.call_args.args[0])
+        app._begin.assert_not_called()
+        app.page.run_thread.assert_not_called()
 
     def test_docking_restore_detects_a_unique_local_package(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -687,7 +845,7 @@ class RetrySummaryTests(unittest.TestCase):
 
         self.assertEqual(reader.join_timeout, 5)
 
-    def test_clean_restore_preserves_package_and_cleans_local_transaction_data(self):
+    def test_clean_restore_removes_package_and_local_transaction_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             target = root / "target"
@@ -741,9 +899,8 @@ class RetrySummaryTests(unittest.TestCase):
 
             summary = app._finish.call_args.args[0]
             self.assertEqual(summary["estado"], "Completado")
-            self.assertTrue(package.exists())
-            self.assertTrue((package / "datos.txt").is_file())
-            self.assertIn("paquete de migración se conservó", summary["bloques"][0]["detalle"])
+            self.assertFalse(package.exists())
+            self.assertIn("se eliminó el paquete de origen", summary["bloques"][0]["detalle"])
             self.assertFalse(runtime.parent.exists())
             app.tracer.delete_diagnostics.assert_called_once_with()
 
@@ -980,11 +1137,64 @@ class CleanupPromptTests(unittest.TestCase):
         action_labels = [action.content for action in dialog.actions]
         self.assertEqual(action_labels, ["Cerrar"])
 
+    def test_starting_cleanup_closes_confirmation_before_showing_progress(self):
+        events = []
+        app = MigrationApp.__new__(MigrationApp)
+        app._cleanup_target_package = Path("C:/Migracion_Test")
+        app.cancel_event = threading.Event()
+        app.cancel_button = SimpleNamespace(visible=True)
+        app._begin = lambda message: events.append(("begin", message))
+        app.page = SimpleNamespace(
+            pop_dialog=lambda: events.append(("pop", None)),
+            update=lambda: events.append(("update", None)),
+            run_thread=lambda *args: events.append(("thread", args)),
+        )
+
+        app._start_data_cleanup(Path("C:/Users/Test"))
+
+        self.assertEqual(events[0], ("pop", None))
+        self.assertEqual(events[1][0], "begin")
+        self.assertEqual(events[-1][0], "thread")
+        self.assertEqual(events[-1][1][2], Path("C:/Migracion_Test"))
+
+    def test_cleanup_completion_sets_finished_status_and_full_progress(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app._progress_clock_id = 0
+        app.start_button = SimpleNamespace(disabled=True)
+        app.cancel_button = SimpleNamespace(visible=True, disabled=True)
+        app.cleanup_button = SimpleNamespace(disabled=True)
+        app.progress = SimpleNamespace(value=0.4)
+        app.status_text = SimpleNamespace(value="")
+        app.page = SimpleNamespace(update=Mock())
+        app._update_undo_availability = Mock()
+        app._render_progress_clock = Mock()
+        messages = []
+
+        async def append_log(message):
+            messages.append(message)
+
+        app._append_log = append_log
+        asyncio.run(app._finish_data_cleanup(
+            Path("C:/Users/Test"),
+            True,
+            True,
+            True,
+            [],
+        ))
+
+        self.assertEqual(app.status_text.value, "Borrado terminado")
+        self.assertEqual(app.progress.value, 1.0)
+        self.assertFalse(app.start_button.disabled)
+        self.assertFalse(app.cancel_button.visible)
+        self.assertFalse(app.cleanup_button.disabled)
+        self.assertIn("Paquete eliminado: sí", messages[0])
+
 
 class UiLifecycleGuardTests(unittest.TestCase):
     def test_finish_and_error_paths_work_before_controls_are_attached(self):
         app = MigrationApp.__new__(MigrationApp)
         app.tracer = _mock_step_tracer()
+        app.status_text = SimpleNamespace(value="")
         app._restore_transfer_materials = {
             "documentos": [],
             "importaciones_navegador": [],
@@ -993,10 +1203,13 @@ class UiLifecycleGuardTests(unittest.TestCase):
 
         asyncio.run(app._finish_on_ui({
             "estado": "Completado",
+            "operacion": "backup",
             "fallos": [],
             "avisos": [],
             "bloques": [],
         }))
+        self.assertEqual(app.status_text.value, "Datos copiados")
+
         app._show_error("Falta un dato obligatorio.")
 
         self.assertFalse(app.running)

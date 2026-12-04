@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import csv
 import json
 import os
 import platform
@@ -28,7 +29,6 @@ from .engine import (
     has_windows_profile,
     is_admin,
     list_profiles,
-    open_browser_password_manager,
     relaunch_as_admin,
     _strip_windows_long_path,
     _windows_long_path,
@@ -37,6 +37,7 @@ from .engine import (
 )
 from .support_scripts import (
     RESTORE_PS,
+    delete_generated_package,
     inspect_transfer_materials,
 )
 from .transactions import (
@@ -59,6 +60,7 @@ class MigrationApp:
         self._active_transaction = None
         self._active_operation = None
         self._cleanup_target_profile = current_profile()
+        self._cleanup_target_package = None
         self._exit_confirmation_open = False
         self._pending_log_messages = []
         self._pending_log_lock = threading.Lock()
@@ -326,6 +328,8 @@ class MigrationApp:
         self.network_path_field = ft.TextField(
             label="Ruta UNC de la carpeta compartida",
             hint_text=r"Ejemplo: \\equipo\recurso",
+            on_change=self._on_network_path_change,
+            on_submit=self._on_network_path_submit,
             expand=True,
             dense=True,
         )
@@ -347,9 +351,24 @@ class MigrationApp:
             size=11,
             color=ft.Colors.BLUE_GREY_600,
         )
+        self.network_package_dropdown = ft.Dropdown(
+            label="Paquete detectado en la carpeta compartida",
+            hint_text="Selecciona el paquete que quieres restaurar",
+            options=[],
+            visible=False,
+            on_select=self._on_network_package_select,
+            expand=True,
+        )
+        self.network_package_status = ft.Text(
+            "",
+            size=11,
+            color=ft.Colors.BLUE_GREY_600,
+            visible=False,
+        )
         self.auto_exchange_folder = ft.Checkbox(
             label="Crear dentro una carpeta única Migracion_<Equipo>",
             value=False,
+            on_change=self._on_auto_exchange_folder_change,
         )
         self.network_path_note = ft.Text(
             "En restauración, indica la ruta UNC del paquete; en extracción, la carpeta compartida base.",
@@ -380,6 +399,8 @@ class MigrationApp:
                     ),
                     self.network_share_dropdown,
                     self.network_discovery_status,
+                    self.network_package_dropdown,
+                    self.network_package_status,
                     self.network_source_text,
                     self.auto_exchange_folder,
                     self.network_path_note,
@@ -704,6 +725,8 @@ class MigrationApp:
         if self.method == "intermediate":
             self._refresh_intermediate_packages()
             self._suggest_intermediate_destination()
+        elif self.method == "network":
+            self._update_network_destination_note()
         self.page.update()
 
     def _on_action_change(self, event):
@@ -720,6 +743,11 @@ class MigrationApp:
                 self._refresh_docking_packages()
             else:
                 self._update_docking_destination_note()
+        elif self.method == "network":
+            if self.action == "restore":
+                self._refresh_network_packages()
+            else:
+                self._update_network_destination_note()
         self.page.update()
 
     def _set_action_options(self):
@@ -763,15 +791,25 @@ class MigrationApp:
         self.intermediate_restore_section.visible = intermediate and self.action == "restore"
         self.auto_exchange_folder.visible = network and self.action == "backup"
         self.network_path_field.label = (
-            "Ruta UNC del paquete de migración"
-            if self.action == "restore" else "Ruta UNC de la carpeta compartida"
+            "Carpeta compartida o paquete para restaurar"
+            if restoring else "Ruta UNC de la carpeta compartida"
+        )
+        self.network_path_field.hint_text = (
+            r"Indica la carpeta compartida y pulsa Intro para buscar paquetes"
+            if restoring else r"Ejemplo: \\equipo\recurso"
         )
         self.network_discovery_button.visible = network
         self.network_share_dropdown.visible = network and bool(self.network_share_dropdown.options)
         self.network_discovery_status.visible = network and bool(self.network_discovery_status.value)
+        self.network_package_dropdown.visible = (
+            network and restoring and bool(self.network_package_dropdown.options)
+        )
+        self.network_package_status.visible = network and restoring and bool(
+            self.network_package_status.value
+        )
         self.network_source_text.visible = network and self.action == "backup"
         self.backup_options.visible = extracting
-        self.browser_options_card.visible = intermediate or network
+        self.browser_options_card.visible = extracting and (docking or intermediate or network)
         self.restore_card.visible = restoring
         self.restore_confirmation.value = False if not restoring else self.restore_confirmation.value
         self.start_button.disabled = self.method is None or self.running
@@ -891,13 +929,25 @@ class MigrationApp:
         self.network_share_dropdown.options = [
             ft.DropdownOption(key=share, text=share) for share in unique_shares
         ]
-        self.network_share_dropdown.value = None
+        self.network_share_dropdown.value = (
+            unique_shares[0] if len(unique_shares) == 1 else None
+        )
         self.network_share_dropdown.visible = bool(unique_shares)
         if unique_shares:
-            self.network_discovery_status.value = (
-                "{} carpeta(s) compartida(s) encontrada(s). Selecciona una o escribe otra ruta UNC."
-                .format(len(unique_shares))
-            )
+            if len(unique_shares) == 1:
+                self.network_path_field.value = unique_shares[0]
+                if self.action == "restore":
+                    self._refresh_network_packages()
+                else:
+                    self._update_network_destination_note()
+                self.network_discovery_status.value = (
+                    "Se seleccionó automáticamente la única carpeta compartida encontrada."
+                )
+            else:
+                self.network_discovery_status.value = (
+                    "{} carpetas compartidas encontradas. Selecciona una o escribe otra ruta UNC."
+                    .format(len(unique_shares))
+                )
             if errors:
                 self.network_discovery_status.value += (
                     " Algunas no se pudieron consultar; el descubrimiento o el firewall pueden impedirlo."
@@ -917,7 +967,183 @@ class MigrationApp:
 
     def _on_network_share_select(self, event):
         self.network_path_field.value = event.control.value
+        self.network_package_dropdown.options = []
+        self.network_package_dropdown.value = None
+        if self.action == "restore":
+            self._refresh_network_packages()
+        else:
+            self._update_network_destination_note()
         self.page.update()
+
+    def _on_network_path_change(self, _event):
+        self.network_package_dropdown.options = []
+        self.network_package_dropdown.value = None
+        self.network_package_dropdown.visible = False
+        if self.action == "restore":
+            self.network_package_status.value = (
+                "Pulsa Intro para buscar paquetes en esta carpeta compartida."
+            )
+            self.network_package_status.visible = True
+        else:
+            self._update_network_destination_note()
+        self.page.update()
+
+    def _on_network_path_submit(self, _event):
+        if self.action == "restore":
+            self._refresh_network_packages()
+        else:
+            self._update_network_destination_note()
+        self.page.update()
+
+    def _on_network_package_select(self, event):
+        package = event.control.value
+        if package:
+            self.network_package_status.value = "Paquete seleccionado: {}".format(package)
+            self.page.update()
+
+    def _on_auto_exchange_folder_change(self, _event):
+        self._update_network_destination_note()
+        self.page.update()
+
+    def _update_network_destination_note(self, destination=None):
+        base = (self.network_path_field.value or "").strip()
+        if self.action == "restore":
+            self.network_path_note.value = (
+                "Selecciona un paquete detectado o indica su carpeta UNC y pulsa Intro para buscar."
+            )
+        elif not base:
+            self.network_path_note.value = (
+                "Indica la carpeta compartida. Puedes crear el paquete en su raíz o dentro "
+                "de una carpeta única."
+            )
+        elif self.auto_exchange_folder.value:
+            target = destination or Path(base) / self._migration_folder_name()
+            self.network_path_note.value = (
+                "Paquete sugerido: {}. Si ya existe, se añadirá un sufijo para no sobrescribirlo."
+                .format(target)
+            )
+        else:
+            target = Path(destination) if destination else Path(base)
+            self.network_path_note.value = (
+                "Paquete: {} | Informes: {}.".format(
+                    target,
+                    target / "00_Informe_Equipo",
+                )
+            )
+
+    def _refresh_network_packages(self, base=None):
+        base_value = (base or self.network_path_field.value or "").strip()
+        if not base_value:
+            self.network_package_dropdown.options = []
+            self.network_package_dropdown.value = None
+            self.network_package_dropdown.visible = False
+            self.network_package_status.value = (
+                "Selecciona una carpeta compartida o indica una ruta UNC."
+            )
+            self.network_package_status.visible = (
+                self.method == "network" and self.action == "restore"
+            )
+            return
+        self.network_package_dropdown.options = []
+        self.network_package_dropdown.value = None
+        self.network_package_dropdown.visible = False
+        self.network_package_status.value = "Buscando paquetes en la carpeta compartida…"
+        self.network_package_status.visible = (
+            self.method == "network" and self.action == "restore"
+        )
+        self.page.run_thread(self._network_package_discovery_worker, base_value)
+
+    def _network_package_discovery_worker(self, base_value):
+        error = ""
+        try:
+            packages = self._discover_intermediate_packages(Path(base_value))
+        except (OSError, ValueError) as exc:
+            packages = []
+            error = str(exc)
+        self._schedule_ui_task(
+            self._complete_network_package_discovery,
+            base_value,
+            packages,
+            error,
+        )
+
+    async def _complete_network_package_discovery(self, base_value, packages, error):
+        if self.method != "network" or self.action != "restore":
+            return
+        if Path(base_value) != Path((self.network_path_field.value or "").strip()):
+            return
+        if error:
+            self.network_package_dropdown.options = []
+            self.network_package_dropdown.value = None
+            self.network_package_dropdown.visible = False
+            self.network_package_status.value = (
+                "No se pudo revisar la carpeta compartida: " + error
+            )
+            self.network_package_status.visible = True
+            self.page.update()
+            return
+        root = Path(base_value)
+        previous = self.network_package_dropdown.value
+        paths = [str(package) for package in packages]
+        detected_paths = set(paths)
+        if previous and previous not in paths:
+            try:
+                Path(previous).relative_to(root)
+                if self._is_migration_package(previous):
+                    paths.append(previous)
+            except (OSError, ValueError):
+                pass
+        options = []
+        for path in paths:
+            try:
+                relative = Path(path).relative_to(root)
+                label = str(relative) if relative.parts else "(raíz compartida)"
+            except ValueError:
+                label = path
+            if previous == path and path not in detected_paths:
+                label += " (selección manual)"
+            options.append(ft.DropdownOption(key=path, text=label))
+        self.network_package_dropdown.options = options
+        if previous in paths:
+            self.network_package_dropdown.value = previous
+        elif len(paths) == 1:
+            self.network_package_dropdown.value = paths[0]
+        else:
+            self.network_package_dropdown.value = None
+        if paths:
+            self.network_package_status.value = (
+                "Paquete seleccionado automáticamente."
+                if len(paths) == 1 else
+                "{} paquetes encontrados; selecciona el que quieras restaurar.".format(
+                    len(paths)
+                )
+            )
+        else:
+            self.network_package_status.value = (
+                "No se encontraron paquetes en la raíz ni en los dos primeros niveles."
+            )
+        self.network_package_dropdown.visible = (
+            self.method == "network" and self.action == "restore" and bool(paths)
+        )
+        self.network_package_status.visible = (
+            self.method == "network" and self.action == "restore"
+        )
+        self.page.update()
+
+    def _add_manual_network_package(self, package):
+        package = Path(package)
+        path = str(package)
+        options = list(self.network_package_dropdown.options or [])
+        if not any(option.key.casefold() == path.casefold() for option in options):
+            options.append(
+                ft.DropdownOption(
+                    key=path,
+                    text="{} (selección manual)".format(package.name),
+                )
+            )
+        self.network_package_dropdown.options = options
+        self.network_package_dropdown.value = path
+        self.network_package_status.value = "Paquete seleccionado manualmente."
 
     def refresh_volumes(self):
         try:
@@ -1427,7 +1653,16 @@ class MigrationApp:
                     self.intermediate_destination_field.value = selected
                     self._intermediate_default_destination = ""
             elif self.method == "network":
-                self.network_path_field.value = selected
+                if self.action == "restore" and self._is_migration_package(selected):
+                    self._add_manual_network_package(selected)
+                else:
+                    self.network_path_field.value = selected
+                    self.network_package_dropdown.options = []
+                    self.network_package_dropdown.value = None
+                    if self.action == "restore":
+                        self._refresh_network_packages(selected)
+                    else:
+                        self._update_network_destination_note()
             self.page.update()
 
     def _on_export_pfx_change(self, _event):
@@ -1519,6 +1754,8 @@ class MigrationApp:
                 destination = base
                 if self.auto_exchange_folder.value:
                     destination = str(self._unique_package_directory(base))
+                self._update_network_destination_note(destination)
+                self.page.update()
                 profile_path = current_profile()
                 profile_name = current_user_name()
                 source_root = Path(profile_path.anchor)
@@ -1556,6 +1793,46 @@ class MigrationApp:
         self._active_operation = "backup"
         self.page.run_thread(self._backup_worker, *params, previous_summary)
 
+    @staticmethod
+    def _open_browser_process_names():
+        if platform.system() != "Windows":
+            return ()
+        startupinfo = None
+        creationflags = 0
+        if hasattr(subprocess, "STARTUPINFO"):
+            startupinfo = subprocess.STARTUPINFO()
+            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            startupinfo.wShowWindow = subprocess.SW_HIDE
+            creationflags = subprocess.CREATE_NO_WINDOW
+        try:
+            result = subprocess.run(
+                ["tasklist.exe", "/FO", "CSV", "/NH"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                startupinfo=startupinfo,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MigrationError(
+                "No se pudo comprobar si hay navegadores abiertos: {}".format(exc)
+            ) from exc
+        if result.returncode != 0 or not result.stdout.strip():
+            detail = result.stderr.strip() or result.stdout.strip() or "salida vacía"
+            raise MigrationError(
+                "No se pudo comprobar si hay navegadores abiertos: {}".format(detail)
+            )
+        browser_processes = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+        names = set()
+        for row in csv.reader(result.stdout.splitlines()):
+            if row and row[0].casefold() in browser_processes:
+                names.add(row[0][:-4])
+        return tuple(sorted(names, key=str.casefold))
+
     def _start_restore(self):
         self.tracer.clear_issues()
         validation_token = self.tracer.begin_step(
@@ -1572,7 +1849,14 @@ class MigrationApp:
                 if not package_value:
                     raise MigrationError("Selecciona la carpeta del paquete que quieres restaurar.")
             elif self.method == "network":
-                package_value = self.network_path_field.value
+                package_selector = getattr(self, "network_package_dropdown", None)
+                selected_package = getattr(package_selector, "value", None)
+                package_options = getattr(package_selector, "options", [])
+                if not selected_package and package_options:
+                    raise MigrationError(
+                        "Selecciona uno de los paquetes encontrados en la carpeta compartida."
+                    )
+                package_value = selected_package or self.network_path_field.value
             else:
                 raise MigrationError("La restauración está disponible para unidad intermedia o red.")
             package = Path((package_value or "").strip())
@@ -1583,10 +1867,45 @@ class MigrationApp:
                     "La carpeta elegida no es un paquete completo: falta el script de restauración "
                     "o restauracion_config.json.",
                 )
+            config_path = package / "06_Scripts_Windows11" / "restauracion_config.json"
+            try:
+                with config_path.open("r", encoding="utf-8-sig") as config_file:
+                    config = json.load(config_file)
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise MigrationError(
+                    "No se pudo leer la configuración del paquete de restauración: {}".format(exc)
+                ) from exc
+            if not isinstance(config, dict):
+                raise MigrationError("La configuración del paquete de restauración no es válida.")
+            browser_data = config.get("navegadores")
+            if browser_data is None:
+                browser_data = {}
+            if not isinstance(browser_data, dict):
+                raise MigrationError("La lista de perfiles de navegador del paquete no es válida.")
+            if browser_data or config.get("marcadores"):
+                open_browsers = self._open_browser_process_names()
+                if open_browsers:
+                    browser_labels = {
+                        "chrome": "Chrome",
+                        "msedge": "Microsoft Edge",
+                        "brave": "Brave",
+                        "firefox": "Firefox",
+                    }
+                    raise MigrationError(
+                        "Cierra completamente estos navegadores antes de restaurar sus marcadores: "
+                        "{}. No se ha iniciado la restauración; vuelve a pulsar Restaurar cuando "
+                        "estén cerrados.".format(
+                            ", ".join(
+                                browser_labels.get(name.casefold(), name)
+                                for name in open_browsers
+                            )
+                        )
+                    )
             if not self.restore_confirmation.value:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
             self._cleanup_target_profile = target_profile
+            self._cleanup_target_package = package
         except (AttributeError, MigrationError, OSError) as exc:
             self.tracer.end_step(
                 validation_token, "error", str(exc), error=exc,
@@ -1613,7 +1932,6 @@ class MigrationApp:
             self._restore_worker,
             package,
             target_profile,
-            bool(self.open_password_manager.value),
             transaction_id,
         )
 
@@ -1654,7 +1972,7 @@ class MigrationApp:
                 browser = item.get("navegador") or "navegador por identificar"
                 if browser == "Firefox" and item.get("tipo") == "marcadores":
                     instruction = (
-                        "Firefox abre su perfil si hace falta; use Ctrl+Shift+O > "
+                        "Abra Firefox y use Ctrl+Shift+O > "
                         "Importar y respaldar > Importar marcadores desde HTML."
                     )
                 elif item.get("tipo") == "contraseñas":
@@ -1853,7 +2171,7 @@ class MigrationApp:
 
     def _restore_worker(
         self, package: Path, target_profile: Path,
-        open_password_manager=False, transaction_id="",
+        transaction_id="",
     ):
         start = time.monotonic()
         runtime_script = None
@@ -2144,21 +2462,7 @@ class MigrationApp:
                     summary["avisos"].append(
                         "La restauración terminó con incidencias; consulte la traza detallada."
                     )
-            if (
-                open_password_manager and restoring_current_user and not cancelled
-                and not transfer_materials.get("importaciones_navegador")
-            ):
-                opened = open_browser_password_manager(self._log)
-                if not opened:
-                    summary["avisos"].append(
-                        "No se pudo abrir un navegador compatible; abra manualmente los ajustes de "
-                        "contraseñas para importar el CSV."
-                    )
-            elif open_password_manager and not cancelled:
-                summary["avisos"].append(
-                    "No se abrieron los ajustes del navegador porque se seleccionó otro usuario; "
-                    "hágalo desde la sesión de ese usuario."
-                )
+
             if summary["avisos"] and summary["estado"] == "Completado":
                 summary["estado"] = "Completado con avisos"
                 summary["bloques"][0]["estado"] = "Completado con avisos"
@@ -2215,23 +2519,43 @@ class MigrationApp:
         ):
             cleanup_errors = []
             try:
-                transactions_removed = delete_all_transactions(target_profile)
-                self._log(
-                    "Transacciones de AppData eliminadas."
-                    if transactions_removed else
-                    "No había transacciones de AppData que eliminar."
-                )
+                if delete_all_transactions(target_profile):
+                    self._log("Transacciones de AppData eliminadas.")
+                else:
+                    self._log("No había transacciones de AppData que eliminar.")
             except (OSError, ValueError) as exc:
                 cleanup_errors.append("No se pudieron eliminar las transacciones: {}".format(exc))
             try:
-                diagnostics_removed = self.tracer.delete_diagnostics()
-                self._log(
-                    "Diagnósticos de AppData eliminados."
-                    if diagnostics_removed else
-                    "No había diagnósticos de AppData que eliminar."
-                )
+                if self.tracer.delete_diagnostics():
+                    self._log("Diagnósticos de AppData eliminados.")
+                else:
+                    self._log("No había diagnósticos de AppData que eliminar.")
             except (OSError, ValueError) as exc:
                 cleanup_errors.append("No se pudieron eliminar los diagnósticos: {}".format(exc))
+            if not cleanup_errors:
+                try:
+                    if package.exists():
+                        if delete_generated_package(package):
+                            self._log(
+                                "Paquete de origen eliminado tras completar la restauración: "
+                                + str(package)
+                            )
+                        else:
+                            cleanup_errors.append(
+                                "El paquete de origen no se eliminó porque no es una carpeta "
+                                "Migracion_ válida."
+                            )
+                    else:
+                        self._log("El paquete de origen ya no estaba disponible para eliminar.")
+                except (OSError, ValueError) as exc:
+                    cleanup_errors.append(
+                        "No se pudo eliminar el paquete de origen: {}".format(exc)
+                    )
+            else:
+                self._log(
+                    "El paquete de origen se conserva porque no se completó la limpieza "
+                    "de transacciones o diagnósticos."
+                )
             if cleanup_errors:
                 summary["estado"] = "Completado con avisos"
                 summary["bloques"][0]["estado"] = "Completado con avisos"
@@ -2241,16 +2565,12 @@ class MigrationApp:
                 summary["avisos"].extend(cleanup_errors)
                 summary["recomendacion_general"] = (
                     "Revise los avisos de limpieza. Los archivos restaurados se conservaron; "
-                    "el origen solo se elimina cuando puede validarse como carpeta de paquete "
-                    "independiente."
+                    "el paquete de origen se mantiene si no pudo validarse o eliminarse."
                 )
             else:
-                self._log(
-                    "Se conservaron el paquete de migración y sus archivos de origen."
-                )
                 summary["bloques"][0]["detalle"] += (
-                    " Se eliminaron las transacciones y los diagnósticos; "
-                    "el paquete de migración se conservó."
+                    " Los datos se restauraron y se eliminó el paquete de origen, además de "
+                    "las transacciones y los diagnósticos locales."
                 )
         self._finish(summary)
 
@@ -2360,6 +2680,13 @@ class MigrationApp:
         if self.running:
             return
         profile = Path(self._cleanup_target_profile)
+        package = getattr(self, "_cleanup_target_package", None)
+        package_message = (
+            "\nTambién se eliminará este paquete de migración si sigue siendo válido:\n{}"
+            .format(package)
+            if package else
+            "\nNo hay ningún paquete de migración seleccionado para eliminar."
+        )
 
         async def start_data_cleanup(_event):
             self._ui_loop = asyncio.get_running_loop()
@@ -2373,8 +2700,8 @@ class MigrationApp:
                     "Se borrarán todos los diagnósticos guardados en AppData\\Local y todas "
                     "las transacciones guardadas para el perfil:\n{}\n\n"
                     "Esto elimina los registros y copias de seguridad y ya no permitirá "
-                    "deshacer esas restauraciones. No se borrarán los archivos restaurados "
-                    "ni el paquete de traspaso.".format(profile),
+                    "deshacer esas restauraciones. No se borrarán los archivos restaurados."
+                    "{}".format(profile, package_message),
                     selectable=True,
                 ),
                 actions=[
@@ -2392,36 +2719,59 @@ class MigrationApp:
         )
 
     def _start_data_cleanup(self, profile):
+        page = getattr(self, "page", None)
+        pop_dialog = getattr(page, "pop_dialog", None)
+        if callable(pop_dialog):
+            pop_dialog()
         self._cleanup_target_profile = Path(profile)
         self.cancel_event.clear()
         self._active_operation = "cleanup"
-        self._begin("Eliminando diagnósticos y registros de restauración…")
+        self._begin("Eliminando transacciones, diagnósticos y paquete de migración…")
         self.cancel_button.visible = False
         self.page.update()
-        self.page.run_thread(self._cleanup_worker, self._cleanup_target_profile)
+        self.page.run_thread(
+            self._cleanup_worker,
+            self._cleanup_target_profile,
+            getattr(self, "_cleanup_target_package", None),
+        )
 
-    def _cleanup_worker(self, profile):
+    def _cleanup_worker(self, profile, package=None):
         errors = []
         transactions_removed = None
         diagnostics_removed = None
+        package_removed = None
+        self._step_progress("Eliminando registros de deshacer…")
         try:
             transactions_removed = delete_all_transactions(profile)
         except (OSError, ValueError) as exc:
             errors.append("Transacciones: " + str(exc))
+        self._step_progress("Eliminando diagnósticos locales…")
         try:
             diagnostics_removed = self.tracer.delete_diagnostics()
         except (OSError, ValueError) as exc:
             errors.append("Diagnósticos: " + str(exc))
+        if package is not None:
+            self._step_progress("Eliminando el paquete de migración…")
+            try:
+                package_removed = delete_generated_package(package)
+                if not package_removed and Path(package).exists():
+                    errors.append(
+                        "El paquete sigue existiendo, pero no se validó como carpeta Migracion_ segura."
+                    )
+            except (OSError, ValueError) as exc:
+                errors.append("Paquete de migración: " + str(exc))
         self._schedule_ui_task(
             self._finish_data_cleanup,
             profile,
             transactions_removed,
             diagnostics_removed,
+            package_removed,
             errors,
         )
 
     async def _finish_data_cleanup(
-        self, profile, transactions_removed, diagnostics_removed, errors,
+        self, profile, transactions_removed, diagnostics_removed,
+        package_removed, errors,
     ):
         self.running = False
         self._active_operation = None
@@ -2434,20 +2784,39 @@ class MigrationApp:
         self._update_undo_availability()
         transactions_status = self._cleanup_status(transactions_removed)
         diagnostics_status = self._cleanup_status(diagnostics_removed)
+        package_status = (
+            "no seleccionado" if package_removed is None else
+            "sí" if package_removed else
+            "no existía o no era un paquete válido"
+        )
+        if package_removed:
+            self._cleanup_target_package = None
         if errors:
             self.status_text.value = "Borrado incompleto"
             message = (
                 "No se pudieron borrar todos los datos locales. Transacciones eliminadas: {}. "
-                "Diagnósticos de AppData\\Local eliminados: {}. {}"
-            ).format(transactions_status, diagnostics_status, " | ".join(errors))
+                "Diagnósticos de AppData\\Local eliminados: {}. Paquete eliminado: {}. {}"
+            ).format(
+                transactions_status,
+                diagnostics_status,
+                package_status,
+                " | ".join(errors),
+            )
         else:
-            self.status_text.value = "Datos locales eliminados"
+            self.status_text.value = "Borrado terminado"
             message = (
                 "Datos locales eliminados. Transacciones eliminadas: {}. "
-                "Diagnósticos de AppData\\Local eliminados: {}. "
-                "No se borraron archivos restaurados ni el paquete. "
+                "Diagnósticos de AppData\\Local eliminados: {}. Paquete eliminado: {}. "
+                "Los archivos restaurados no se modificaron. "
                 "Los diagnósticos no se guardarán de nuevo hasta reiniciar la aplicación."
-            ).format(transactions_status, diagnostics_status)
+            ).format(transactions_status, diagnostics_status, package_status)
+        progress_control = getattr(self, "progress", None)
+        if progress_control is not None:
+            progress_control.value = 1.0
+        self._remaining_at_update = 0
+        self._remaining_updated_at = time.monotonic()
+        if progress_control is not None or getattr(self, "transfer_time_text", None) is not None:
+            self._render_progress_clock(update=False)
         await self._append_log(message)
         self.page.update()
 
@@ -2775,6 +3144,11 @@ class MigrationApp:
             summary.get("estado") in {"Completado", "Completado con avisos"}
             or str(summary.get("estado", "")).startswith("Deshecho")
         )
+        if (
+            summary.get("operacion") == "restore"
+            and summary.get("estado") == "Completado"
+        ):
+            self._cleanup_target_package = None
         progress_control = getattr(self, "progress", None)
         if getattr(self, "_remaining_at_update", None) is None:
             self._elapsed_at_update = 0
@@ -2784,10 +3158,17 @@ class MigrationApp:
             self._remaining_at_update = 0
             self._remaining_updated_at = time.monotonic()
         estado = str(summary.get("estado", "Fallido"))
+        operation = summary.get("operacion")
         if estado == "Completado":
-            status_message = "Proceso completado"
+            status_message = {
+                "backup": "Datos copiados",
+                "restore": "Datos restaurados",
+            }.get(operation, "Proceso completado")
         elif estado == "Completado con avisos":
-            status_message = "Proceso completado con avisos"
+            status_message = {
+                "backup": "Copia terminada con avisos",
+                "restore": "Restauración terminada con avisos",
+            }.get(operation, "Proceso completado con avisos")
         elif estado == "Cancelado":
             status_message = "Tarea cancelada"
         elif estado.startswith("Deshecho"):

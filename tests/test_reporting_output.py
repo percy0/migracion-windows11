@@ -1044,7 +1044,8 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("$excludedTopLevelDirectories", RESTORE_PS)
         self.assertIn("Se omitieron los perfiles de navegador porque siguen abiertos", RESTORE_PS)
         self.assertIn("Copy-RestoreFile $source $target -ReplaceExisting", RESTORE_PS)
-        self.assertIn("chrome://password-manager/settings", RESTORE_PS)
+        self.assertIn("Marcadores HTML pendientes", RESTORE_PS)
+        self.assertNotIn("Start-Process -FilePath", RESTORE_PS)
         self.assertIn("ni se copia al Escritorio", RESTORE_PS)
 
     def test_generated_restore_script_is_utf8_and_has_correct_accents(self):
