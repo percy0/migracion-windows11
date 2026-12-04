@@ -424,8 +424,10 @@ class MigrationApp:
             expand=True,
         )
         self.pfx_note = ft.Text(
-            "Chrome/Edge/Brave: se omiten Login Data, Cookies y cachés; use CSV o sincronización. "
-            "Firefox: se omiten logins.json y key4.db; use Firefox Sync o gestione las claves manualmente.",
+            "Chrome/Edge/Brave: los marcadores se copian; las contraseñas requieren CSV manual o sincronización. "
+            "Firefox: se omiten logins.json y key4.db; use Firefox Sync. "
+            "Los PFX solo se exportan desde almacenes activos y claves exportables; Docking no puede "
+            "acceder a las claves del Windows antiguo desconectado.",
             size=12,
             color=ft.Colors.BLUE_GREY_600,
         )
@@ -457,7 +459,9 @@ class MigrationApp:
         )
         self.browser_options_card = self._card(
             "Opción del navegador",
-            "La exportación o importación del CSV se realiza manualmente.",
+            "Marcadores: copia automática. Contraseñas: CSV manual; expórtalo antes a Descargas "
+            "con el bloque Perfil activado o añádelo al paquete después. El CSV no está cifrado; "
+            "impórtalo y bórralo de forma segura.",
             self.open_password_manager,
             ft.Icons.PASSWORD,
         )
@@ -476,7 +480,9 @@ class MigrationApp:
         self.restore_user_note = ft.Text(
             "Por defecto se usa el usuario actual. Para otro perfil se recomienda ejecutar "
             "la aplicación como administrador; los certificados PFX solo se importan en "
-            "la cuenta con sesión iniciada.",
+            "la cuenta con sesión iniciada. La contraseña del correo no se transfiere: "
+            "vuelve a iniciar sesión en el equipo de destino. Para importar PFX desde el "
+            "paquete, consulta la guía manual y marca la clave como exportable si la opción aparece.",
             size=11,
             color=ft.Colors.BLUE_GREY_700,
         )
@@ -1957,8 +1963,22 @@ class MigrationApp:
                     )
                 elif item.get("tipo") == "contraseñas":
                     instruction = (
-                        "El CSV permanece en el paquete. Confirme la importación en el "
-                        "gestor nativo; no se modifica directamente la base cifrada."
+                        "El CSV permanece en el paquete. Abre la pantalla indicada y "
+                        "elige Importar desde archivo/CSV en el gestor del navegador. "
+                        "Después de verificarlo, elimina el CSV de forma segura."
+                    )
+                elif item.get("navegador") == "Chrome":
+                    instruction = (
+                        "En chrome://bookmarks/, abre el menú y elige Importar marcadores "
+                        "desde HTML."
+                    )
+                elif item.get("navegador") == "Edge":
+                    instruction = (
+                        "En edge://favorites/, abre el menú y elige Importar favoritos."
+                    )
+                elif item.get("navegador") == "Brave":
+                    instruction = (
+                        "En brave://bookmarks/, abre el menú y elige Importar marcadores."
                     )
                 else:
                     instruction = (
@@ -2419,13 +2439,19 @@ class MigrationApp:
             )
             if pfx_count and not restoring_current_user:
                 summary["avisos"].append(
-                    "Se encontraron {} PFX; permanecen en el paquete para importarlos manualmente "
-                    "desde la sesión adecuada.".format(pfx_count)
+                    "Se encontraron {} PFX; la restauración desde la interfaz los deja en el "
+                    "paquete para importarlos manualmente. Inicia sesión en la cuenta de destino y usa "
+                    "Win+R > certmgr.msc > Personal > Certificados > Todas las tareas > Importar. "
+                    "Escribe la contraseña del PFX y marca «Marcar esta clave como exportable» "
+                    "si el asistente ofrece la opción.".format(pfx_count)
                 )
             elif pfx_count:
                 summary["avisos"].append(
-                    "Se encontraron {} PFX; por seguridad no se solicitaron contraseñas en una "
-                    "consola. Permanecen en el paquete para importarlos manualmente.".format(pfx_count)
+                    "Se encontraron {} PFX; la restauración desde la interfaz los deja en el "
+                    "paquete para importarlos manualmente. Usa Win+R > certmgr.msc > Personal > Certificados "
+                    "> Todas las tareas > Importar. Escribe la contraseña del PFX y marca "
+                    "«Marcar esta clave como exportable» si el asistente ofrece la opción."
+                    .format(pfx_count)
                 )
             if interrupted:
                 summary["avisos"].append(

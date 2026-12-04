@@ -104,16 +104,37 @@ esa ubicación no está disponible).
 Al restaurar, los errores de cada archivo se incluyen con su ruta en el resumen,
 la traza JSONL y el diagnóstico de fallos.
 
-En métodos que extraen el perfil actual, puedes activar la exportación de
-certificados PFX y establecer una contraseña para los certificados exportables.
+En los métodos que extraen el perfil actual (unidad intermedia y red), puedes
+activar la exportación de certificados PFX y establecer una contraseña para los
+certificados exportables. Docking extrae un perfil antiguo desconectado y no
+puede acceder a las claves privadas protegidas por Windows; para exportar esos
+certificados, inicia el Windows de origen y ejecuta la extracción desde allí.
 La contraseña de extracción se usa en memoria y no se incluye en informes ni en
-la configuración del paquete. La restauración encuentra los `.pfx`, pero no
-solicita contraseñas ni abre una consola: conserva los certificados en el
-paquete para que los importes manualmente en la sesión adecuada.
+la configuración del paquete. La restauración desde la interfaz deja los `.pfx`
+en el paquete. Para importarlos en el equipo de destino, inicia sesión en la
+cuenta que los usará, pulsa **Win+R**, ejecuta `certmgr.msc` y ve a **Personal >
+Certificados > Todas las tareas > Importar**. Selecciona el PFX, introduce su
+contraseña y elige el almacén **Personal**. En el asistente marca **Marcar esta
+clave como exportable** si aparece y necesitas volver a exportarla. Hazlo solo
+con archivos de confianza: esa opción aumenta el riesgo si alguien obtiene el
+PFX o el perfil. La importación se realiza en la cuenta con sesión iniciada.
 
-El bloque AppData copia marcadores y archivos de perfil seleccionados de
+El bloque AppData copia automáticamente los marcadores y archivos de perfil seleccionados de
 Chrome, Edge, Brave y Firefox. No copia `Login Data` ni `Cookies` de Chrome,
-Edge o Brave; usa CSV o sincronización para esas contraseñas.
+Edge o Brave; usa CSV o sincronización para esas contraseñas. Para incluir un
+CSV en el paquete, expórtalo manualmente antes de la extracción y guárdalo en
+Descargas con el bloque **Perfil de usuario** activado; si lo exportas después,
+añádelo manualmente al paquete. El CSV contiene contraseñas sin cifrar: protégelo,
+impórtalo en el equipo de destino y elimínalo de forma segura al terminar.
+Para importar marcadores HTML en el equipo de destino: Chrome, abre
+`chrome://bookmarks/` y elige **Importar marcadores** en el menú; Edge, abre
+`edge://favorites/` y elige **Importar favoritos**; Brave, abre
+`brave://bookmarks/` y elige **Importar marcadores**; Firefox, pulsa
+**Ctrl+Shift+O > Importar y respaldar > Importar marcadores desde HTML**.
+Para importar contraseñas CSV: Chrome, `chrome://password-manager/settings`;
+Edge, `edge://wallet/passwords`; Brave, `brave://password-manager/settings`;
+Firefox, `about:logins`. En el gestor correspondiente elige **Importar desde
+archivo/CSV** (el nombre y disponibilidad pueden variar por versión).
 Los archivos de cada navegador se guardan y restauran desde una sola ruta:
 `04_AppData\<usuario>\Navegadores`. Durante la restauración, el progreso y cada
 archivo que se copia aparecen en **Actividad y resultado**; no se abre una
@@ -129,7 +150,10 @@ La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea
 cuentas. Para otro perfil se recomienda ejecutar la aplicación como
 administrador. Los archivos y ajustes de Outlook se dirigen al perfil elegido;
-los PFX deben importarse manualmente desde la sesión adecuada.
+los PFX deben importarse manualmente desde la sesión adecuada. Las contraseñas
+de correo no se transfieren: abre Outlook o Thunderbird en el equipo de destino,
+vuelve a iniciar sesión con la contraseña actual y completa la verificación en
+dos pasos si se solicita.
 Antes de importar los perfiles Outlook, el script adapta las rutas de usuario de los
 archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
@@ -200,7 +224,7 @@ ese registro.
 
 ## Límites
 
-No se descifran contraseñas de navegador. `Login Data` y `Cookies` de Chrome,
+No se descifran contraseñas de navegador ni contraseñas de correo. `Login Data` y `Cookies` de Chrome,
 Edge y Brave se excluyen por su protección DPAPI; usa CSV o sincronización para
 esas credenciales. Firefox incluye `logins.json` y `key4.db` cifrados dentro de
 los archivos del perfil, por lo que su disponibilidad puede depender de la
