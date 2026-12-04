@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import shutil
+import stat
 from pathlib import Path
 
 
@@ -62,6 +64,11 @@ BROWSER_IMPORT_PAGES = {
 }
 TRANSFER_PREVIEW_LIMIT = 65536
 TRANSFER_SCAN_PATH_LIMIT = 240
+TRANSFER_SCAN_EXCLUDED_DIRECTORIES = frozenset({
+    "01_raiz_disco",
+    "02_programas_no_microsoft",
+    "06_scripts_windows11",
+})
 
 
 def _browser_import_kind(path):
@@ -72,7 +79,7 @@ def _browser_import_kind(path):
     return "marcadores" if extension == ".html" else "contraseñas"
 
 
-def inspect_transfer_materials(package_root):
+def inspect_transfer_materials(package_root, progress_callback=None):
     root = Path(package_root)
     documents = []
     browser_imports = []
@@ -90,12 +97,21 @@ def inspect_transfer_materials(package_root):
                 )
             )
 
-    for current, directories, filenames in os.walk(root, onerror=on_walk_error):
+    for directory_count, (current, directories, filenames) in enumerate(
+        os.walk(root, onerror=on_walk_error), 1,
+    ):
+        if progress_callback and directory_count % 100 == 0:
+            progress_callback(
+                "Analizando documentos e importaciones del paquete: "
+                "{} carpetas revisadas.".format(directory_count)
+            )
         current_path = Path(current)
         kept_directories = []
         for name in directories:
             path = current_path / name
             if path.is_symlink():
+                continue
+            if name.casefold() in TRANSFER_SCAN_EXCLUDED_DIRECTORIES:
                 continue
             if name.casefold().startswith("migracion_"):
                 skipped_packages += 1
@@ -208,6 +224,75 @@ def inspect_transfer_materials(package_root):
         "importaciones_navegador": browser_imports,
         "avisos": warnings,
     }
+
+
+def delete_generated_package(package):
+    package = Path(package)
+    if not package.name.casefold().startswith("migracion_"):
+        return False
+    try:
+        details = os.lstat(package)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise OSError("No se pudo comprobar el paquete {}: {}".format(package, exc)) from exc
+    if (
+        not stat.S_ISDIR(details.st_mode)
+        or getattr(details, "st_file_attributes", 0) & 0x400
+    ):
+        raise ValueError("Se rechazó borrar una ruta que no es una carpeta de paquete segura.")
+    try:
+        resolved_package = package.resolve(strict=True)
+        details = os.lstat(resolved_package)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("No se pudo resolver la ruta del paquete de migración.") from exc
+    if (
+        not stat.S_ISDIR(details.st_mode)
+        or getattr(details, "st_file_attributes", 0) & 0x400
+    ):
+        raise ValueError("Se rechazó borrar una ruta que no es una carpeta de paquete segura.")
+    if resolved_package.parent == resolved_package:
+        raise ValueError("Se rechazó borrar una raíz de unidad como paquete.")
+    if not (
+        (
+            resolved_package
+            / "06_Scripts_Windows11"
+            / "Restaurar_Windows11.ps1"
+        ).is_file()
+        and (
+            resolved_package
+            / "06_Scripts_Windows11"
+            / "restauracion_config.json"
+        ).is_file()
+    ):
+        raise ValueError("La carpeta ya no contiene un paquete completo de migración.")
+    try:
+        for current, directories, filenames in os.walk(
+            resolved_package, topdown=True, followlinks=False,
+        ):
+            for name in directories + filenames:
+                child = Path(current) / name
+                details = os.lstat(child)
+                if (
+                    stat.S_ISLNK(details.st_mode)
+                    or getattr(details, "st_file_attributes", 0) & 0x400
+                ):
+                    raise ValueError(
+                        "Se rechazó borrar un paquete con puntos de reanálisis: "
+                        + str(child)
+                    )
+    except OSError as exc:
+        raise OSError("No se pudo comprobar el contenido del paquete: {}".format(exc)) from exc
+
+    def remove_readonly(function, path, error_info):
+        error = error_info[1]
+        if not isinstance(error, PermissionError):
+            raise error
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    shutil.rmtree(resolved_package, onerror=remove_readonly)
+    return True
 
 
 def _is_supported_browser_package_file(browser, relative_path):
@@ -460,7 +545,11 @@ function Resolve-DuplicateAction([string]$Source, [string]$Target) {
     }
   }
 }
-function Copy-RestoreFile([string]$Source, [string]$Target) {
+function Copy-RestoreFile(
+  [string]$Source,
+  [string]$Target,
+  [switch]$ReplaceExisting
+) {
   if (Test-RestoreCancellation) { return }
   $Target = [IO.Path]::GetFullPath($Target)
   if (Test-Path -LiteralPath $Target -PathType Container) {
@@ -483,7 +572,11 @@ function Copy-RestoreFile([string]$Source, [string]$Target) {
     if (($existingTarget.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "Se rechazó un archivo de destino que es un punto de reanálisis: $Target"
     }
-    $choice = Resolve-DuplicateAction -Source $Source -Target $Target
+    $choice = if ($ReplaceExisting) {
+      'R'
+    } else {
+      Resolve-DuplicateAction -Source $Source -Target $Target
+    }
     if ($choice -eq 'O') {
       Write-Host "Omitido (ya existe): $Target"
       return
@@ -604,6 +697,10 @@ try {
 }
 function Get-RestorePackageFiles([string]$Path) {
   $pending = [System.Collections.Generic.Stack[string]]::new()
+  $excludedTopLevelDirectories = @(
+    '00_Informe_Equipo', '01_Raiz_Disco',
+    '02_Programas_No_Microsoft', '06_Scripts_Windows11'
+  )
   $script:PackageScanDirectoryCount = 0
   if ($Path.Length -gt 240) {
     $script:PackageScanSkippedLong++
@@ -632,6 +729,12 @@ function Get-RestorePackageFiles([string]$Path) {
         continue
       }
       if ($entry.PSIsContainer) {
+        if (
+          $current -ieq $Path -and
+          $excludedTopLevelDirectories -contains $entry.Name
+        ) {
+          continue
+        }
         if ($entry.Name -like 'Migracion_*') {
           $script:PackageScanSkippedPackages++
           continue
@@ -743,7 +846,7 @@ if ($lockedApps.Count -gt 0) {
   $runningAppNames = ($lockedApps | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
   Add-RestoreWarning "Aplicaciones abiertas detectadas ($runningAppNames). Ciérrelas para evitar archivos bloqueados o perfiles incompletos."
 }
-if (-not (Confirm-AndCloseBrowsers)) {
+if (-not $NonInteractive -and -not (Confirm-AndCloseBrowsers)) {
   $script:Cancelled = $true
 }
 if ($config.programas_no_microsoft) {
@@ -851,9 +954,20 @@ $restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new([Sys
 $restoreBrowserProfiles = -not $script:Cancelled
 if ($browserDataConfigured -and $restoreBrowserProfiles) {
   $browserProcesses = @(Get-OpenBrowserProcesses)
-  if ($browserProcesses.Count -gt 0 -and -not (Confirm-AndCloseBrowsers)) {
-    $script:Cancelled = $true
-    $restoreBrowserProfiles = $false
+  if ($browserProcesses.Count -gt 0) {
+    if ($NonInteractive) {
+      $runningBrowserNames = (
+        $browserProcesses | Select-Object -ExpandProperty ProcessName -Unique
+      ) -join ', '
+      Add-RestoreWarning (
+        "Se omitieron los perfiles de navegador porque siguen abiertos ($runningBrowserNames). " +
+        "Cierre los navegadores y repita la restauración para aplicar los marcadores."
+      )
+      $restoreBrowserProfiles = $false
+    } elseif (-not (Confirm-AndCloseBrowsers)) {
+      $script:Cancelled = $true
+      $restoreBrowserProfiles = $false
+    }
   }
 }
 if ($restoreBrowserProfiles) {
@@ -889,7 +1003,7 @@ if ($restoreBrowserProfiles) {
       try {
         $targetKey = [System.IO.Path]::GetFullPath($target)
         if ($restoredBrowserTargets.Add($targetKey)) {
-          Copy-RestoreFile $source $target
+          Copy-RestoreFile $source $target -ReplaceExisting
         }
       } catch {
         Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
@@ -946,7 +1060,7 @@ if ($restoreBrowserProfiles) {
         try {
           $targetKey = [System.IO.Path]::GetFullPath($target)
           if ($restoredBrowserTargets.Add($targetKey)) {
-            Copy-RestoreFile $source $target
+            Copy-RestoreFile $source $target -ReplaceExisting
           }
         } catch {
           Add-RestoreFailure "No se pudo restaurar el archivo de navegador $source en $target : $_" $target

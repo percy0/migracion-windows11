@@ -27,6 +27,7 @@ from migration_app.reporting import (
 from migration_app.support_scripts import (
     RESTORE_PS,
     create_support_scripts,
+    delete_generated_package,
     inspect_transfer_materials,
 )
 
@@ -754,6 +755,34 @@ class BrowserProfilePolicyTests(unittest.TestCase):
 
 
 class RestoreMaterialsTests(unittest.TestCase):
+    def test_consumes_only_a_validated_standalone_migration_package(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package = root / "Migracion_Origen"
+            scripts = package / "06_Scripts_Windows11"
+            scripts.mkdir(parents=True)
+            (scripts / "Restaurar_Windows11.ps1").write_text("script", encoding="utf-8")
+            (scripts / "restauracion_config.json").write_text("{}", encoding="utf-8")
+            read_only_file = package / "datos.txt"
+            read_only_file.write_text("dato", encoding="utf-8")
+            read_only_file.chmod(0o444)
+
+            self.assertTrue(delete_generated_package(package))
+            self.assertFalse(package.exists())
+
+    def test_rejects_incomplete_or_non_package_directories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            unrelated = root / "Documentos"
+            unrelated.mkdir()
+            package = root / "Migracion_Incompleta"
+            package.mkdir()
+
+            self.assertFalse(delete_generated_package(unrelated))
+            with self.assertRaises(ValueError):
+                delete_generated_package(package)
+            self.assertTrue(package.exists())
+
     def test_transfer_material_scan_ignores_diagnostic_and_manual_guide_reports(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
@@ -884,9 +913,12 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertNotIn("Contraseña única para todos", RESTORE_PS)
         self.assertIn("Confirm-AndCloseBrowsers", RESTORE_PS)
         self.assertLess(
-            RESTORE_PS.index("if (-not (Confirm-AndCloseBrowsers))"),
+            RESTORE_PS.index("if (-not $NonInteractive -and -not (Confirm-AndCloseBrowsers))"),
             RESTORE_PS.index("foreach ($item in $config.carpetas_raiz)"),
         )
+        self.assertIn("$excludedTopLevelDirectories", RESTORE_PS)
+        self.assertIn("Se omitieron los perfiles de navegador porque siguen abiertos", RESTORE_PS)
+        self.assertIn("Copy-RestoreFile $source $target -ReplaceExisting", RESTORE_PS)
         self.assertIn("chrome://password-manager/settings", RESTORE_PS)
         self.assertIn("ni se copia al Escritorio", RESTORE_PS)
 

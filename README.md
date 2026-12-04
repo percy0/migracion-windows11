@@ -103,10 +103,12 @@ Edge o Brave; usa CSV o sincronización para esas contraseñas.
 Los archivos de cada navegador se guardan y restauran desde una sola ruta:
 `04_AppData\<usuario>\Navegadores`. Durante la restauración, el progreso y cada
 archivo que se copia aparecen en **Actividad y resultado**; no se abre una
-ventana de consola. Los archivos duplicados se guardan con un nombre alternativo
-para conservar el destino existente. La aplicación no cierra navegadores:
-continúa la copia y registra cada archivo bloqueado para que puedas cerrar la
-aplicación y volver a intentarlo.
+ventana de consola. Los archivos duplicados normales se guardan con un nombre
+alternativo. Los archivos permitidos del perfil del navegador reemplazan la
+versión existente y se respaldan en la transacción para que Chrome pueda leer
+los marcadores desde su nombre original. Si un navegador sigue abierto, se omite
+su perfil con un aviso y se conserva el paquete para que puedas cerrarlo y
+repetir la restauración.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea
@@ -152,14 +154,16 @@ o USB, la carpeta parcial permanece en ese destino y el resumen indica su ruta;
 no hay restauración en el PC que deshacer. Al cerrar la aplicación se pide
 confirmación, y una tarea en curso debe finalizar o cancelarse de forma segura.
 
-Al finalizar una restauración, el resumen pregunta si quieres borrar los
-diagnósticos guardados en `%LOCALAPPDATA%\MigracionWindows11\Diagnosticos` y
-todas las transacciones del perfil de destino seleccionado. Al borrarlas se
-pierde la posibilidad de deshacer las restauraciones registradas; los archivos
-restaurados y el paquete no se eliminan. Si eliges conservarlas, el botón
-**Borrar datos locales** permite eliminarlas más tarde. Tras borrar los
-diagnósticos, no se guardarán nuevos diagnósticos durante esa ejecución de la
-aplicación; vuelve a iniciarla para reactivar ese registro.
+Al terminar una restauración sin fallos, avisos ni cancelación, la aplicación
+elimina automáticamente las transacciones y diagnósticos locales y consume la
+carpeta independiente `Migracion_*` del paquete. Por eso ya no se podrá deshacer
+esa restauración. Si hay incidencias, se conserva el paquete y el registro de
+transacciones para poder revisar o reintentar; el botón **Borrar datos locales**
+permite borrar manualmente los diagnósticos y transacciones. Nunca se elimina la
+raíz de un disco ni un recurso compartido: solo se consume una carpeta de paquete
+independiente que se pueda validar. Tras borrar los diagnósticos, no se guardarán
+nuevos durante esa ejecución de la aplicación; vuelve a iniciarla para reactivar
+ese registro.
 
 ## Informes y errores
 
