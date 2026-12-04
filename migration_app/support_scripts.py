@@ -413,35 +413,6 @@ function Confirm-AndCloseBrowsers {
   Add-RestorePending "Restauración cancelada: los navegadores no se cerraron limpiamente en 60 segundos ($remainingNames). No se forzó su cierre."
   return $false
 }
-function Get-BrowserExecutable([string]$BrowserName) {
-  $programFiles = [Environment]::GetFolderPath('ProgramFiles')
-  $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
-  $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
-  $machineRelativePath = switch ($BrowserName) {
-    'Chrome' { 'Google\Chrome\Application\chrome.exe' }
-    'Edge' { 'Microsoft\Edge\Application\msedge.exe' }
-    'Brave' { 'BraveSoftware\Brave-Browser\Application\brave.exe' }
-    'Firefox' { 'Mozilla Firefox\firefox.exe' }
-  }
-  $candidates = @()
-  foreach ($base in @($programFiles, $programFilesX86)) {
-    if ($base) { $candidates += Join-Path $base $machineRelativePath }
-  }
-  if ($localAppData) {
-    $userRelativePath = if ($BrowserName -eq 'Firefox') {
-      'Programs\Mozilla Firefox\firefox.exe'
-    } else {
-      $machineRelativePath
-    }
-    $candidates += Join-Path $localAppData $userRelativePath
-  }
-  foreach ($candidate in $candidates) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-      return $candidate
-    }
-  }
-  return $null
-}
 $activeProfile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
 try {
   $TargetProfile = [IO.Path]::GetFullPath($TargetProfile).TrimEnd('\')
@@ -767,7 +738,6 @@ function Get-RestorePackageFiles([string]$Path) {
     }
   }
 }
-$script:BrowserImportPlan = @()
 $script:PackageScanErrorCount = 0
 $script:PackageScanErrorExamples = [System.Collections.Generic.List[string]]::new()
 $script:PackageScanSkippedPackages = 0
@@ -809,26 +779,6 @@ foreach ($file in $transferFiles) {
     continue
   }
   $browser = $matchedBrowsers[0]
-  $page = switch ($browser) {
-    'Chrome' {
-      if ($kind -eq 'marcadores') { 'chrome://bookmarks/' } else { 'chrome://password-manager/settings' }
-    }
-    'Edge' {
-      if ($kind -eq 'marcadores') { 'edge://favorites/' } else { 'edge://wallet/passwords' }
-    }
-    'Brave' {
-      if ($kind -eq 'marcadores') { 'brave://bookmarks/' } else { 'brave://password-manager/settings' }
-    }
-    'Firefox' {
-      if ($kind -eq 'marcadores') { 'about:blank' } else { 'about:logins' }
-    }
-  }
-  $script:BrowserImportPlan += [pscustomobject]@{
-    navegador = $browser
-    tipo = $kind
-    ruta = $file.FullName
-    pagina = $page
-  }
   if ($kind -eq 'contraseñas') {
     Add-RestorePending "CSV de contraseñas pendiente de confirmación en ${browser}: $($file.FullName). No se escribe directamente en la base cifrada ni se copia al Escritorio; borre el CSV de forma segura después de verificar la importación."
   } elseif ($browser -eq 'Firefox') {
@@ -1375,34 +1325,6 @@ if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
   }
   if (Test-RestoreCancellation) { $script:Cancelled = $true }
 }
-}
-if (-not (Test-RestoreCancellation) -and $script:BrowserImportPlan.Count -gt 0) {
-  foreach ($browserGroup in @($script:BrowserImportPlan | Group-Object -Property navegador)) {
-    $browserName = [string]$browserGroup.Name
-    if (-not $targetIsCurrent) {
-      Add-RestoreWarning "No se abrió ${browserName}: la importación debe hacerse desde la sesión del usuario de destino."
-      continue
-    }
-    $executable = Get-BrowserExecutable $browserName
-    if (-not $executable) {
-      Add-RestoreWarning "No se encontró $browserName instalado; los archivos permanecen en la carpeta de traspaso para importación manual."
-      continue
-    }
-    $pages = @($browserGroup.Group | ForEach-Object { $_.pagina } | Select-Object -Unique)
-    try {
-      Start-Process -FilePath $executable -ArgumentList $pages -ErrorAction Stop
-      $hasFirefoxBookmarks = @(
-        $browserGroup.Group | Where-Object { $_.tipo -eq 'marcadores' }
-      ).Count -gt 0
-      if ($browserName -eq 'Firefox' -and $hasFirefoxBookmarks) {
-        Add-RestoreApplied "Se abrió Firefox para inicializar el perfil si hacía falta; importe los marcadores con Ctrl+Shift+O > Importar y respaldar."
-      } else {
-        Add-RestoreApplied "Se abrió el gestor de importación de $browserName; el navegador puede inicializar su perfil si aún no existe."
-      }
-    } catch {
-      Add-RestoreWarning "No se pudo abrir el gestor de importación de ${browserName}: $_"
-    }
-  }
 }
 foreach ($category in $script:CopyCounts.Keys) {
   $categoryCount = [int]$script:CopyCounts[$category]

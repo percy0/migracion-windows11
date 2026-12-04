@@ -65,11 +65,17 @@ para seleccionar paquetes más profundos. Un paquete válido contiene
 
 Indica la ruta UNC de la carpeta compartida (`\\equipo\recurso`) y elige si
 vas a extraer o restaurar. Al extraer puedes crear automáticamente una carpeta
-única `Migracion_<Equipo>`. La aplicación comprueba que la ruta de destino sea
-accesible y escribible antes de iniciar la copia. **Buscar en red** intenta
-listar equipos y carpetas compartidas visibles mediante Windows; el
-descubrimiento de red, el firewall o los permisos pueden impedir que aparezcan.
-También puedes escribir la ruta UNC directamente.
+única `Migracion_<Equipo>`; la interfaz muestra el destino sugerido y añade un
+sufijo si esa carpeta ya existe. Al restaurar, al seleccionar una compartición
+o pulsar Intro en la ruta, se buscan paquetes en la raíz y hasta dos niveles de
+subcarpetas; si hay varios, puedes elegir cuál restaurar. La aplicación comprueba
+que la ruta de destino sea accesible y escribible antes de iniciar la copia.
+**Buscar en red** intenta listar equipos y carpetas compartidas visibles mediante
+Windows; el descubrimiento de red, el firewall o los permisos pueden impedir que
+aparezcan. También puedes escribir la ruta UNC directamente.
+
+La opción para abrir los ajustes de contraseñas está disponible al extraer con
+Docking, unidad intermedia o carpeta compartida en red.
 
 ### Extracción y restauración
 
@@ -106,9 +112,10 @@ archivo que se copia aparecen en **Actividad y resultado**; no se abre una
 ventana de consola. Los archivos duplicados normales se guardan con un nombre
 alternativo. Los archivos permitidos del perfil del navegador reemplazan la
 versión existente y se respaldan en la transacción para que Chrome pueda leer
-los marcadores desde su nombre original. Si un navegador sigue abierto, se omite
-su perfil con un aviso y se conserva el paquete para que puedas cerrarlo y
-repetir la restauración.
+los marcadores desde su nombre original. Si el paquete incluye perfiles y hay
+navegadores abiertos, la aplicación detiene la restauración antes de copiar
+archivos y pide cerrarlos; vuelve a pulsar Restaurar cuando estén cerrados.
+No se cierran navegadores automáticamente.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea
@@ -122,10 +129,10 @@ Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
 manualmente. Agrega los `.pst` restaurados desde `Documents\Outlook Files`.
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta
-del navegador se asocian a Chrome, Edge, Brave o Firefox. La aplicación abre el
-gestor correspondiente para preparar la importación y, si falta el perfil, el
-navegador puede inicializarlo al abrirse. La importación requiere confirmación
-en el navegador: las contraseñas no se escriben directamente en sus bases de
+del navegador se asocian a Chrome, Edge, Brave o Firefox y se indican como
+importaciones manuales pendientes. La aplicación no abre navegadores ni pestañas
+automáticamente. Importa esos archivos desde el gestor del navegador después de
+la restauración; las contraseñas no se escriben directamente en sus bases de
 datos porque su cifrado depende de DPAPI, App-Bound Encryption o NSS. Los HTML
 y CSV permanecen en la carpeta de traspaso; no se dejan copias en el Escritorio.
 El resumen indica los CSV pendientes de importar y limpiar de forma segura.
