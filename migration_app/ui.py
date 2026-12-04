@@ -365,24 +365,19 @@ class MigrationApp:
             color=ft.Colors.BLUE_GREY_600,
             visible=False,
         )
-        self.auto_exchange_folder = ft.Checkbox(
-            label="Crear dentro una carpeta única Migracion_<Equipo>",
-            value=False,
-            on_change=self._on_auto_exchange_folder_change,
-        )
         self.network_path_note = ft.Text(
             "En restauración, indica la ruta UNC del paquete; en extracción, la carpeta compartida base.",
             size=11,
             color=ft.Colors.BLUE_GREY_600,
         )
         self.network_source_text = ft.Text(
-            "Origen de extracción: perfil actual ({})".format(current_profile()),
+            "Equipo de origen: este PC; perfil que se extraerá: {}".format(current_profile()),
             color=ft.Colors.BLUE_GREY_700,
             selectable=True,
         )
         self.network_card = self._card(
             "Carpeta compartida en red",
-            "Escribe la ruta UNC y confirma que ambos equipos tienen acceso.",
+            "Para extraer, ejecuta el programa en el PC de origen. Ambos equipos deben acceder al recurso.",
             ft.Column(
                 controls=[
                     ft.Row(
@@ -402,7 +397,6 @@ class MigrationApp:
                     self.network_package_dropdown,
                     self.network_package_status,
                     self.network_source_text,
-                    self.auto_exchange_folder,
                     self.network_path_note,
                 ],
                 spacing=4,
@@ -789,7 +783,6 @@ class MigrationApp:
             )
         self.intermediate_output_section.visible = intermediate and self.action == "backup"
         self.intermediate_restore_section.visible = intermediate and self.action == "restore"
-        self.auto_exchange_folder.visible = network and self.action == "backup"
         self.network_path_field.label = (
             "Carpeta compartida o paquete para restaurar"
             if restoring else "Ruta UNC de la carpeta compartida"
@@ -1001,10 +994,6 @@ class MigrationApp:
             self.network_package_status.value = "Paquete seleccionado: {}".format(package)
             self.page.update()
 
-    def _on_auto_exchange_folder_change(self, _event):
-        self._update_network_destination_note()
-        self.page.update()
-
     def _update_network_destination_note(self, destination=None):
         base = (self.network_path_field.value or "").strip()
         if self.action == "restore":
@@ -1013,22 +1002,15 @@ class MigrationApp:
             )
         elif not base:
             self.network_path_note.value = (
-                "Indica la carpeta compartida. Puedes crear el paquete en su raíz o dentro "
-                "de una carpeta única."
-            )
-        elif self.auto_exchange_folder.value:
-            target = destination or Path(base) / self._migration_folder_name()
-            self.network_path_note.value = (
-                "Paquete sugerido: {}. Si ya existe, se añadirá un sufijo para no sobrescribirlo."
-                .format(target)
+                "Indica la carpeta compartida. Se creará dentro una carpeta única "
+                "Migracion_<Equipo>."
             )
         else:
-            target = Path(destination) if destination else Path(base)
+            target = destination or Path(base) / self._migration_folder_name()
             self.network_path_note.value = (
-                "Paquete: {} | Informes: {}.".format(
-                    target,
-                    target / "00_Informe_Equipo",
-                )
+                "Se creará el paquete en {}. Si ya existe, se añadirá un sufijo "
+                "para no sobrescribirlo."
+                .format(target)
             )
 
     def _refresh_network_packages(self, base=None):
@@ -1751,9 +1733,7 @@ class MigrationApp:
                     raise MigrationError(
                         "La ruta de red debe tener formato UNC, por ejemplo \\\\equipo\\recurso."
                     )
-                destination = base
-                if self.auto_exchange_folder.value:
-                    destination = str(self._unique_package_directory(base))
+                destination = str(self._unique_package_directory(base))
                 self._update_network_destination_note(destination)
                 self.page.update()
                 profile_path = current_profile()
