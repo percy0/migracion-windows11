@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
@@ -1064,7 +1064,11 @@ foreach ($item in $config.datos_appdata) {
   $source = Join-Path $root $item.origen
   if (Test-Path -LiteralPath $source) {
     $target = Join-Path $env:APPDATA $item.destino_relativo
-    if ($item.destino_relativo.StartsWith('Local\')) { $target = Join-Path $env:LOCALAPPDATA $item.destino_relativo.Substring(6) }
+    if ($item.destino_relativo.StartsWith('LocalLow\')) {
+      $target = Join-Path (Join-Path $env:USERPROFILE 'AppData\LocalLow') $item.destino_relativo.Substring(9)
+    } elseif ($item.destino_relativo.StartsWith('Local\')) {
+      $target = Join-Path $env:LOCALAPPDATA $item.destino_relativo.Substring(6)
+    }
     $excludePaths = @()
     if ($item.excluir_directorios) {
       $excludePaths = @($item.excluir_directorios | ForEach-Object { Join-Path $source $_ })
@@ -1459,7 +1463,10 @@ def _write_winget_helper(destination, report):
     helper_path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
 
 
-def create_support_scripts(destination, report, profile_name, source_profile_path=None):
+def create_support_scripts(
+    destination, report, profile_name, source_profile_path=None,
+    extra_appdata_paths=None,
+):
     scripts_dir = destination / "06_Scripts_Windows11"
     scripts_dir.mkdir(parents=True, exist_ok=True)
     _write_winget_helper(destination, report)
@@ -1524,6 +1531,25 @@ def create_support_scripts(destination, report, profile_name, source_profile_pat
             if rel == "Local\\Google":
                 appdata_item["excluir_directorios"] = ["Chrome\\User Data"]
             appdata.append(appdata_item)
+    for selected in extra_appdata_paths or []:
+        relative = PureWindowsPath(str(selected))
+        if (
+            relative.is_absolute()
+            or relative.drive
+            or len(relative.parts) < 2
+            or relative.parts[0].casefold() not in {"local", "roaming", "locallow"}
+            or any(part in {".", ".."} for part in relative.parts)
+        ):
+            raise ValueError("La selección de AppData contiene una ruta no permitida.")
+        extra_source = (
+            Path("04_AppData") / profile_name / "AppData_Adicional"
+            / Path(*relative.parts)
+        )
+        if (destination / extra_source).is_dir():
+            appdata.append({
+                "origen": str(extra_source),
+                "destino_relativo": str(relative),
+            })
 
     outlook_exports = []
     outlook_dir = destination / "05_Outlook_Certificados" / "Perfiles_Registro"

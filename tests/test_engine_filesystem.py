@@ -17,6 +17,7 @@ from migration_app.engine import (
     format_bytes,
     get_free_space_bytes,
     is_locked_system_file,
+    discover_appdata_folders,
     offline_hive,
     relaunch_as_admin,
     unlock_profile_folder,
@@ -874,7 +875,7 @@ class CopyResilienceTests(unittest.TestCase):
         self.assertIn("archivo de perfil no encontrado", warning)
         self.assertFalse(engine.failures)
 
-    def test_google_robocopy_excludes_cache_names_without_excluding_chrome_user_data(self):
+    def test_google_robocopy_excludes_cache_names_and_chrome_user_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "D"
@@ -904,14 +905,82 @@ class CopyResilienceTests(unittest.TestCase):
             ]
             google_exclusions = command[xd_positions[-1] + 1:]
             self.assertEqual(
-                google_exclusions,
+                google_exclusions[:8],
                 [
                     "Cache", "Code Cache", "GPUCache", "ShaderCache",
                     "GrShaderCache", "DawnCache", "Crashpad", "CacheStorage",
                 ],
             )
-            self.assertNotIn(r"Chrome\User Data", command)
+            self.assertTrue(any(
+                value.casefold().endswith(r"\google\chrome\user data")
+                for value in google_exclusions
+            ))
             self.assertFalse(any("Downloads" in value for value in google_exclusions))
+
+    def test_appdata_discovery_skips_windows_browser_and_already_copied_folders(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            appdata = profile / "AppData"
+            for relative in (
+                "Local/Acme/Editor",
+                "Local/Microsoft/Office",
+                "Local/Microsoft/Windows",
+                "Local/Microsoft/Edge/User Data",
+                "Local/Google/Chrome/User Data",
+                "Local/Thunderbird",
+                "Roaming/Contoso/Mail",
+                "Roaming/Mozilla/Firefox/Profiles",
+                "Local/Packages/SomeApp",
+                "Local/Cache",
+            ):
+                (appdata / relative).mkdir(parents=True)
+
+            folders = discover_appdata_folders(profile)
+
+        self.assertEqual(
+            folders,
+            [
+                r"Local\Acme",
+                r"Local\Microsoft\Office",
+                r"Roaming\Contoso",
+            ],
+        )
+
+    def test_selected_appdata_folder_is_copied_with_safe_exclusions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            selected = profile / "AppData" / "Roaming" / "Contoso"
+            selected.mkdir(parents=True)
+            engine = self._engine(profile.anchor, profile, Path(temporary) / "package")
+            engine.blocks = {
+                "appdata": True,
+                "appdata_extra": [r"Roaming\Contoso"],
+            }
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_appdata()
+
+        robocopy.assert_called_once()
+        self.assertEqual(robocopy.call_args.args[0], selected)
+        self.assertEqual(
+            robocopy.call_args.args[1],
+            Path(temporary) / "package" / "04_AppData" / "Alice"
+            / "AppData_Adicional" / "Roaming" / "Contoso",
+        )
+        self.assertIn("Cache", robocopy.call_args.kwargs["exclude_dirs"])
+        self.assertIn("Login Data*", robocopy.call_args.kwargs["exclude_files"])
+
+    def test_unselected_appdata_folders_are_not_copied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "Users" / "Alice"
+            (profile / "AppData" / "Roaming" / "Contoso").mkdir(parents=True)
+            engine = self._engine(profile.anchor, profile, Path(temporary) / "package")
+            engine.blocks = {"appdata": True, "appdata_extra": []}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_appdata()
+
+        robocopy.assert_not_called()
 
     def test_browser_scan_ignores_firefox_background_tasks_profile(self):
         with tempfile.TemporaryDirectory() as temporary:

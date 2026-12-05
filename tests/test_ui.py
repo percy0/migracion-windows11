@@ -267,6 +267,76 @@ class SuggestedDestinationTests(unittest.TestCase):
         app._show_error.assert_called_once()
 
 
+class AppDataSelectionTests(unittest.TestCase):
+    def test_scan_populates_optional_folder_checkboxes(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.method = "network"
+        app.action = "backup"
+        app.page = SimpleNamespace(update=Mock())
+        app.appdata_extra_folder_checks = {}
+        app.appdata_extra_list = SimpleNamespace(controls=[])
+        app.appdata_extra_status = SimpleNamespace(value="", color=None)
+
+        with (
+            patch("migration_app.ui.current_profile", return_value=Path("C:/Users/Alice")),
+            patch(
+                "migration_app.ui.discover_appdata_folders",
+                return_value=[r"Local\Acme", r"Roaming\Contoso"],
+            ),
+        ):
+            app._on_scan_appdata_folders(None)
+
+        self.assertEqual(
+            list(app.appdata_extra_folder_checks),
+            [r"Local\Acme", r"Roaming\Contoso"],
+        )
+        self.assertTrue(all(
+            not checkbox.value
+            for checkbox in app.appdata_extra_folder_checks.values()
+        ))
+        self.assertIn("Marca", app.appdata_extra_status.value)
+
+    def test_backup_passes_only_marked_appdata_folders_to_engine(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app.tracer = _mock_step_tracer()
+        app.method = "network"
+        app.action = "backup"
+        app.network_path_field = SimpleNamespace(value=r"\\server\share")
+        app.network_path_note = SimpleNamespace(value="")
+        app.block_checks = {
+            "root": SimpleNamespace(value=True),
+            "programs": SimpleNamespace(value=True),
+            "profile": SimpleNamespace(value=True),
+            "appdata": SimpleNamespace(value=True),
+            "outlook": SimpleNamespace(value=True),
+        }
+        app.appdata_extra_folder_checks = {
+            r"Local\Acme": SimpleNamespace(value=True),
+            r"Roaming\Contoso": SimpleNamespace(value=False),
+        }
+        app.export_pfx = SimpleNamespace(value=False, visible=False)
+        app.open_password_manager = SimpleNamespace(value=False)
+        app._unique_package_directory = Mock(return_value=Path("C:/package"))
+        app._update_network_destination_note = Mock()
+        app._log = Mock()
+        app._begin = Mock()
+        app._show_error = Mock()
+        app.page = SimpleNamespace(update=Mock(), run_thread=Mock())
+
+        with (
+            patch("migration_app.ui.current_profile", return_value=Path("C:/Users/Alice")),
+            patch("migration_app.ui.current_user_name", return_value="Alice"),
+            patch("migration_app.ui.validate_destination"),
+        ):
+            app._start_backup()
+
+        self.assertEqual(
+            app.page.run_thread.call_args.args[6]["appdata_extra"],
+            [r"Local\Acme"],
+        )
+        app._show_error.assert_not_called()
+
+
 class NetworkDiscoveryDispatchTests(unittest.TestCase):
     def test_network_worker_dispatches_completion_on_ui_loop(self):
         app = MigrationApp.__new__(MigrationApp)
