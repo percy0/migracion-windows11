@@ -52,6 +52,55 @@ class PowerShellEncodingTests(unittest.TestCase):
         self.assertIn("tamaño", decoded_script)
         self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
 
+    def test_selected_appdata_folders_are_mapped_to_their_original_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            selected = (
+                destination / "04_AppData" / "Alice" / "AppData_Adicional"
+                / "LocalLow" / "Acme" / "Editor"
+            )
+            selected.mkdir(parents=True)
+            signatures = (
+                destination / "04_AppData" / "Alice" / "Roaming"
+                / "Microsoft" / "Signatures"
+            )
+            signatures.mkdir(parents=True)
+
+            create_support_scripts(
+                destination,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+                extra_appdata_paths=[r"LocalLow\Acme\Editor"],
+            )
+            config = json.loads(
+                (
+                    destination / "06_Scripts_Windows11"
+                    / "restauracion_config.json"
+                ).read_text(encoding="utf-8"),
+            )
+
+        self.assertIn(
+            {
+                "origen": (
+                    "04_AppData/Alice/AppData_Adicional/LocalLow/Acme/Editor"
+                    if os.name != "nt"
+                    else r"04_AppData\Alice\AppData_Adicional\LocalLow\Acme\Editor"
+                ),
+                "destino_relativo": r"LocalLow\Acme\Editor",
+            },
+            config["datos_appdata"],
+        )
+        signatures_mapping = next(
+            item for item in config["datos_appdata"]
+            if item["destino_relativo"] == r"Roaming\Microsoft\Signatures"
+        )
+        self.assertTrue(signatures_mapping["origen"].endswith("Signatures"))
+        self.assertIn("AppData\\LocalLow", RESTORE_PS)
+
     def test_offline_share_path_ignores_non_iterable_and_non_string_values(self):
         self.assertIsNone(_offline_share_path(None))
         self.assertIsNone(_offline_share_path(42))

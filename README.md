@@ -126,6 +126,15 @@ CSV en el paquete, expórtalo manualmente antes de la extracción y guárdalo en
 Descargas con el bloque **Perfil de usuario** activado; si lo exportas después,
 añádelo manualmente al paquete. El CSV contiene contraseñas sin cifrar: protégelo,
 impórtalo en el equipo de destino y elimínalo de forma segura al terminar.
+También puedes detectar carpetas adicionales de aplicaciones en `AppData\Local`,
+`Roaming` y `LocalLow` y marcar cuáles incluir antes de extraer. Solo se copian
+las que marques. Se omiten ubicaciones conocidas de Windows, cachés, perfiles
+de navegador ya tratados y algunos nombres conocidos de archivos de credenciales;
+las elegidas se restauran en la ruta equivalente del perfil de destino. Las firmas de Outlook se copian desde
+`AppData\Roaming\Microsoft\Signatures` (o `Firmas`) y vuelven a esa misma ruta.
+No se siguen junctions ni enlaces. No es posible reconocer todos los formatos
+privados de terceros: algunos datos copiados aún podrían contener credenciales o
+tokens, así que revisa el paquete antes de compartirlo.
 Para importar marcadores HTML en el equipo de destino: Chrome, abre
 `chrome://bookmarks/` y elige **Importar marcadores** en el menú; Edge, abre
 `edge://favorites/` y elige **Importar favoritos**; Brave, abre

@@ -84,6 +84,39 @@ COPY_BLOCKS = (
     ("appdata", "AppData y marcadores"),
     ("outlook", "Outlook y certificados"),
 )
+APPDATA_SCOPES = ("Local", "Roaming", "LocalLow")
+APPDATA_VENDOR_GROUPS = {"microsoft", "google", "mozilla", "bravesoftware"}
+APPDATA_IGNORED_DIRECTORY_NAMES = {
+    "cache", "caches", "code cache", "crashpad", "gpucache",
+    "packages", "shadercache", "temp", "tmp", "windows",
+    "windowsapps", "connecteddevicesplatform", "credentials", "crypto",
+    "protect", "vault", "oneauth", "identitycache", "identitycrl",
+    "tokenbroker",
+}
+APPDATA_EXCLUDED_RELATIVE_PATHS = tuple(
+    PureWindowsPath(path)
+    for path in (
+        r"Local\Google",
+        r"Local\Thunderbird",
+        r"Local\Microsoft\Outlook",
+        r"Local\Microsoft\Edge",
+        r"Roaming\Thunderbird",
+        r"Roaming\Microsoft\Signatures",
+        r"Roaming\Microsoft\Firmas",
+        r"Roaming\Mozilla\Firefox",
+        r"Local\BraveSoftware\Brave-Browser",
+        r"Local\Opera Software",
+        r"Roaming\Opera Software",
+        r"Local\Vivaldi",
+        r"Roaming\Vivaldi",
+        r"Local\Yandex\YandexBrowser",
+    )
+)
+APPDATA_EXTRA_EXCLUDED_FILES = (
+    "Login Data*", "Cookies*", "logins.json", "logins-backup.json",
+    "key4.db", "Local State", "credentials", "credentials.json", "token.json",
+    "tokens.json", "passwords.csv",
+)
 CHROMIUM_CREDENTIAL_NOTICE = (
     "Chrome, Edge y Brave: se copian marcadores, historial, favicons, Web Data y Preferences; "
     "se excluyen Login Data (incluidos -wal/-journal), Cookies y cachés. Las contraseñas "
@@ -104,6 +137,104 @@ ROBOCOPY_CODE_DESCRIPTIONS = {
     6: "se detectaron elementos adicionales y discrepancias",
     7: "se copiaron archivos, elementos adicionales y discrepancias",
 }
+
+
+def _is_reparse_point(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_attribute)
+
+
+def _appdata_candidate_is_excluded(relative):
+    relative = PureWindowsPath(relative)
+    parts = tuple(part.casefold() for part in relative.parts)
+    if any(part in APPDATA_IGNORED_DIRECTORY_NAMES for part in parts):
+        return True
+    for excluded in APPDATA_EXCLUDED_RELATIVE_PATHS:
+        excluded_parts = tuple(part.casefold() for part in excluded.parts)
+        if (
+            parts[:len(excluded_parts)] == excluded_parts
+            or excluded_parts[:len(parts)] == parts
+        ):
+            return True
+    return False
+
+
+def _validated_appdata_extra_relative(relative):
+    relative = PureWindowsPath(str(relative))
+    if (
+        relative.is_absolute()
+        or relative.drive
+        or len(relative.parts) < 2
+        or relative.parts[0].casefold()
+        not in {scope.casefold() for scope in APPDATA_SCOPES}
+        or any(part in {".", ".."} for part in relative.parts)
+        or _appdata_candidate_is_excluded(relative)
+    ):
+        raise MigrationError("La selección de AppData contiene una ruta no permitida.")
+    return relative
+
+
+def discover_appdata_folders(profile_path, on_error=None):
+    appdata = Path(profile_path) / "AppData"
+    try:
+        if not appdata.is_dir() or _is_reparse_point(appdata):
+            return []
+    except OSError as exc:
+        if on_error:
+            on_error(appdata, exc)
+        return []
+
+    candidates = []
+    for scope in APPDATA_SCOPES:
+        scope_path = appdata / scope
+        try:
+            if not scope_path.is_dir() or _is_reparse_point(scope_path):
+                continue
+            folders = sorted(scope_path.iterdir(), key=lambda item: item.name.casefold())
+        except OSError as exc:
+            if on_error:
+                on_error(scope_path, exc)
+            continue
+        for folder in folders:
+            try:
+                if not folder.is_dir() or _is_reparse_point(folder):
+                    continue
+            except OSError as exc:
+                if on_error:
+                    on_error(folder, exc)
+                continue
+            relative = PureWindowsPath(scope, folder.name)
+            if folder.name.casefold() in APPDATA_VENDOR_GROUPS:
+                try:
+                    children = sorted(
+                        folder.iterdir(), key=lambda item: item.name.casefold(),
+                    )
+                except OSError as exc:
+                    if on_error:
+                        on_error(folder, exc)
+                    continue
+                for child in children:
+                    try:
+                        child_is_directory = (
+                            child.is_dir() and not _is_reparse_point(child)
+                        )
+                    except OSError as exc:
+                        if on_error:
+                            on_error(child, exc)
+                        continue
+                    child_relative = relative / child.name
+                    if child_is_directory and not _appdata_candidate_is_excluded(
+                        child_relative,
+                    ):
+                        candidates.append(str(child_relative))
+            elif not _appdata_candidate_is_excluded(relative):
+                candidates.append(str(relative))
+    return candidates
 
 
 def _normalize_diagnostic_message(value):
@@ -1305,6 +1436,7 @@ class MigrationEngine:
         self.operation_started = None
         self.preparation_warnings = []
         self._profile_unlock_attempted = False
+        self.appdata_extra_paths = None
 
     def _log_with_diagnostics(self, message):
         message = str(message)
@@ -1849,6 +1981,15 @@ class MigrationEngine:
             ):
                 total += tree_size(appdata / relative, excluded_paths=(self.destination,))
 
+            for selected in self._ensure_extra_appdata_paths():
+                relative = _validated_appdata_extra_relative(selected)
+                total += tree_size(
+                    appdata.joinpath(*relative.parts),
+                    excluded_dirs=cache_names,
+                    excluded_paths=(self.destination,),
+                    report_missing=True,
+                )
+
             for browser_root in (
                 appdata / "Local/Google/Chrome/User Data",
                 appdata / "Local/Microsoft/Edge/User Data",
@@ -1918,6 +2059,18 @@ class MigrationEngine:
                 .format(unreadable[0])
             )
         return total
+
+    def _ensure_extra_appdata_paths(self):
+        if self.appdata_extra_paths is None:
+            self.appdata_extra_paths = [
+                str(_validated_appdata_extra_relative(path))
+                for path in self.blocks.get("appdata_extra", [])
+            ]
+            self.log(
+                "Se copiarán {} carpetas adicionales de AppData seleccionadas."
+                .format(len(self.appdata_extra_paths))
+            )
+        return self.appdata_extra_paths
 
     def _measure_destination_write_speed(self):
         probe_path = None
@@ -2026,6 +2179,7 @@ class MigrationEngine:
                 report,
                 self.profile_name,
                 source_profile_path=_strip_windows_long_path(self.profile_path),
+                extra_appdata_paths=self.appdata_extra_paths or [],
             ),
             detail="Scripts .bat, .ps1 y configuración creados en 06_Scripts_Windows11.",
             key="scripts",
@@ -2349,7 +2503,9 @@ class MigrationEngine:
         lines.extend(["", "RECOMENDACIÓN", "--------------", summary["recomendacion_general"], ""])
         text_path.write_text("\n".join(lines), encoding="utf-8")
 
-    def _robocopy(self, source, target, exclude_dirs=None, files=None):
+    def _robocopy(
+        self, source, target, exclude_dirs=None, files=None, exclude_files=None,
+    ):
         if self.cancel_event and self.cancel_event.is_set():
             return
         source, target = Path(source), Path(target)
@@ -2383,7 +2539,9 @@ class MigrationEngine:
             "/E", "/ZB", "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
-        command.extend(["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS))
+        command.extend(
+            ["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS) + list(exclude_files or [])
+        )
         command.extend([
             "/XD",
             _windows_long_path(
@@ -2841,8 +2999,13 @@ class MigrationEngine:
         ]
         if (appdata / "Local" / "Google").is_dir():
             google_root = appdata / "Local" / "Google"
+            google_exclusions = cache_names + [
+                google_root / "Chrome" / "User Data",
+            ]
             self._robocopy(
-                google_root, target / "Local" / "Google", cache_names,
+                google_root,
+                target / "Local" / "Google",
+                google_exclusions,
             )
         for relative in (
             Path("Local/Thunderbird"),
@@ -2857,6 +3020,24 @@ class MigrationEngine:
             if source.is_dir():
                 self._robocopy(source, target / relative)
         self._copy_browser_data(appdata, target)
+        for selected in self._ensure_extra_appdata_paths():
+            if self.cancel_event and self.cancel_event.is_set():
+                return
+            relative = _validated_appdata_extra_relative(selected)
+            source = appdata.joinpath(*relative.parts)
+            if not source.is_dir() or _is_reparse_point(source):
+                self.log(
+                    "Omitida carpeta AppData adicional no disponible o enlazada: "
+                    + str(source)
+                )
+                continue
+            extra_target = target / "AppData_Adicional" / Path(*relative.parts)
+            self._robocopy(
+                source,
+                extra_target,
+                exclude_dirs=cache_names + ["Credentials", "Crypto", "Protect", "Vault"],
+                exclude_files=APPDATA_EXTRA_EXCLUDED_FILES,
+            )
 
     def _copy_browser_data(self, appdata, target):
         scan_issue_count = [0]

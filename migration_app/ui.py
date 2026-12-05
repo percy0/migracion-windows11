@@ -26,6 +26,7 @@ from .engine import (
     current_profile,
     current_user_name,
     detect_volumes,
+    discover_appdata_folders,
     has_windows_profile,
     is_admin,
     list_profiles,
@@ -411,6 +412,48 @@ class MigrationApp:
             self.block_checks[key] = checkbox
             block_controls.append(checkbox)
         self.block_checks["outlook"].on_change = self._on_export_availability_change
+        self.block_checks["appdata"].on_change = self._on_appdata_availability_change
+        self.appdata_extra_folder_checks = {}
+        self.appdata_extra_list = ft.Column(controls=[], spacing=0)
+        self.appdata_extra_status = ft.Text(
+            "Aún no se han detectado carpetas adicionales.",
+            size=11,
+            color=ft.Colors.BLUE_GREY_600,
+        )
+        self.appdata_extra_scan_button = ft.OutlinedButton(
+            content="Detectar carpetas adicionales de AppData",
+            icon=ft.Icons.SEARCH,
+            on_click=self._on_scan_appdata_folders,
+        )
+        self.appdata_extra_section = ft.Column(
+            controls=[
+                self.appdata_extra_scan_button,
+                self.appdata_extra_status,
+                ft.Container(
+                    content=self.appdata_extra_list,
+                    height=160,
+                    padding=8,
+                    border=ft.Border.all(1, ft.Colors.BLUE_GREY_200),
+                    border_radius=6,
+                ),
+                ft.Text(
+                    "Marca las carpetas de aplicaciones que quieras incluir. Se excluyen "
+                    "cachés, ubicaciones conocidas de Windows y perfiles de navegador "
+                    "ya tratados. Otras carpetas pueden contener credenciales o tokens; "
+                    "revisa el paquete antes de compartirlo.",
+                    size=11,
+                    color=ft.Colors.BLUE_GREY_700,
+                ),
+            ],
+            spacing=4,
+        )
+        self.appdata_extra_section.visible = False
+        self.appdata_note = ft.Text(
+            "Además de los datos habituales, puedes detectar y marcar carpetas de "
+            "aplicaciones no pertenecientes a Windows para copiarlas también.",
+            size=11,
+            color=ft.Colors.BLUE_GREY_700,
+        )
         self.export_pfx = ft.Checkbox(
             label="Exportar certificados PFX exportables",
             value=False,
@@ -446,6 +489,8 @@ class MigrationApp:
                     self.export_pfx,
                     self.pfx_password,
                     self.pfx_note,
+                    self.appdata_note,
+                    self.appdata_extra_section,
                 ],
                 spacing=8,
             ),
@@ -717,6 +762,7 @@ class MigrationApp:
 
     def _on_method_change(self, event):
         self.method = event.control.value
+        self._clear_appdata_extra_selection()
         self.action = "backup"
         self.action_dropdown.value = "backup"
         self.restore_confirmation.value = False
@@ -822,12 +868,77 @@ class MigrationApp:
         self.cancel_button.disabled = self.cancel_event.is_set()
         self._update_undo_availability()
         self._update_export_availability()
+        if hasattr(self, "appdata_extra_section"):
+            self._update_appdata_extra_availability()
 
     def _on_drive_change(self, _event):
+        self._clear_appdata_extra_selection()
         self.refresh_profiles()
 
     def _on_profile_change(self, _event):
+        self._clear_appdata_extra_selection()
         self._suggest_docking_destination()
+        self.page.update()
+
+    def _clear_appdata_extra_selection(self):
+        if not hasattr(self, "appdata_extra_folder_checks"):
+            return
+        self.appdata_extra_folder_checks = {}
+        self.appdata_extra_list.controls = []
+        self.appdata_extra_status.value = "Aún no se han detectado carpetas adicionales."
+        self.appdata_extra_status.color = ft.Colors.BLUE_GREY_600
+
+    def _update_appdata_extra_availability(self):
+        available = (
+            self.action == "backup"
+            and self.method in {"docking", "intermediate", "network"}
+            and bool(self.block_checks["appdata"].value)
+        )
+        self.appdata_extra_section.visible = available
+        self.appdata_extra_scan_button.disabled = self.running
+
+    def _on_appdata_availability_change(self, _event):
+        if not self.block_checks["appdata"].value:
+            for checkbox in self.appdata_extra_folder_checks.values():
+                checkbox.value = False
+        self._update_appdata_extra_availability()
+        self.page.update()
+
+    def _on_scan_appdata_folders(self, _event):
+        try:
+            if self.method == "docking":
+                volume = self.drive_dropdown.value
+                profile_name = self.profile_dropdown.value
+                if not volume or not profile_name:
+                    raise MigrationError("Selecciona el disco y el perfil de origen.")
+                profile_path = valid_profile_path(volume, profile_name, self._log)
+            elif self.method in {"intermediate", "network"}:
+                profile_path = current_profile()
+            else:
+                raise MigrationError("Selecciona primero el método de extracción.")
+            candidates = discover_appdata_folders(profile_path)
+        except (MigrationError, OSError) as exc:
+            self.appdata_extra_folder_checks = {}
+            self.appdata_extra_list.controls = []
+            self.appdata_extra_status.value = (
+                "No se pudieron detectar las carpetas: " + str(exc)
+            )
+            self.appdata_extra_status.color = ft.Colors.RED_700
+            self.page.update()
+            return
+
+        self.appdata_extra_folder_checks = {
+            relative: ft.Checkbox(label=relative, value=False)
+            for relative in candidates
+        }
+        self.appdata_extra_list.controls = list(
+            self.appdata_extra_folder_checks.values(),
+        )
+        self.appdata_extra_status.value = (
+            "Marca las carpetas que quieras copiar."
+            if candidates else "No se encontraron carpetas adicionales."
+        )
+        self.appdata_extra_status.color = ft.Colors.BLUE_GREY_600
         self.page.update()
 
     def _on_docking_destination_change(self, _event):
@@ -1748,6 +1859,18 @@ class MigrationApp:
                 offline = False
             validate_destination(destination)
             blocks = {key: bool(control.value) for key, control in self.block_checks.items()}
+            selected_appdata = [
+                relative
+                for relative, checkbox in getattr(
+                    self, "appdata_extra_folder_checks", {},
+                ).items()
+                if checkbox.value
+            ]
+            if selected_appdata and not blocks.get("appdata"):
+                raise MigrationError(
+                    "Activa «AppData y marcadores» para copiar las carpetas adicionales seleccionadas."
+                )
+            blocks["appdata_extra"] = selected_appdata
             cert_password = ""
             if self.export_pfx.value and self.export_pfx.visible:
                 cert_password = self.pfx_password.value
