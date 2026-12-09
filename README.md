@@ -84,8 +84,9 @@ copia.
 Windows; el descubrimiento de red, el firewall o los permisos pueden impedir que
 aparezcan. También puedes escribir la ruta UNC directamente.
 
-La opción para abrir los ajustes de contraseñas está disponible al extraer con
-Docking, unidad intermedia o carpeta compartida en red.
+La opción para abrir los ajustes de contraseñas está disponible al restaurar
+con Docking, unidad intermedia o carpeta compartida en red; se abre al finalizar
+la restauración.
 
 ### Extracción y restauración
 
@@ -128,6 +129,9 @@ CSV en el paquete, expórtalo manualmente antes de la extracción y guárdalo en
 Descargas con el bloque **Perfil de usuario** activado; si lo exportas después,
 añádelo manualmente al paquete. El CSV contiene contraseñas sin cifrar: protégelo,
 impórtalo en el equipo de destino y elimínalo de forma segura al terminar.
+Consulta la [guía de extracción e importación manual](./GUIA_TRASPASO_MANUAL.md)
+para contraseñas, marcadores, certificados, Outlook, activación de Windows y
+configuración de red.
 También puedes detectar carpetas adicionales de aplicaciones en `AppData\Local`,
 `Roaming` y `LocalLow` y marcar cuáles incluir antes de extraer. Solo se copian
 las que marques. Se omiten ubicaciones conocidas de Windows, cachés, perfiles
@@ -154,7 +158,9 @@ alternativo. Los archivos permitidos del perfil del navegador reemplazan la
 versión existente y se respaldan en la transacción para que Chrome pueda leer
 los marcadores desde su nombre original. Si el paquete incluye perfiles y hay
 navegadores abiertos, la aplicación detiene la restauración antes de copiar
-archivos y pide cerrarlos; vuelve a pulsar Restaurar cuando estén cerrados.
+archivos y pide cerrar las ventanas del navegador; vuelve a pulsar Restaurar
+cuando estén cerradas. Los procesos de navegador en segundo plano no se
+consideran ventanas abiertas.
 No se cierran navegadores automáticamente.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
