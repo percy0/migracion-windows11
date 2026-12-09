@@ -30,6 +30,7 @@ from .engine import (
     has_windows_profile,
     is_admin,
     list_profiles,
+    open_browser_password_manager,
     relaunch_as_admin,
     _strip_windows_long_path,
     _windows_long_path,
@@ -504,9 +505,8 @@ class MigrationApp:
         )
         self.browser_options_card = self._card(
             "Opción del navegador",
-            "Marcadores: copia automática. Contraseñas: CSV manual; expórtalo antes a Descargas "
-            "con el bloque Perfil activado o añádelo al paquete después. El CSV no está cifrado; "
-            "impórtalo y bórralo de forma segura.",
+            "Al restaurar, puedes importar manualmente el CSV de contraseñas. El CSV no está "
+            "cifrado; elimínalo de forma segura al terminar.",
             self.open_password_manager,
             ft.Icons.PASSWORD,
         )
@@ -709,9 +709,9 @@ class MigrationApp:
                                 self.docking_card,
                                 self.intermediate_card,
                                 self.network_card,
-                                self.browser_options_card,
                                 self.backup_options,
                                 self.restore_card,
+                                self.browser_options_card,
                                 self.action_buttons,
                                 self.log_card,
                             ],
@@ -854,7 +854,7 @@ class MigrationApp:
         )
         self.network_source_text.visible = network and self.action == "backup"
         self.backup_options.visible = extracting
-        self.browser_options_card.visible = extracting and (docking or intermediate or network)
+        self.browser_options_card.visible = restoring and (docking or intermediate or network)
         self.restore_card.visible = restoring
         self.restore_confirmation.value = False if not restoring else self.restore_confirmation.value
         self.start_button.disabled = self.method is None or self.running
@@ -1896,7 +1896,6 @@ class MigrationApp:
             offline,
             blocks,
             cert_password,
-            bool(self.open_password_manager.value),
         )
         self._begin("Generando informe y copiando datos…")
         self._active_operation = "backup"
@@ -1915,7 +1914,7 @@ class MigrationApp:
             creationflags = subprocess.CREATE_NO_WINDOW
         try:
             result = subprocess.run(
-                ["tasklist.exe", "/FO", "CSV", "/NH"],
+                ["tasklist.exe", "/V", "/FO", "CSV", "/NH"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1936,9 +1935,18 @@ class MigrationApp:
                 "No se pudo comprobar si hay navegadores abiertos: {}".format(detail)
             )
         browser_processes = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+        no_window_titles = {
+            "n/a", "n/d", "not applicable", "not available",
+            "no aplicable", "no disponible",
+        }
         names = set()
         for row in csv.reader(result.stdout.splitlines()):
-            if row and row[0].casefold() in browser_processes:
+            if (
+                len(row) >= 9
+                and row[0].casefold() in browser_processes
+                and row[-1].strip().casefold() not in no_window_titles
+                and row[-1].strip()
+            ):
                 names.add(row[0][:-4])
         return tuple(sorted(names, key=str.casefold))
 
@@ -2042,6 +2050,7 @@ class MigrationApp:
             package,
             target_profile,
             transaction_id,
+            bool(self.open_password_manager.value),
         )
 
     def _restore_materials_controls(self):
@@ -2168,7 +2177,7 @@ class MigrationApp:
 
     def _backup_worker(
         self, source_root, profile_path, profile_name, destination,
-        offline, blocks, cert_password, open_password_manager, previous_summary=None,
+        offline, blocks, cert_password, previous_summary=None,
     ):
         engine = None
         try:
@@ -2181,7 +2190,6 @@ class MigrationApp:
                 blocks,
                 cert_password,
                 self._log,
-                open_password_manager,
                 self._transfer_progress,
                 self.cancel_event,
                 tracer=self.tracer,
@@ -2294,7 +2302,7 @@ class MigrationApp:
 
     def _restore_worker(
         self, package: Path, target_profile: Path,
-        transaction_id="",
+        transaction_id="", open_password_manager=False,
     ):
         start = time.monotonic()
         runtime_script = None
@@ -2595,6 +2603,15 @@ class MigrationApp:
             if summary["avisos"] and summary["estado"] == "Completado":
                 summary["estado"] = "Completado con avisos"
                 summary["bloques"][0]["estado"] = "Completado con avisos"
+            if open_password_manager and completed and not cancelled:
+                if not open_browser_password_manager(self._log):
+                    summary["avisos"].append(
+                        "No se pudo abrir un navegador compatible; abra manualmente los ajustes de "
+                        "contraseñas para gestionar el CSV."
+                    )
+                    if summary["estado"] == "Completado":
+                        summary["estado"] = "Completado con avisos"
+                        summary["bloques"][0]["estado"] = "Completado con avisos"
         except Exception as exc:
             summary = self._fatal_summary(
                 str(package), str(target_profile), str(exc),

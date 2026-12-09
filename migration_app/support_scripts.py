@@ -384,7 +384,10 @@ function Add-RestorePending([string]$Message) {
   Add-RestoreWarning $Message
 }
 function Get-OpenBrowserProcesses {
-  @(Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue)
+  @(
+    Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue |
+      Where-Object { $_.MainWindowHandle -ne 0 }
+  )
 }
 function Confirm-AndCloseBrowsers {
   $processes = @(Get-OpenBrowserProcesses)
