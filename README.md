@@ -29,8 +29,10 @@ flet pack main.py --name MigracionWindows11
 ```
 
 El ejecutable se genera en `dist\MigracionWindows11.exe`.
-El ejecutable solicita elevación UAC para que Robocopy pueda usar `/ZB` y sus
-privilegios de respaldo al acceder a carpetas protegidas.
+En Windows, la aplicación solicita elevación UAC. Robocopy usa `/ZB` cuando el
+proceso tiene permisos de administrador y `/Z` en caso contrario; así evita
+fallar por falta de privilegios de copia de seguridad. Las rutas se pasan a
+Robocopy sin el prefijo `\\?\`, que Robocopy interpreta como una ruta de red.
 
 ## Métodos de trabajo
 

@@ -629,8 +629,8 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertEqual(join_timeouts, [5])
             if os.name == "nt":
                 command = popen.call_args.args[0]
-                self.assertTrue(command[1].startswith("\\\\?\\"))
-                self.assertTrue(command[2].startswith("\\\\?\\"))
+                self.assertFalse(command[1].startswith("\\\\?\\"))
+                self.assertFalse(command[2].startswith("\\\\?\\"))
 
     def test_robocopy_codes_are_classified_in_block_results(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -682,6 +682,79 @@ class CopyResilienceTests(unittest.TestCase):
                     self.assertEqual(result["estado"], expected_status)
                     self.assertIn(expected_detail, result["detalle"])
                     self.assertTrue(process.stdout.closed)
+
+    def test_robocopy_avoids_backup_mode_without_admin_privileges(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D" / "Documents"
+            source.mkdir(parents=True)
+            engine = self._engine(
+                source.parent, source, Path(temporary) / "output",
+            )
+
+            class FakeStdout:
+                closed = False
+
+                def __iter__(self):
+                    return iter(())
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProcess:
+                stdout = FakeStdout()
+
+                def poll(self):
+                    return 1
+
+                def wait(self, timeout=None):
+                    return 1
+
+            with (
+                patch("migration_app.engine.is_admin", return_value=False),
+                patch("migration_app.engine.subprocess.Popen", return_value=FakeProcess()) as popen,
+            ):
+                engine._robocopy(source, Path(temporary) / "output" / "Documents")
+
+        command = popen.call_args.args[0]
+        self.assertIn("/Z", command)
+        self.assertNotIn("/ZB", command)
+        self.assertFalse(command[1].startswith("\\\\?\\"))
+        self.assertFalse(command[2].startswith("\\\\?\\"))
+        self.assertFalse(engine.failures)
+
+    def test_robocopy_failure_preserves_console_output_in_summary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D" / "Documents"
+            source.mkdir(parents=True)
+            engine = self._engine(
+                source.parent, source, Path(temporary) / "output",
+            )
+
+            class FakeStdout:
+                closed = False
+
+                def __iter__(self):
+                    return iter(("ERROR: permisos insuficientes para la copia.\n",))
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProcess:
+                stdout = FakeStdout()
+
+                def poll(self):
+                    return 16
+
+                def wait(self, timeout=None):
+                    return 16
+
+            with patch(
+                "migration_app.engine.subprocess.Popen",
+                return_value=FakeProcess(),
+            ):
+                engine._robocopy(source, Path(temporary) / "output" / "Documents")
+
+        self.assertIn("ERROR: permisos insuficientes", engine.failures[0]["causa"])
 
     def test_size_estimate_reports_winerror_three_during_walk(self):
         with tempfile.TemporaryDirectory() as temporary:

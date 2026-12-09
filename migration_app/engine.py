@@ -2538,11 +2538,12 @@ class MigrationEngine:
             self.log("Omitido (no existe): " + str(source))
             return
         Path(_windows_long_path(target, force=True)).mkdir(parents=True, exist_ok=True)
+        copy_mode = "/ZB" if is_admin() else "/Z"
         command = [
             "robocopy.exe",
-            _windows_long_path(source, force=True),
-            _windows_long_path(target, force=True),
-            "/E", "/ZB", "/R:2", "/W:2",
+            _strip_windows_long_path(_windows_long_path(source, force=True)),
+            _strip_windows_long_path(_windows_long_path(target, force=True)),
+            "/E", copy_mode, "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
         command.extend(
@@ -2550,9 +2551,11 @@ class MigrationEngine:
         )
         command.extend([
             "/XD",
-            _windows_long_path(
-                self.source_root / "Windows" / "System32" / "config",
-                force=True,
+            _strip_windows_long_path(
+                _windows_long_path(
+                    self.source_root / "Windows" / "System32" / "config",
+                    force=True,
+                )
             ),
         ])
         try:
@@ -2569,7 +2572,7 @@ class MigrationEngine:
             pass
         if exclude_dirs:
             command.extend(["/XD"] + [
-                _windows_long_path(path, force=True)
+                _strip_windows_long_path(_windows_long_path(path, force=True))
                 if Path(path).is_absolute() else os.fspath(path)
                 for path in exclude_dirs
             ])
@@ -2588,6 +2591,7 @@ class MigrationEngine:
         reader_joined = False
         reader_timeout_reported = False
         cancelled = False
+        captured_output = []
         try:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -2626,6 +2630,7 @@ class MigrationEngine:
                 try:
                     line = output_lines.get(timeout=1)
                     if line.strip():
+                        captured_output.append(line.strip())
                         self.log("  " + line.strip())
                 except queue.Empty:
                     pass
@@ -2643,6 +2648,7 @@ class MigrationEngine:
             while not output_lines.empty():
                 line = output_lines.get()
                 if line.strip():
+                    captured_output.append(line.strip())
                     self.log("  " + line.strip())
             code = process.wait()
             if process.stdout is not None and not reader.is_alive():
@@ -2673,6 +2679,10 @@ class MigrationEngine:
                     if code & 16 else
                     "Robocopy informó un fallo real (código >= 8; código {}).".format(code)
                 )
+                if captured_output:
+                    reason += " Salida de Robocopy: {}".format(
+                        " | ".join(captured_output),
+                    )
                 self.failures.append(self._failure(
                     self.current_block,
                     "{} Origen: {}. Destino: {}.".format(reason, source, target),
