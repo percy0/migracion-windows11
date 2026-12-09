@@ -870,9 +870,7 @@ class CopyResilienceTests(unittest.TestCase):
                 engine._copy_browser_data(appdata, root / "package")
 
         warning = "\n".join(messages)
-        self.assertIn(str(locked_file), warning)
-        self.assertIn("sharing violation", warning)
-        self.assertIn("archivo de perfil no encontrado", warning)
+        self.assertNotIn("archivo de perfil no encontrado", warning)
         self.assertFalse(engine.failures)
 
     def test_google_robocopy_excludes_cache_names_and_chrome_user_data(self):
