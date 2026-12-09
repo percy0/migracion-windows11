@@ -1414,8 +1414,8 @@ def offline_hive(profile_path, log, tracer=None):
 class MigrationEngine:
     def __init__(
         self, source_root, profile_path, profile_name, destination, offline, blocks,
-        cert_password, log, open_password_manager=False, progress=None,
-        cancel_event=None, tracer=None, status_callback=None,
+        cert_password, log, progress=None, cancel_event=None, tracer=None,
+        status_callback=None,
     ):
         self.source_root = Path(source_root)
         self.profile_path = Path(profile_path)
@@ -1424,7 +1424,6 @@ class MigrationEngine:
         self.offline = offline
         self.blocks = blocks
         self.cert_password = cert_password
-        self.open_password_manager = open_password_manager
         self.tracer = tracer or StepTracer()
         self.tracer.set_source_root(self.source_root)
         self._log_callback = log
@@ -1738,15 +1737,6 @@ class MigrationEngine:
                 )
             )
         summary = self._build_summary(report)
-        if self.open_password_manager and not (
-            self.cancel_event and self.cancel_event.is_set()
-        ):
-            opened = open_browser_password_manager(self.log)
-            if not opened:
-                summary["avisos"].append(
-                    "No se pudo abrir un navegador compatible; abra manualmente los ajustes de "
-                    "contraseñas para gestionar el CSV."
-                )
         self._write_summary(summary, report_dir)
         self.log("Proceso finalizado." + (
             " Se detectaron fallos; consulte el resumen final." if self.failures
@@ -2511,6 +2501,7 @@ class MigrationEngine:
 
     def _robocopy(
         self, source, target, exclude_dirs=None, files=None, exclude_files=None,
+        include_outlook_files=False,
     ):
         if self.cancel_event and self.cancel_event.is_set():
             return
@@ -2546,9 +2537,11 @@ class MigrationEngine:
             "/E", copy_mode, "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ]
-        command.extend(
-            ["/XF"] + list(LOCKED_SYSTEM_FILE_PATTERNS) + list(exclude_files or [])
-        )
+        excluded_files = list(LOCKED_SYSTEM_FILE_PATTERNS)
+        if not include_outlook_files:
+            excluded_files.extend(["*.pst", "*.ost"])
+        excluded_files.extend(exclude_files or [])
+        command.extend(["/XF"] + excluded_files)
         command.extend([
             "/XD",
             _strip_windows_long_path(
@@ -3011,11 +3004,41 @@ class MigrationEngine:
             google_exclusions = cache_names + [
                 google_root / "Chrome" / "User Data",
             ]
-            self._robocopy(
-                google_root,
-                target / "Local" / "Google",
-                google_exclusions,
-            )
+            excluded_names = {name.casefold() for name in cache_names}
+            excluded_user_data = _path_key(google_root / "Chrome" / "User Data")
+            has_copyable_files = False
+
+            def on_google_walk_error(error):
+                path = getattr(error, "filename", None) or google_root
+                self._record_preparation_warning(path, error)
+
+            for current, directories, filenames in os.walk(
+                _windows_long_path(google_root, force=True),
+                topdown=True,
+                onerror=on_google_walk_error,
+            ):
+                current_path = Path(_strip_windows_long_path(current))
+                kept_directories = []
+                for name in directories:
+                    child = current_path / name
+                    if name.casefold() in excluded_names:
+                        continue
+                    if _path_key(child) == excluded_user_data:
+                        continue
+                    kept_directories.append(name)
+                directories[:] = kept_directories
+                if any(
+                    not is_locked_system_file(current_path / name)
+                    for name in filenames
+                ):
+                    has_copyable_files = True
+                    break
+            if has_copyable_files:
+                self._robocopy(
+                    google_root,
+                    target / "Local" / "Google",
+                    google_exclusions,
+                )
         for relative in (
             Path("Local/Thunderbird"),
             Path("Local/Microsoft/Outlook"),
@@ -3637,7 +3660,7 @@ class MigrationEngine:
                     if not is_safe_data_file(source):
                         continue
                     self._robocopy(source.parent, outlook_files / source.parent.relative_to(self.profile_path),
-                                   files=[source.name])
+                                   files=[source.name], include_outlook_files=True)
                     found += 1
                     selected_for_copy += 1
         self.log("Archivos PST/OST localizados: " + str(found))

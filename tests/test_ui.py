@@ -411,6 +411,7 @@ class NetworkPackageDetectionTests(unittest.TestCase):
             app._begin = Mock()
             app._show_error = Mock()
             app.tracer = _mock_step_tracer()
+            app.open_password_manager = SimpleNamespace(value=False)
             app.page = SimpleNamespace(run_thread=Mock(), update=Mock())
 
             app._on_network_share_select(
@@ -433,13 +434,16 @@ class NetworkPackageDetectionTests(unittest.TestCase):
 
 
 class DockingRestoreTests(unittest.TestCase):
-    def test_browser_process_check_reads_tasklist_csv(self):
+    def test_browser_process_check_ignores_background_processes(self):
         tasklist = SimpleNamespace(
             returncode=0,
             stdout=(
-                '"chrome.exe","1234","Console","1","1,234 K"\r\n'
-                '"msedge.exe","5678","Console","1","2,345 K"\r\n'
-                '"explorer.exe","9012","Console","1","4,567 K"\r\n'
+                '"chrome.exe","1234","Console","1","1,234 K","Running",'
+                '"ALICE","0:00:00","N/A"\r\n'
+                '"msedge.exe","5678","Console","1","2,345 K","Running",'
+                '"ALICE","0:00:00","Microsoft Edge"\r\n'
+                '"explorer.exe","9012","Console","1","4,567 K","Running",'
+                '"ALICE","0:00:00","File Explorer"\r\n'
             ),
             stderr="",
         )
@@ -449,8 +453,20 @@ class DockingRestoreTests(unittest.TestCase):
         ):
             names = MigrationApp._open_browser_process_names()
 
-        self.assertEqual(names, ("chrome", "msedge"))
-        self.assertEqual(run_process.call_args.args[0], ["tasklist.exe", "/FO", "CSV", "/NH"])
+        self.assertEqual(names, ("msedge",))
+        self.assertEqual(
+            run_process.call_args.args[0],
+            ["tasklist.exe", "/V", "/FO", "CSV", "/NH"],
+        )
+        tasklist.stdout = (
+            '"msedge.exe","5678","Console","1","2,345 K","Running",'
+            '"ALICE","0:00:00","N/A"\r\n'
+        )
+        with (
+            patch("migration_app.ui.platform.system", return_value="Windows"),
+            patch("migration_app.ui.subprocess.run", return_value=tasklist),
+        ):
+            self.assertEqual(MigrationApp._open_browser_process_names(), ())
 
     def test_docking_enables_action_and_restore_confirmation(self):
         app = MigrationApp.__new__(MigrationApp)
@@ -495,7 +511,7 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertTrue(app.restore_card.visible)
         self.assertTrue(app.restore_confirmation.value)
         self.assertFalse(app.backup_options.visible)
-        self.assertFalse(app.browser_options_card.visible)
+        self.assertTrue(app.browser_options_card.visible)
         self.assertEqual(app.docking_destination_field.label, "Carpeta del paquete para restaurar")
 
         app.action_dropdown = SimpleNamespace(options=[])
@@ -514,7 +530,17 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertIn("raíz", app.docking_destination_field.hint_text)
         self.assertTrue(app.docking_source_section.visible)
         self.assertFalse(app.docking_restore_section.visible)
-        self.assertTrue(app.browser_options_card.visible)
+        self.assertFalse(app.browser_options_card.visible)
+
+        for method in ("docking", "intermediate", "network"):
+            app.method = method
+            app.action = "restore"
+            with (
+                patch.object(MigrationApp, "_update_undo_availability"),
+                patch.object(MigrationApp, "_update_export_availability"),
+            ):
+                app._update_method_controls()
+            self.assertTrue(app.browser_options_card.visible, method)
 
     def test_intermediate_discovery_handles_long_paths_and_winerror_three(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -564,7 +590,7 @@ class DockingRestoreTests(unittest.TestCase):
             app._restore_worker = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
-            app.open_password_manager = SimpleNamespace(value=False)
+            app.open_password_manager = SimpleNamespace(value=True)
             app.page = SimpleNamespace(run_thread=Mock())
 
             with patch(
@@ -582,7 +608,8 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[0], app._restore_worker)
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
-            self.assertEqual(len(args), 4)
+            self.assertEqual(args[3], app._active_transaction["id"])
+            self.assertTrue(args[4])
             inspect_materials.assert_not_called()
             app._show_error.assert_not_called()
 
@@ -604,6 +631,7 @@ class DockingRestoreTests(unittest.TestCase):
             app._begin = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
+            app.open_password_manager = SimpleNamespace(value=False)
             app.page = SimpleNamespace(run_thread=Mock())
 
             with patch.object(
@@ -783,7 +811,7 @@ class RetrySummaryTests(unittest.TestCase):
             with patch("migration_app.ui.MigrationEngine", return_value=engine):
                 app._backup_worker(
                     Path("D:/"), Path("D:/Users/Alice"), "Alice",
-                    Path(temporary), True, {"profile": True}, "", False, previous,
+                    Path(temporary), True, {"profile": True}, "", previous,
                 )
 
         engine._write_summary.assert_called_once()
@@ -845,12 +873,18 @@ class RetrySummaryTests(unittest.TestCase):
                     "migration_app.ui.inspect_transfer_materials",
                     return_value=app._restore_transfer_materials,
                 ),
+                patch(
+                    "migration_app.ui.open_browser_password_manager",
+                    return_value=True,
+                ) as open_password_manager,
             ):
                 app._restore_worker(
                     root / "package", target, transaction_id=transaction_id,
+                    open_password_manager=True,
                 )
 
         summary = app._finish.call_args.args[0]
+        open_password_manager.assert_called_once_with(app._log)
         self.assertEqual(summary["aplicado"], ["PFX importado en CurrentUser\\My."])
         self.assertEqual(summary["pendiente"], ["Importar passwords.csv en Chrome."])
         self.assertTrue(any(

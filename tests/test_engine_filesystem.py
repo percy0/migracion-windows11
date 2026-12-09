@@ -718,6 +718,9 @@ class CopyResilienceTests(unittest.TestCase):
         command = popen.call_args.args[0]
         self.assertIn("/Z", command)
         self.assertNotIn("/ZB", command)
+        xf_position = command.index("/XF")
+        self.assertIn("*.pst", command[xf_position + 1:])
+        self.assertIn("*.ost", command[xf_position + 1:])
         self.assertFalse(command[1].startswith("\\\\?\\"))
         self.assertFalse(command[2].startswith("\\\\?\\"))
         self.assertFalse(engine.failures)
@@ -953,6 +956,8 @@ class CopyResilienceTests(unittest.TestCase):
             profile = source / "Users" / "Alice"
             google = profile / "AppData" / "Local" / "Google"
             (google / "Chrome" / "User Data" / "Default").mkdir(parents=True)
+            (google / "Update").mkdir()
+            (google / "Update" / "GoogleUpdate.exe").write_bytes(b"update")
             engine = self._engine(source, profile, root / "output")
 
             class FinishedProcess:
@@ -987,6 +992,31 @@ class CopyResilienceTests(unittest.TestCase):
                 for value in google_exclusions
             ))
             self.assertFalse(any("Downloads" in value for value in google_exclusions))
+
+    def test_google_chrome_only_data_does_not_create_empty_google_destination(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            google = profile / "AppData" / "Local" / "Google"
+            chromium_profile = google / "Chrome" / "User Data" / "Default"
+            chromium_profile.mkdir(parents=True)
+            (chromium_profile / "Bookmarks").write_bytes(b"bookmarks")
+            engine = self._engine(source, profile, root / "output")
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_appdata()
+
+            self.assertFalse(any(
+                call.args[1] == root / "output" / "04_AppData" / "Alice" / "Local" / "Google"
+                for call in robocopy.call_args_list
+            ))
+            self.assertTrue(any(
+                call.args[1] == root / "output" / "04_AppData" / "Alice"
+                / "Navegadores" / "Chrome" / "Default"
+                and call.kwargs.get("files") == ["Bookmarks"]
+                for call in robocopy.call_args_list
+            ))
 
     def test_appdata_discovery_skips_windows_browser_and_already_copied_folders(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1212,6 +1242,13 @@ class CopyResilienceTests(unittest.TestCase):
                  / "Outlook_14.reg").is_file()
             )
             robocopy.assert_called_once()
+            self.assertEqual(
+                robocopy.call_args.args[1],
+                root / "output" / "05_Outlook_Certificados" / "Archivos_PST_OST"
+                / "Documents",
+            )
+            self.assertEqual(robocopy.call_args.kwargs["files"], ["archive.pst"])
+            self.assertTrue(robocopy.call_args.kwargs["include_outlook_files"])
             trace = Path(engine.tracer.trace_path).read_text(encoding="utf-8")
             self.assertIn(
                 "Clave de Registro exportada: HKU\\\\",

@@ -1110,6 +1110,7 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("-Password $password -Exportable", RESTORE_PS)
         self.assertNotIn("Contraseña única para todos", RESTORE_PS)
         self.assertIn("Confirm-AndCloseBrowsers", RESTORE_PS)
+        self.assertIn("Where-Object { $_.MainWindowHandle -ne 0 }", RESTORE_PS)
         self.assertLess(
             RESTORE_PS.index("if (-not $NonInteractive -and -not (Confirm-AndCloseBrowsers))"),
             RESTORE_PS.index("foreach ($item in $config.carpetas_raiz)"),
