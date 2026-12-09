@@ -569,7 +569,11 @@ class StepTracer:
             path, operation, exit_code,
         )
         key = (
-            (status, _normalize_diagnostic_message(original_message))
+            (
+                status,
+                str(step).casefold(),
+                diagnosis["causa_probable"].casefold(),
+            )
             if status == "aviso" else
             (
                 status, step, str(path or "").casefold(),
@@ -1776,6 +1780,8 @@ class MigrationEngine:
 
         def record_walk_error(error):
             path = getattr(error, "filename", None) or self.source_root
+            if _is_missing_path_error(error):
+                return
             walk_errors.append((path, error))
             if self.offline and isinstance(error, PermissionError):
                 try:
@@ -2788,13 +2794,6 @@ class MigrationEngine:
                     continue
                 details = os.lstat(_windows_long_path(item))
                 if _is_reparse_point(item, details):
-                    self.tracer.record_issue(
-                        "aviso",
-                        "Se omitió un punto de reanálisis para evitar seguir una unión.",
-                        step="Copia de raíz del disco",
-                        path=item,
-                        operation="reparse point",
-                    )
                     self.log("Omitido punto de reanálisis: " + str(item))
                     continue
                 if item.name.casefold() in ROOT_EXCLUDES:
@@ -3044,6 +3043,20 @@ class MigrationEngine:
         scan_issue_examples = []
 
         def record_scan_issue(path, error):
+            if _is_missing_path_error(error):
+                return
+            if isinstance(error, PermissionError):
+                self._request_profile_unlock()
+                return
+            reason = str(error).casefold()
+            if any(marker in reason for marker in (
+                "archivo de perfil no encontrado",
+                "archivo de perfil firefox no encontrado",
+                "punto de reanálisis omitido",
+                "no se encontraron perfiles chromium compatibles",
+                "no se encontraron perfiles compatibles",
+            )):
+                return
             scan_issue_count[0] += 1
             if len(scan_issue_examples) < 3:
                 scan_issue_examples.append("{} ({})".format(path, error))
@@ -3067,9 +3080,18 @@ class MigrationEngine:
                 if _is_missing_path_error(exc):
                     if report_missing:
                         record_scan_issue(path, "archivo de perfil no encontrado")
+                    return False
+                elif getattr(exc, "errno", None) == 32 or getattr(exc, "winerror", None) == 32:
+                    return True
+                elif isinstance(exc, PermissionError):
+                    self._request_profile_unlock()
+                    try:
+                        details = os.lstat(_windows_long_path(path))
+                    except OSError:
+                        return False
                 else:
                     record_scan_issue(path, exc)
-                return False
+                    return False
             if _is_reparse_point(path, details):
                 record_scan_issue(path, "punto de reanálisis omitido")
                 return False
@@ -3534,6 +3556,11 @@ class MigrationEngine:
         walk_issues = []
 
         def record_walk_error(error):
+            if _is_missing_path_error(error):
+                return
+            if isinstance(error, PermissionError):
+                self._request_profile_unlock()
+                return
             walk_issues.append((
                 getattr(error, "filename", None) or self.profile_path,
                 error,
@@ -3543,10 +3570,11 @@ class MigrationEngine:
             try:
                 details = os.lstat(_windows_long_path(path))
             except OSError as exc:
+                if _is_missing_path_error(exc):
+                    return False
                 walk_issues.append((path, exc))
                 return False
             if _is_reparse_point(path, details):
-                walk_issues.append((path, "punto de reanálisis omitido"))
                 return False
             return stat.S_ISDIR(details.st_mode)
 
@@ -3554,10 +3582,20 @@ class MigrationEngine:
             try:
                 details = os.lstat(_windows_long_path(path))
             except OSError as exc:
-                walk_issues.append((path, exc))
-                return False
+                if _is_missing_path_error(exc):
+                    return False
+                if getattr(exc, "errno", None) == 32 or getattr(exc, "winerror", None) == 32:
+                    return True
+                if isinstance(exc, PermissionError):
+                    self._request_profile_unlock()
+                    try:
+                        details = os.lstat(_windows_long_path(path))
+                    except OSError:
+                        return False
+                else:
+                    walk_issues.append((path, exc))
+                    return False
             if _is_reparse_point(path, details):
-                walk_issues.append((path, "punto de reanálisis omitido"))
                 return False
             return stat.S_ISREG(details.st_mode)
 

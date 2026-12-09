@@ -121,6 +121,38 @@ class StepTracerTests(unittest.TestCase):
         self.assertIs(second, first)
         self.assertEqual(len(tracer.issues()), 1)
 
+    def test_warning_issue_deduplicates_repeated_missing_paths_by_diagnosis(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary)
+            first = tracer.record_issue(
+                "aviso",
+                "No se pudo revisar D:\\Missing\\One: [WinError 3]",
+                step="Análisis del paquete",
+                path="D:\\Missing\\One",
+            )
+            second = tracer.record_issue(
+                "aviso",
+                "No se pudo revisar D:\\Missing\\Two: [WinError 3]",
+                step="Análisis del paquete",
+                path="D:\\Missing\\Two",
+            )
+
+            document = tracer.write_diagnostics().read_text(encoding="utf-8")
+            events = [
+                json.loads(line)
+                for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+
+        self.assertIs(second, first)
+        self.assertEqual(len(tracer.issues()), 1)
+        self.assertEqual(document.count("AVISO —"), 1)
+        self.assertFalse(any(
+            event["status"] == "aviso"
+            and "D:\\Missing\\Two" in event["detail"]
+            for event in events
+        ))
+
     def test_localized_missing_registry_key_is_not_a_real_failure(self):
         result = SimpleNamespace(
             returncode=1,

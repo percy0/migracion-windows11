@@ -82,6 +82,14 @@ def _browser_import_kind(path):
     return "marcadores" if extension == ".html" else "contraseñas"
 
 
+def _is_missing_transfer_path_error(error):
+    return (
+        isinstance(error, (FileNotFoundError, NotADirectoryError))
+        or getattr(error, "winerror", None) in {2, 3}
+        or getattr(error, "errno", None) == 2
+    )
+
+
 def inspect_transfer_materials(package_root, progress_callback=None):
     root = Path(package_root)
     documents = []
@@ -92,6 +100,8 @@ def inspect_transfer_materials(package_root, progress_callback=None):
     skipped_long = 0
 
     def on_walk_error(error):
+        if _is_missing_transfer_path_error(error):
+            return
         walk_errors["count"] += 1
         if len(walk_errors["examples"]) < 5:
             walk_errors["examples"].append(
@@ -702,6 +712,10 @@ function Get-RestorePackageFiles([string]$Path) {
     try {
       $entries = @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)
     } catch {
+      $errorCode = $_.Exception.HResult -band 0xFFFF
+      if ($errorCode -in @(2, 3)) {
+        continue
+      }
       $script:PackageScanErrorCount++
       if ($script:PackageScanErrorExamples.Count -lt 5) {
         $script:PackageScanErrorExamples.Add(

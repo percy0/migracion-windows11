@@ -1010,6 +1010,27 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("inaccesible-0", materials["avisos"][0])
         self.assertNotIn("inaccesible-11", materials["avisos"][0])
 
+    def test_transfer_material_scan_does_not_warn_for_missing_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+
+            def walk_with_missing_paths(root, onerror):
+                for index in range(12):
+                    onerror(FileNotFoundError(
+                        2,
+                        "The system cannot find the file specified",
+                        str(package / "missing-{}".format(index)),
+                    ))
+                yield str(root), [], []
+
+            with patch(
+                "migration_app.support_scripts.os.walk",
+                side_effect=walk_with_missing_paths,
+            ):
+                materials = inspect_transfer_materials(package)
+
+        self.assertEqual(materials["avisos"], [])
+
     def test_transfer_material_scan_skips_paths_over_length_limit(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
