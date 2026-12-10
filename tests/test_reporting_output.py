@@ -1050,6 +1050,9 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             appdata_psts = package / "04_AppData" / "Alice" / "Roaming" / "Vendor"
             appdata_psts.mkdir(parents=True)
             (appdata_psts / "inbox.pst").write_bytes(b"appdata mailbox")
+            program_psts = package / "Program Files" / "Vendor" / "Outlook"
+            program_psts.mkdir(parents=True)
+            (program_psts / "legacy.pst").write_bytes(b"program files mailbox")
             (nonstandard_psts / "cache.ost").write_bytes(b"not a PST")
 
             create_support_scripts(
@@ -1140,7 +1143,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             for path, content in expected_browser_contents.items():
                 with self.subTest(path=path):
                     self.assertEqual(path.read_text(encoding="utf-8"), content)
-            self.assertEqual(len(pst_files), 4)
+            self.assertEqual(len(pst_files), 5)
             self.assertEqual(
                 {path.read_bytes() for path in pst_files},
                 {
@@ -1148,6 +1151,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                     b"archive two",
                     b"mailbox",
                     b"appdata mailbox",
+                    b"program files mailbox",
                 },
             )
             self.assertTrue(any(

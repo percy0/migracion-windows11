@@ -181,8 +181,8 @@ binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
 Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
 manualmente. Los `.pst` se buscan recursivamente en todo el volumen de origen
-seleccionado, incluidos Documentos, AppData y otras carpetas. Se excluyen
-Windows, Program Files, carpetas de caché y paquetes de migración; los archivos
+seleccionado, incluidos Documentos, AppData, Program Files y otras carpetas. Se excluyen
+Windows, carpetas de caché y paquetes de migración; los archivos
 inaccesibles pueden generar avisos. Los duplicados idénticos se consolidan por
 contenido y los PST distintos se conservan, incluso si comparten nombre. En el
 destino se consolidan sin subcarpetas en la carpeta de Outlook dentro de
