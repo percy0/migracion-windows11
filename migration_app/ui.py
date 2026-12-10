@@ -2,7 +2,6 @@
 
 import asyncio
 import copy
-import csv
 import json
 import os
 import platform
@@ -30,7 +29,6 @@ from .engine import (
     has_windows_profile,
     is_admin,
     list_profiles,
-    open_browser_password_manager,
     relaunch_as_admin,
     _strip_windows_long_path,
     _windows_long_path,
@@ -499,18 +497,6 @@ class MigrationApp:
         )
         self.export_pfx.on_change = self._on_export_pfx_change
 
-        self.open_password_manager = ft.Checkbox(
-            label="Al finalizar, abrir los ajustes de contraseñas del navegador para gestionar el CSV",
-            value=False,
-        )
-        self.browser_options_card = self._card(
-            "Opción del navegador",
-            "Al restaurar, puedes importar manualmente el CSV de contraseñas. El CSV no está "
-            "cifrado; elimínalo de forma segura al terminar.",
-            self.open_password_manager,
-            ft.Icons.PASSWORD,
-        )
-
         self.restore_confirmation = ft.Checkbox(
             label="Entiendo que los archivos del paquete se copiarán en este equipo.",
             value=False,
@@ -711,7 +697,6 @@ class MigrationApp:
                                 self.network_card,
                                 self.backup_options,
                                 self.restore_card,
-                                self.browser_options_card,
                                 self.action_buttons,
                                 self.log_card,
                             ],
@@ -854,7 +839,6 @@ class MigrationApp:
         )
         self.network_source_text.visible = network and self.action == "backup"
         self.backup_options.visible = extracting
-        self.browser_options_card.visible = restoring and (docking or intermediate or network)
         self.restore_card.visible = restoring
         self.restore_confirmation.value = False if not restoring else self.restore_confirmation.value
         self.start_button.disabled = self.method is None or self.running
@@ -1901,55 +1885,6 @@ class MigrationApp:
         self._active_operation = "backup"
         self.page.run_thread(self._backup_worker, *params, previous_summary)
 
-    @staticmethod
-    def _open_browser_process_names():
-        if platform.system() != "Windows":
-            return ()
-        startupinfo = None
-        creationflags = 0
-        if hasattr(subprocess, "STARTUPINFO"):
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = subprocess.SW_HIDE
-            creationflags = subprocess.CREATE_NO_WINDOW
-        try:
-            result = subprocess.run(
-                ["tasklist.exe", "/V", "/FO", "CSV", "/NH"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
-                startupinfo=startupinfo,
-                creationflags=creationflags,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise MigrationError(
-                "No se pudo comprobar si hay navegadores abiertos: {}".format(exc)
-            ) from exc
-        if result.returncode != 0 or not result.stdout.strip():
-            detail = result.stderr.strip() or result.stdout.strip() or "salida vacía"
-            raise MigrationError(
-                "No se pudo comprobar si hay navegadores abiertos: {}".format(detail)
-            )
-        browser_processes = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
-        no_window_titles = {
-            "n/a", "n/d", "not applicable", "not available",
-            "no aplicable", "no disponible",
-        }
-        names = set()
-        for row in csv.reader(result.stdout.splitlines()):
-            if (
-                len(row) >= 9
-                and row[0].casefold() in browser_processes
-                and row[-1].strip().casefold() not in no_window_titles
-                and row[-1].strip()
-            ):
-                names.add(row[0][:-4])
-        return tuple(sorted(names, key=str.casefold))
-
     def _start_restore(self):
         self.tracer.clear_issues()
         validation_token = self.tracer.begin_step(
@@ -1999,25 +1934,6 @@ class MigrationApp:
                 browser_data = {}
             if not isinstance(browser_data, dict):
                 raise MigrationError("La lista de perfiles de navegador del paquete no es válida.")
-            if browser_data or config.get("marcadores"):
-                open_browsers = self._open_browser_process_names()
-                if open_browsers:
-                    browser_labels = {
-                        "chrome": "Chrome",
-                        "msedge": "Microsoft Edge",
-                        "brave": "Brave",
-                        "firefox": "Firefox",
-                    }
-                    raise MigrationError(
-                        "Cierra completamente estos navegadores antes de restaurar sus marcadores: "
-                        "{}. No se ha iniciado la restauración; vuelve a pulsar Restaurar cuando "
-                        "estén cerrados.".format(
-                            ", ".join(
-                                browser_labels.get(name.casefold(), name)
-                                for name in open_browsers
-                            )
-                        )
-                    )
             if not self.restore_confirmation.value:
                 raise MigrationError("Marca la confirmación antes de restaurar en este equipo.")
             target_profile = self._restore_target_profile()
@@ -2050,7 +1966,6 @@ class MigrationApp:
             package,
             target_profile,
             transaction_id,
-            bool(self.open_password_manager.value),
         )
 
     def _restore_materials_controls(self):
@@ -2300,9 +2215,84 @@ class MigrationApp:
             merged["estado"] = "Completado"
         return merged
 
+    def _confirm_browser_process_termination(self, browser_names):
+        if getattr(self, "page", None) is None:
+            self._log(
+                "AVISO: no se pudo mostrar la confirmación de cierre forzado. "
+                "Se omitirán los perfiles del navegador."
+            )
+            return False
+        response_ready = threading.Event()
+        response = {"force_close": False}
+        try:
+            self._schedule_ui_task(
+                self._show_browser_force_close_dialog,
+                browser_names,
+                response,
+                response_ready,
+            )
+        except RuntimeError as exc:
+            self._log(
+                "AVISO: no se pudo mostrar la confirmación de cierre forzado: {}. "
+                "Se omitirán los perfiles del navegador.".format(exc)
+            )
+            return False
+        if not response_ready.wait(timeout=300):
+            self._log(
+                "AVISO: no se recibió respuesta para cerrar los navegadores. "
+                "Se omitirán sus perfiles y no se forzará el cierre."
+            )
+            return False
+        return response["force_close"]
+
+    async def _show_browser_force_close_dialog(
+        self, browser_names, response, response_ready,
+    ):
+        browser_labels = {
+            "chrome": "Google Chrome",
+            "msedge": "Microsoft Edge",
+            "brave": "Brave",
+            "firefox": "Firefox",
+        }
+        display_names = ", ".join(
+            browser_labels.get(name.strip().casefold(), name.strip())
+            for name in browser_names.split(",")
+            if name.strip()
+        ) or "procesos de navegador"
+
+        def finish(force_close):
+            response["force_close"] = force_close
+            response_ready.set()
+            self.page.pop_dialog()
+
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Navegadores todavía abiertos"),
+                content=ft.Text(
+                    "Chrome, Edge, Brave o Firefox siguen ejecutándose: {}.\n\n"
+                    "La aplicación intentó cerrarlos normalmente y esperó 15 segundos. "
+                    "Forzar el cierre puede perder sesiones o datos no guardados. "
+                    "¿Quieres cerrar esos procesos y restaurar ahora los perfiles? "
+                    "Si eliges no, el resto de la restauración se conservará y los perfiles "
+                    "del navegador se omitirán.".format(display_names),
+                    selectable=True,
+                ),
+                actions=[
+                    ft.TextButton(
+                        content="No forzar; omitir perfiles",
+                        on_click=lambda _: finish(False),
+                    ),
+                    ft.FilledButton(
+                        content="Forzar cierre y restaurar",
+                        on_click=lambda _: finish(True),
+                    ),
+                ],
+            )
+        )
+
     def _restore_worker(
-        self, package: Path, target_profile: Path,
-        transaction_id="", open_password_manager=False,
+        self, package: Path, target_profile: Path, transaction_id="",
     ):
         start = time.monotonic()
         runtime_script = None
@@ -2362,7 +2352,7 @@ class MigrationApp:
                     "-NoPause",
                 ],
                 cwd=str(package),
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -2409,6 +2399,45 @@ class MigrationApp:
                     if output_line is None:
                         output_finished = True
                         continue
+                    force_close_prefix = "__TRASPASO_BROWSER_FORCE_CLOSE__:"
+                    if output_line.startswith(force_close_prefix):
+                        browser_names = output_line[len(force_close_prefix):].strip()
+                        force_close = self._confirm_browser_process_termination(browser_names)
+                        process_input = getattr(process, "stdin", None)
+                        if process_input is None:
+                            self._log(
+                                "AVISO: no se pudo enviar la confirmación a PowerShell; "
+                                "no se forzará el cierre de navegadores."
+                            )
+                            force_close = False
+                        else:
+                            try:
+                                process_input.write("FORZAR\n" if force_close else "\n")
+                                process_input.flush()
+                            except (OSError, ValueError) as exc:
+                                force_close = False
+                                self._log(
+                                    "AVISO: no se pudo enviar la confirmación a PowerShell: {}. "
+                                    "Se omitirá la restauración de los perfiles del navegador."
+                                    .format(exc)
+                                )
+                                try:
+                                    process_input.close()
+                                except (OSError, ValueError) as close_exc:
+                                    self._log(
+                                        "AVISO: no se pudo cerrar el canal de confirmación "
+                                        "de PowerShell: {}".format(close_exc)
+                                    )
+                        if force_close:
+                            self._log(
+                                "Confirmado: se forzará el cierre de los procesos indicados "
+                                "para restaurar los perfiles del navegador."
+                            )
+                        else:
+                            self._log(
+                                "No se forzará el cierre; se omitirán los perfiles del navegador."
+                            )
+                        continue
                     output_tail.append(output_line)
                     del output_tail[:-100]
                     normalized = output_line.lstrip().casefold()
@@ -2433,6 +2462,14 @@ class MigrationApp:
                         self._log("La restauración sigue en curso.")
                         last_message = time.monotonic()
             code = process.wait()
+            process_input = getattr(process, "stdin", None)
+            if process_input is not None and not getattr(process_input, "closed", False):
+                try:
+                    process_input.close()
+                except OSError as exc:
+                    process_cleanup_warnings.append(
+                        "No se pudo cerrar el canal de entrada de PowerShell: {}".format(exc)
+                    )
             status_data = {}
             status_path = (
                 target_profile
@@ -2603,15 +2640,6 @@ class MigrationApp:
             if summary["avisos"] and summary["estado"] == "Completado":
                 summary["estado"] = "Completado con avisos"
                 summary["bloques"][0]["estado"] = "Completado con avisos"
-            if open_password_manager and completed and not cancelled:
-                if not open_browser_password_manager(self._log):
-                    summary["avisos"].append(
-                        "No se pudo abrir un navegador compatible; abra manualmente los ajustes de "
-                        "contraseñas para gestionar el CSV."
-                    )
-                    if summary["estado"] == "Completado":
-                        summary["estado"] = "Completado con avisos"
-                        summary["bloques"][0]["estado"] = "Completado con avisos"
         except Exception as exc:
             summary = self._fatal_summary(
                 str(package), str(target_profile), str(exc),

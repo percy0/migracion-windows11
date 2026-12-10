@@ -61,10 +61,15 @@ class PowerShellEncodingTests(unittest.TestCase):
             )
             selected.mkdir(parents=True)
             signatures = (
-                destination / "04_AppData" / "Alice" / "Roaming"
+                destination / "05_Outlook_Certificados" / "Datos_Outlook" / "Roaming"
                 / "Microsoft" / "Signatures"
             )
             signatures.mkdir(parents=True)
+            outlook = (
+                destination / "05_Outlook_Certificados" / "Datos_Outlook" / "Local"
+                / "Microsoft" / "Outlook"
+            )
+            outlook.mkdir(parents=True)
 
             create_support_scripts(
                 destination,
@@ -98,7 +103,12 @@ class PowerShellEncodingTests(unittest.TestCase):
             item for item in config["datos_appdata"]
             if item["destino_relativo"] == r"Roaming\Microsoft\Signatures"
         )
-        self.assertTrue(signatures_mapping["origen"].endswith("Signatures"))
+        self.assertIn(r"05_Outlook_Certificados\Datos_Outlook", signatures_mapping["origen"])
+        outlook_mapping = next(
+            item for item in config["datos_appdata"]
+            if item["destino_relativo"] == r"Local\Microsoft\Outlook"
+        )
+        self.assertIn(r"05_Outlook_Certificados\Datos_Outlook", outlook_mapping["origen"])
         self.assertIn("AppData\\LocalLow", RESTORE_PS)
 
     def test_offline_share_path_ignores_non_iterable_and_non_string_values(self):
@@ -875,11 +885,11 @@ class BrowserProfilePolicyTests(unittest.TestCase):
         self.assertIn("Login Data (-wal/-journal)", RESTORE_PS)
         self.assertIn("logins.json, key4.db", RESTORE_PS)
         self.assertIn("CloseMainWindow()", RESTORE_PS)
-        self.assertIn("No se forzó su cierre", RESTORE_PS)
+        self.assertIn("Stop-Process -Id $process.Id -Force", RESTORE_PS)
         self.assertIn("Import-PfxCertificate", RESTORE_PS)
         self.assertLess(
             RESTORE_PS.index("Get-Process -Name chrome, msedge, brave, firefox"),
-            RESTORE_PS.index("foreach ($browserEntry in $browserEntries)"),
+            RESTORE_PS.index("$restoreBrowserProfilesAction = {"),
         )
 
 
@@ -1109,14 +1119,16 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("-CertStoreLocation Cert:\\CurrentUser\\My", RESTORE_PS)
         self.assertIn("-Password $password -Exportable", RESTORE_PS)
         self.assertNotIn("Contraseña única para todos", RESTORE_PS)
-        self.assertIn("Confirm-AndCloseBrowsers", RESTORE_PS)
-        self.assertIn("Where-Object { $_.MainWindowHandle -ne 0 }", RESTORE_PS)
-        self.assertLess(
-            RESTORE_PS.index("if (-not $NonInteractive -and -not (Confirm-AndCloseBrowsers))"),
-            RESTORE_PS.index("foreach ($item in $config.carpetas_raiz)"),
-        )
+        self.assertNotIn("Confirm-AndCloseBrowsers", RESTORE_PS)
+        self.assertIn("CloseMainWindow()", RESTORE_PS)
+        self.assertIn("Stop-Process -Id $process.Id -Force", RESTORE_PS)
         self.assertIn("$excludedTopLevelDirectories", RESTORE_PS)
-        self.assertIn("Se omitieron los perfiles de navegador porque siguen abiertos", RESTORE_PS)
+        self.assertIn("__TRASPASO_BROWSER_FORCE_CLOSE__:", RESTORE_PS)
+        self.assertIn("El resto del paquete ya se ha procesado", RESTORE_PS)
+        self.assertGreater(
+            RESTORE_PS.index("& $restoreBrowserProfilesAction"),
+            RESTORE_PS.index("Import-PfxCertificate"),
+        )
         self.assertIn("Copy-RestoreFile $source $target -ReplaceExisting", RESTORE_PS)
         self.assertIn("Marcadores HTML pendientes", RESTORE_PS)
         self.assertNotIn("Start-Process -FilePath", RESTORE_PS)

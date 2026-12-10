@@ -385,46 +385,8 @@ function Add-RestorePending([string]$Message) {
 }
 function Get-OpenBrowserProcesses {
   @(
-    Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue |
-      Where-Object { $_.MainWindowHandle -ne 0 }
+    Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue
   )
-}
-function Confirm-AndCloseBrowsers {
-  $processes = @(Get-OpenBrowserProcesses)
-  if ($processes.Count -eq 0) { return $true }
-  $names = ($processes | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
-  Write-Host "Navegadores abiertos: $names"
-  if ($NonInteractive) {
-    Add-RestoreWarning (
-      "Hay navegadores abiertos ($names). No se cerraron automáticamente; " +
-      "los archivos que estén en uso se informarán como fallos individuales."
-    )
-    return $true
-  }
-  $answer = (Read-Host '¿Cerrar ahora los navegadores antes de restaurar? [S/N]').Trim()
-  if ($answer -notmatch '^(?i:s|si|sí|yes|y)$') {
-    Add-RestorePending "Restauración cancelada: no se cerraron los navegadores abiertos ($names)."
-    return $false
-  }
-  foreach ($process in $processes) {
-    try {
-      if ($process.MainWindowHandle -ne 0) {
-        [void]$process.CloseMainWindow()
-      }
-    } catch {
-      Add-RestoreWarning "No se pudo solicitar el cierre normal de $($process.ProcessName): $_"
-    }
-  }
-  $deadline = [DateTime]::UtcNow.AddSeconds(60)
-  do {
-    $remaining = @(Get-OpenBrowserProcesses)
-    if ($remaining.Count -eq 0) { return $true }
-    if ([DateTime]::UtcNow -ge $deadline) { break }
-    Start-Sleep -Seconds 1
-  } while ($true)
-  $remainingNames = ($remaining | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
-  Add-RestorePending "Restauración cancelada: los navegadores no se cerraron limpiamente en 60 segundos ($remainingNames). No se forzó su cierre."
-  return $false
 }
 $activeProfile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
 try {
@@ -828,9 +790,6 @@ if ($lockedApps.Count -gt 0) {
   $runningAppNames = ($lockedApps | Select-Object -ExpandProperty ProcessName -Unique) -join ', '
   Add-RestoreWarning "Aplicaciones abiertas detectadas ($runningAppNames). Ciérrelas para evitar archivos bloqueados o perfiles incompletos."
 }
-if (-not $NonInteractive -and -not (Confirm-AndCloseBrowsers)) {
-  $script:Cancelled = $true
-}
 if ($config.programas_no_microsoft) {
   $programs = $config.programas_no_microsoft
   $inventory = Join-Path $root $programs.inventario
@@ -932,123 +891,187 @@ $browserCacheDirectories = @(
   'ShaderCache', 'Shader-Cache', 'Code Cache', 'GPUCache', 'GrShaderCache',
   'DawnCache', 'Crashpad', 'CacheStorage'
 )
-$restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$restoreBrowserProfiles = -not $script:Cancelled
-if ($browserDataConfigured -and $restoreBrowserProfiles) {
-  $browserProcesses = @(Get-OpenBrowserProcesses)
-  if ($browserProcesses.Count -gt 0) {
-    if ($NonInteractive) {
+$restoreBrowserProfilesAction = {
+  $restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+  )
+  $restoreBrowserProfiles = -not $script:Cancelled
+  if ($browserDataConfigured -and $restoreBrowserProfiles) {
+    $browserProcesses = @(Get-OpenBrowserProcesses)
+    foreach ($process in $browserProcesses) {
+      if ($process.MainWindowHandle -eq 0) { continue }
+      try {
+        [void]$process.CloseMainWindow()
+      } catch {
+        Add-RestoreWarning "No se pudo solicitar el cierre normal de $($process.ProcessName): $_"
+      }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+      $browserProcesses = @(Get-OpenBrowserProcesses)
+      if ($browserProcesses.Count -eq 0 -or [DateTime]::UtcNow -ge $deadline) {
+        break
+      }
+      Start-Sleep -Seconds 1
+    } while ($true)
+    if ($browserProcesses.Count -gt 0) {
       $runningBrowserNames = (
         $browserProcesses | Select-Object -ExpandProperty ProcessName -Unique
       ) -join ', '
-      Add-RestoreWarning (
-        "Se omitieron los perfiles de navegador porque siguen abiertos ($runningBrowserNames). " +
-        "Cierre los navegadores y repita la restauración para aplicar los marcadores."
-      )
-      $restoreBrowserProfiles = $false
-    } elseif (-not (Confirm-AndCloseBrowsers)) {
-      $script:Cancelled = $true
-      $restoreBrowserProfiles = $false
-    }
-  }
-}
-if ($restoreBrowserProfiles) {
-  $script:CurrentCopyCategory = 'Perfiles de navegador'
-  foreach ($item in $browserMarkers) {
-    if (Test-RestoreCancellation) { break }
-    $markerSourceName = [IO.Path]::GetFileName([string]$item.origen)
-    $markerRelativePath = [string]$item.destino_relativo
-    $markerParts = @($markerRelativePath -split '[\\/]')
-    $markerTargetName = [IO.Path]::GetFileName($markerRelativePath)
-    $safeMarkerNames = $chromiumProfileFiles + $firefoxProfileFiles + @('profiles.ini')
-    $safeMarker = (
-      $safeMarkerNames -contains $markerSourceName -and
-      $safeMarkerNames -contains $markerTargetName -and
-      $markerSourceName -ieq $markerTargetName
-    )
-    if ($safeMarker -and $markerParts.Count -gt 1) {
-      foreach ($part in $markerParts[0..($markerParts.Count - 2)]) {
-        if ($browserCacheDirectories -contains $part) {
-          $safeMarker = $false
-          break
-        }
-      }
-    }
-    if (-not $safeMarker) {
-      Add-RestoreWarning "Se omitió un marcador de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
-      continue
-    }
-    $source = Join-Path $root $item.origen
-    $base = if ($item.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
-    $target = Join-Path $base $item.destino_relativo
-    if (Test-Path -LiteralPath $source) {
-      try {
-        $targetKey = [System.IO.Path]::GetFullPath($target)
-        if ($restoredBrowserTargets.Add($targetKey)) {
-          Copy-RestoreFile $source $target -ReplaceExisting
-        }
-      } catch {
-        Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
-      }
-    } else {
-      Add-RestoreWarning "No se encontró el marcador del paquete: $source"
-    }
-  }
-  foreach ($browserEntry in $browserEntries) {
-    $browser = $browserEntry.Value
-    $browserName = [string]$browserEntry.Name
-    if (-not $browserAllowedFiles.ContainsKey($browserName)) {
-      Add-RestoreWarning "Se omitió el navegador no reconocido en el paquete: $browserName"
-      continue
-    }
-    $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
-    $targetRoot = Join-Path $base $browser.destino_raiz
-    foreach ($item in $browser.archivos) {
-      if (Test-RestoreCancellation) { break }
-      $relativePath = [string]$item.destino_relativo
-      $relativeParts = @($relativePath -split '[\\/]')
-      $fileName = [IO.Path]::GetFileName($relativePath)
-      $sourceName = [IO.Path]::GetFileName([string]$item.origen)
-      $allowedPath = $false
-      if ($browserName -eq 'Firefox') {
-        $allowedPath = (
-          $sourceName -ieq $fileName -and (
-            ($fileName -ieq 'profiles.ini' -and $relativeParts.Count -eq 1) -or
-            ($firefoxProfileFiles -contains $fileName -and $relativeParts.Count -ge 2)
-          )
-        )
+      if ($NonInteractive) {
+        Write-Output "__TRASPASO_BROWSER_FORCE_CLOSE__:$runningBrowserNames"
+        $forceAnswer = [Console]::In.ReadLine()
       } else {
-        $allowedPath = (
-          $sourceName -ieq $fileName -and
-          $browserAllowedFiles[$browserName] -contains $fileName -and
-          $relativeParts.Count -eq 2
+        $forceAnswer = Read-Host (
+          "Siguen abiertos ($runningBrowserNames). Escriba FORZAR para cerrar esos procesos " +
+          "y restaurar los perfiles, o Intro para omitir los perfiles"
         )
       }
-      if ($allowedPath -and $relativeParts.Count -gt 1) {
-        foreach ($part in $relativeParts[0..($relativeParts.Count - 2)]) {
+      if ($forceAnswer -match '^(?i:FORZAR|FORCE)$') {
+        $browserProcesses = @(Get-OpenBrowserProcesses)
+        if ($browserProcesses.Count -gt 0) {
+          $forcedBrowserNames = (
+            $browserProcesses | Select-Object -ExpandProperty ProcessName -Unique
+          ) -join ', '
+          foreach ($process in $browserProcesses) {
+            try {
+              Stop-Process -Id $process.Id -Force -ErrorAction Stop
+            } catch {
+              Add-RestoreWarning (
+                "No se pudo forzar el cierre de $($process.ProcessName) (PID $($process.Id)): $_"
+              )
+            }
+          }
+          $deadline = [DateTime]::UtcNow.AddSeconds(10)
+          do {
+            $browserProcesses = @(Get-OpenBrowserProcesses)
+            if ($browserProcesses.Count -eq 0 -or [DateTime]::UtcNow -ge $deadline) {
+              break
+            }
+            Start-Sleep -Seconds 1
+          } while ($true)
+          if ($browserProcesses.Count -gt 0) {
+            $runningBrowserNames = (
+              $browserProcesses | Select-Object -ExpandProperty ProcessName -Unique
+            ) -join ', '
+            Add-RestorePending (
+              "No se pudieron cerrar todos los navegadores ($runningBrowserNames); se omitió su " +
+              "restauración. El resto del paquete ya se ha procesado."
+            )
+            $restoreBrowserProfiles = $false
+          } else {
+            Add-RestoreWarning (
+              "Se forzó el cierre de procesos de navegador ($forcedBrowserNames) con confirmación."
+            )
+          }
+        }
+      } else {
+        Add-RestorePending (
+          "No se forzó el cierre de los navegadores ($runningBrowserNames); se omitió la " +
+          "restauración de sus perfiles. El resto del paquete ya se ha procesado."
+        )
+        $restoreBrowserProfiles = $false
+      }
+    }
+  }
+  if ($restoreBrowserProfiles) {
+    $script:CurrentCopyCategory = 'Perfiles de navegador'
+    foreach ($item in $browserMarkers) {
+      if (Test-RestoreCancellation) { break }
+      $markerSourceName = [IO.Path]::GetFileName([string]$item.origen)
+      $markerRelativePath = [string]$item.destino_relativo
+      $markerParts = @($markerRelativePath -split '[\\/]')
+      $markerTargetName = [IO.Path]::GetFileName($markerRelativePath)
+      $safeMarkerNames = $chromiumProfileFiles + $firefoxProfileFiles + @('profiles.ini')
+      $safeMarker = (
+        $safeMarkerNames -contains $markerSourceName -and
+        $safeMarkerNames -contains $markerTargetName -and
+        $markerSourceName -ieq $markerTargetName
+      )
+      if ($safeMarker -and $markerParts.Count -gt 1) {
+        foreach ($part in $markerParts[0..($markerParts.Count - 2)]) {
           if ($browserCacheDirectories -contains $part) {
-            $allowedPath = $false
+            $safeMarker = $false
             break
           }
         }
       }
-      if (-not $allowedPath) {
-        Add-RestoreWarning "Se omitió un archivo de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
+      if (-not $safeMarker) {
+        Add-RestoreWarning "Se omitió un marcador de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
         continue
       }
       $source = Join-Path $root $item.origen
-      if (Test-Path -LiteralPath $source -PathType Leaf) {
-        $target = Join-Path $targetRoot $item.destino_relativo
+      $base = if ($item.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
+      $target = Join-Path $base $item.destino_relativo
+      if (Test-Path -LiteralPath $source) {
         try {
           $targetKey = [System.IO.Path]::GetFullPath($target)
           if ($restoredBrowserTargets.Add($targetKey)) {
             Copy-RestoreFile $source $target -ReplaceExisting
           }
         } catch {
-          Add-RestoreFailure "No se pudo restaurar el archivo de navegador $source en $target : $_" $target
+          Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
         }
       } else {
-        Add-RestoreWarning "No se encontró el archivo de perfil del navegador en el paquete: $source"
+        Add-RestoreWarning "No se encontró el marcador del paquete: $source"
+      }
+    }
+    foreach ($browserEntry in $browserEntries) {
+      $browser = $browserEntry.Value
+      $browserName = [string]$browserEntry.Name
+      if (-not $browserAllowedFiles.ContainsKey($browserName)) {
+        Add-RestoreWarning "Se omitió el navegador no reconocido en el paquete: $browserName"
+        continue
+      }
+      $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
+      $targetRoot = Join-Path $base $browser.destino_raiz
+      foreach ($item in $browser.archivos) {
+        if (Test-RestoreCancellation) { break }
+        $relativePath = [string]$item.destino_relativo
+        $relativeParts = @($relativePath -split '[\\/]')
+        $fileName = [IO.Path]::GetFileName($relativePath)
+        $sourceName = [IO.Path]::GetFileName([string]$item.origen)
+        $allowedPath = $false
+        if ($browserName -eq 'Firefox') {
+          $allowedPath = (
+            $sourceName -ieq $fileName -and (
+              ($fileName -ieq 'profiles.ini' -and $relativeParts.Count -eq 1) -or
+              ($firefoxProfileFiles -contains $fileName -and $relativeParts.Count -ge 2)
+            )
+          )
+        } else {
+          $allowedPath = (
+            $sourceName -ieq $fileName -and
+            $browserAllowedFiles[$browserName] -contains $fileName -and
+            $relativeParts.Count -eq 2
+          )
+        }
+        if ($allowedPath -and $relativeParts.Count -gt 1) {
+          foreach ($part in $relativeParts[0..($relativeParts.Count - 2)]) {
+            if ($browserCacheDirectories -contains $part) {
+              $allowedPath = $false
+              break
+            }
+          }
+        }
+        if (-not $allowedPath) {
+          Add-RestoreWarning "Se omitió un archivo de navegador fuera de la lista permitida (credenciales o caché): $($item.origen)"
+          continue
+        }
+        $source = Join-Path $root $item.origen
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+          $target = Join-Path $targetRoot $item.destino_relativo
+          try {
+            $targetKey = [System.IO.Path]::GetFullPath($target)
+            if ($restoredBrowserTargets.Add($targetKey)) {
+              Copy-RestoreFile $source $target -ReplaceExisting
+            }
+          } catch {
+            Add-RestoreFailure "No se pudo restaurar el archivo de navegador $source en $target : $_" $target
+          }
+        } else {
+          Add-RestoreWarning "No se encontró el archivo de perfil del navegador en el paquete: $source"
+        }
       }
     }
   }
@@ -1347,6 +1370,9 @@ if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
   if (Test-RestoreCancellation) { $script:Cancelled = $true }
 }
 }
+if (-not (Test-RestoreCancellation)) {
+  & $restoreBrowserProfilesAction
+}
 foreach ($category in $script:CopyCounts.Keys) {
   $categoryCount = [int]$script:CopyCounts[$category]
   if ($categoryCount -gt 0) {
@@ -1535,9 +1561,7 @@ def create_support_scripts(
         if p.is_file()
     ] if profile_backup.exists() else []
     for rel in [
-        "Roaming\\Thunderbird", "Roaming\\Microsoft\\Signatures",
-        "Roaming\\Microsoft\\Firmas", "Local\\Thunderbird",
-        "Local\\Google", "Local\\Microsoft\\Outlook",
+        "Roaming\\Thunderbird", "Local\\Thunderbird", "Local\\Google",
     ]:
         source = destination / "04_AppData" / profile_name / Path(rel)
         if source.exists():
@@ -1548,6 +1572,20 @@ def create_support_scripts(
             if rel == "Local\\Google":
                 appdata_item["excluir_directorios"] = ["Chrome\\User Data"]
             appdata.append(appdata_item)
+    outlook_appdata = destination / "05_Outlook_Certificados" / "Datos_Outlook"
+    for rel in [
+        "Local\\Microsoft\\Outlook",
+        "Roaming\\Microsoft\\Signatures",
+        "Roaming\\Microsoft\\Firmas",
+    ]:
+        source = outlook_appdata / Path(rel)
+        if source.exists():
+            appdata.append({
+                "origen": str(
+                    Path("05_Outlook_Certificados") / "Datos_Outlook" / Path(rel)
+                ),
+                "destino_relativo": rel,
+            })
     for selected in extra_appdata_paths or []:
         relative = PureWindowsPath(str(selected))
         if (

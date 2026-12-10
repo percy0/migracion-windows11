@@ -315,7 +315,6 @@ class AppDataSelectionTests(unittest.TestCase):
             r"Roaming\Contoso": SimpleNamespace(value=False),
         }
         app.export_pfx = SimpleNamespace(value=False, visible=False)
-        app.open_password_manager = SimpleNamespace(value=False)
         app._unique_package_directory = Mock(return_value=Path("C:/package"))
         app._update_network_destination_note = Mock()
         app._log = Mock()
@@ -411,7 +410,6 @@ class NetworkPackageDetectionTests(unittest.TestCase):
             app._begin = Mock()
             app._show_error = Mock()
             app.tracer = _mock_step_tracer()
-            app.open_password_manager = SimpleNamespace(value=False)
             app.page = SimpleNamespace(run_thread=Mock(), update=Mock())
 
             app._on_network_share_select(
@@ -434,40 +432,6 @@ class NetworkPackageDetectionTests(unittest.TestCase):
 
 
 class DockingRestoreTests(unittest.TestCase):
-    def test_browser_process_check_ignores_background_processes(self):
-        tasklist = SimpleNamespace(
-            returncode=0,
-            stdout=(
-                '"chrome.exe","1234","Console","1","1,234 K","Running",'
-                '"ALICE","0:00:00","N/A"\r\n'
-                '"msedge.exe","5678","Console","1","2,345 K","Running",'
-                '"ALICE","0:00:00","Microsoft Edge"\r\n'
-                '"explorer.exe","9012","Console","1","4,567 K","Running",'
-                '"ALICE","0:00:00","File Explorer"\r\n'
-            ),
-            stderr="",
-        )
-        with (
-            patch("migration_app.ui.platform.system", return_value="Windows"),
-            patch("migration_app.ui.subprocess.run", return_value=tasklist) as run_process,
-        ):
-            names = MigrationApp._open_browser_process_names()
-
-        self.assertEqual(names, ("msedge",))
-        self.assertEqual(
-            run_process.call_args.args[0],
-            ["tasklist.exe", "/V", "/FO", "CSV", "/NH"],
-        )
-        tasklist.stdout = (
-            '"msedge.exe","5678","Console","1","2,345 K","Running",'
-            '"ALICE","0:00:00","N/A"\r\n'
-        )
-        with (
-            patch("migration_app.ui.platform.system", return_value="Windows"),
-            patch("migration_app.ui.subprocess.run", return_value=tasklist),
-        ):
-            self.assertEqual(MigrationApp._open_browser_process_names(), ())
-
     def test_docking_enables_action_and_restore_confirmation(self):
         app = MigrationApp.__new__(MigrationApp)
         app.method = "docking"
@@ -492,7 +456,6 @@ class DockingRestoreTests(unittest.TestCase):
         app.network_package_status = SimpleNamespace(visible=True, value="")
         app.network_source_text = SimpleNamespace(visible=True)
         app.backup_options = SimpleNamespace(visible=True)
-        app.browser_options_card = SimpleNamespace(visible=True)
         app.restore_card = SimpleNamespace(visible=False)
         app.restore_confirmation = SimpleNamespace(value=True)
         app.start_button = SimpleNamespace(disabled=True, content="", icon=None)
@@ -511,7 +474,6 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertTrue(app.restore_card.visible)
         self.assertTrue(app.restore_confirmation.value)
         self.assertFalse(app.backup_options.visible)
-        self.assertTrue(app.browser_options_card.visible)
         self.assertEqual(app.docking_destination_field.label, "Carpeta del paquete para restaurar")
 
         app.action_dropdown = SimpleNamespace(options=[])
@@ -530,8 +492,6 @@ class DockingRestoreTests(unittest.TestCase):
         self.assertIn("raíz", app.docking_destination_field.hint_text)
         self.assertTrue(app.docking_source_section.visible)
         self.assertFalse(app.docking_restore_section.visible)
-        self.assertFalse(app.browser_options_card.visible)
-
         for method in ("docking", "intermediate", "network"):
             app.method = method
             app.action = "restore"
@@ -540,7 +500,6 @@ class DockingRestoreTests(unittest.TestCase):
                 patch.object(MigrationApp, "_update_export_availability"),
             ):
                 app._update_method_controls()
-            self.assertTrue(app.browser_options_card.visible, method)
 
     def test_intermediate_discovery_handles_long_paths_and_winerror_three(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -590,7 +549,6 @@ class DockingRestoreTests(unittest.TestCase):
             app._restore_worker = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
-            app.open_password_manager = SimpleNamespace(value=True)
             app.page = SimpleNamespace(run_thread=Mock())
 
             with patch(
@@ -609,11 +567,11 @@ class DockingRestoreTests(unittest.TestCase):
             self.assertEqual(args[1], package)
             self.assertEqual(args[2], target_profile)
             self.assertEqual(args[3], app._active_transaction["id"])
-            self.assertTrue(args[4])
+            self.assertEqual(len(args), 4)
             inspect_materials.assert_not_called()
             app._show_error.assert_not_called()
 
-    def test_restore_does_not_start_while_browser_profiles_are_open(self):
+    def test_restore_starts_while_browser_profiles_are_open(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary) / "package"
             scripts = package / "06_Scripts_Windows11"
@@ -631,21 +589,13 @@ class DockingRestoreTests(unittest.TestCase):
             app._begin = Mock()
             app._show_error = Mock()
             app.tracer = Mock()
-            app.open_password_manager = SimpleNamespace(value=False)
             app.page = SimpleNamespace(run_thread=Mock())
 
-            with patch.object(
-                MigrationApp,
-                "_open_browser_process_names",
-                return_value=("chrome",),
-            ):
-                app._start_restore()
+            app._start_restore()
 
-        app._show_error.assert_called_once()
-        self.assertIn("Chrome", app._show_error.call_args.args[0])
-        self.assertIn("No se ha iniciado", app._show_error.call_args.args[0])
-        app._begin.assert_not_called()
-        app.page.run_thread.assert_not_called()
+        app._show_error.assert_not_called()
+        app._begin.assert_called_once()
+        app.page.run_thread.assert_called_once()
 
     def test_docking_restore_detects_a_unique_local_package(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -719,6 +669,28 @@ class DockingRestoreTests(unittest.TestCase):
 
 
 class RetrySummaryTests(unittest.TestCase):
+    def test_browser_force_close_dialog_requires_an_explicit_choice(self):
+        for action_index, expected in ((0, False), (1, True)):
+            app = MigrationApp.__new__(MigrationApp)
+            app.page = SimpleNamespace(show_dialog=Mock(), pop_dialog=Mock())
+            response_ready = threading.Event()
+            response = {"force_close": False}
+
+            asyncio.run(app._show_browser_force_close_dialog(
+                "chrome, msedge",
+                response,
+                response_ready,
+            ))
+
+            dialog = app.page.show_dialog.call_args.args[0]
+            self.assertIn("datos no guardados", dialog.content.value)
+            self.assertIn("Google Chrome, Microsoft Edge", dialog.content.value)
+            dialog.actions[action_index].on_click(None)
+
+            self.assertTrue(response_ready.is_set())
+            self.assertEqual(response["force_close"], expected)
+            app.page.pop_dialog.assert_called_once()
+
     def test_retry_activates_only_failed_blocks_and_carries_previous_summary(self):
         app = MigrationApp.__new__(MigrationApp)
         app.page = SimpleNamespace(pop_dialog=Mock())
@@ -859,32 +831,46 @@ class RetrySummaryTests(unittest.TestCase):
                 "avisos": [],
             }
 
+            class CapturedInput(io.StringIO):
+                def close(self):
+                    self.captured = self.getvalue()
+                    super().close()
+
             class FinishedProcess:
+                def __init__(self):
+                    self.stdout = io.StringIO(
+                        "__TRASPASO_BROWSER_FORCE_CLOSE__:chrome, msedge\n"
+                    )
+                    self.stdin = CapturedInput()
+
                 def poll(self):
                     return 0
 
                 def wait(self):
                     return 0
 
+            process = FinishedProcess()
             with (
-                patch("migration_app.ui.subprocess.Popen", return_value=FinishedProcess()),
+                patch("migration_app.ui.subprocess.Popen", return_value=process) as popen,
                 patch("migration_app.ui.current_profile", return_value=target),
                 patch(
                     "migration_app.ui.inspect_transfer_materials",
                     return_value=app._restore_transfer_materials,
                 ),
-                patch(
-                    "migration_app.ui.open_browser_password_manager",
+                patch.object(
+                    app,
+                    "_confirm_browser_process_termination",
                     return_value=True,
-                ) as open_password_manager,
+                ) as confirm_browser_close,
             ):
                 app._restore_worker(
                     root / "package", target, transaction_id=transaction_id,
-                    open_password_manager=True,
                 )
 
+        confirm_browser_close.assert_called_once_with("chrome, msedge")
+        self.assertEqual(process.stdin.captured, "FORZAR\n")
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
         summary = app._finish.call_args.args[0]
-        open_password_manager.assert_called_once_with(app._log)
         self.assertEqual(summary["aplicado"], ["PFX importado en CurrentUser\\My."])
         self.assertEqual(summary["pendiente"], ["Importar passwords.csv en Chrome."])
         self.assertTrue(any(
@@ -1066,7 +1052,7 @@ class RetrySummaryTests(unittest.TestCase):
         self.assertEqual(process_kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
         self.assertIs(process_kwargs["stdout"], subprocess.PIPE)
         self.assertIs(process_kwargs["stderr"], subprocess.STDOUT)
-        self.assertIs(process_kwargs["stdin"], subprocess.DEVNULL)
+        self.assertIs(process_kwargs["stdin"], subprocess.PIPE)
         self.assertIn("-NonInteractive", process_args)
         self.assertIn("CopyAll", process_args)
         self.assertTrue(any(
