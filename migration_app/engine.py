@@ -35,6 +35,7 @@ from .support_scripts import (
     PROGRAM_INVENTORY_NAME,
     create_support_scripts,
 )
+from .transactions import remove_empty_directory
 
 
 ROOT_EXCLUDES = {
@@ -852,6 +853,7 @@ class StepTracer:
                     raise ValueError("La ruta de diagnósticos no es una carpeta.")
                 shutil.rmtree(root)
             self._persistence_disabled = True
+            remove_empty_directory(expected_parent)
             return removed
 
     def finalize(self):

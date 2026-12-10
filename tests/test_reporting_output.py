@@ -65,6 +65,7 @@ class PowerShellEncodingTests(unittest.TestCase):
                 / "Microsoft" / "Signatures"
             )
             signatures.mkdir(parents=True)
+            (signatures / "firma.htm").write_text("firma", encoding="utf-8")
             outlook = (
                 destination / "05_Outlook_Certificados" / "Datos_Outlook" / "Local"
                 / "Microsoft" / "Outlook"
@@ -110,6 +111,10 @@ class PowerShellEncodingTests(unittest.TestCase):
         )
         self.assertIn(r"05_Outlook_Certificados\Datos_Outlook", outlook_mapping["origen"])
         self.assertIn("AppData\\LocalLow", RESTORE_PS)
+        self.assertIn(
+            "Join-Path $env:APPDATA $item.destino_relativo.Substring(8)",
+            RESTORE_PS,
+        )
 
     def test_offline_share_path_ignores_non_iterable_and_non_string_values(self):
         self.assertIsNone(_offline_share_path(None))
@@ -801,7 +806,16 @@ class OutlookCompatibilityPolicyTests(unittest.TestCase):
         )
         self.assertIn("Office 2007 (12.0)", restore_script)
         self.assertIn("configure un perfil nuevo", restore_script)
-        self.assertIn("Documents\\Outlook Files", restore_script)
+        self.assertIn(
+            "$localizedOutlookFilesTarget = Join-Path $documentsTarget "
+            "'Archivos de Outlook'",
+            restore_script,
+        )
+        self.assertIn(
+            "$englishOutlookFilesTarget = Join-Path $documentsTarget "
+            "'Outlook Files'",
+            restore_script,
+        )
         self.assertLess(
             restore_script.index("foreach ($item in $config.archivos_outlook)"),
             restore_script.index("$office2007RegistryFiles"),

@@ -1,5 +1,6 @@
 """Undo support for file restores."""
 
+import errno
 import hashlib
 import json
 import os
@@ -12,6 +13,24 @@ from pathlib import Path
 
 
 TRANSACTION_ROOT = Path("AppData") / "Local" / "MigracionWindows11" / "Transacciones"
+
+
+def remove_empty_directory(directory):
+    directory = Path(directory)
+    try:
+        directory.rmdir()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if (
+            exc.errno in {errno.EEXIST, errno.ENOTEMPTY}
+            or getattr(exc, "winerror", None) == 145
+        ):
+            return False
+        raise OSError(
+            "No se pudo retirar la carpeta vacía {}: {}".format(directory, exc)
+        ) from exc
+    return True
 
 
 def count_journal_entries(journal_path, entry_type):
@@ -75,11 +94,15 @@ def delete_all_transactions(profile):
         raise ValueError("La carpeta de transacciones apunta fuera del perfil seleccionado.")
 
     current = root
+    root_exists = True
     while current != profile:
         try:
             info = os.lstat(current)
         except FileNotFoundError:
-            return False
+            if current == root:
+                root_exists = False
+            current = current.parent
+            continue
         except OSError as exc:
             raise OSError("No se pudo comprobar {}: {}".format(current, exc)) from exc
         attributes = getattr(info, "st_file_attributes", 0)
@@ -90,9 +113,13 @@ def delete_all_transactions(profile):
             )
         current = current.parent
 
+    if not root_exists:
+        remove_empty_directory(root.parent)
+        return False
     if not stat.S_ISDIR(os.lstat(root).st_mode):
         raise ValueError("La ruta de transacciones no es una carpeta: " + str(root))
     shutil.rmtree(root)
+    remove_empty_directory(root.parent)
     return True
 
 

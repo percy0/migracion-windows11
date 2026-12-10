@@ -77,10 +77,29 @@ class StepTracerTests(unittest.TestCase):
             tracer.finalize()
 
             self.assertFalse(root.exists())
+            self.assertFalse(root.parent.exists())
             self.assertEqual(
                 tracer.output_paths(),
                 {"traza_diagnostico": "", "diagnostico_fallos": ""},
             )
+
+    def test_deleting_diagnostics_keeps_migration_root_with_other_data(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "MigracionWindows11" / "Diagnosticos"
+            transactions = root.parent / "Transacciones"
+            transactions.mkdir(parents=True)
+            keep = transactions / "keep.json"
+            keep.write_text("keep", encoding="utf-8")
+            tracer = StepTracer(trace_enabled=False)
+            tracer.diagnostics_root = root
+            tracer.trace_path = root / "session" / "traza_diagnostico.jsonl"
+            tracer.diagnostic_path = root / "session" / "DIAGNOSTICO_FALLOS.txt"
+            tracer._emergency_trace_path = tracer.trace_path
+
+            self.assertFalse(tracer.delete_diagnostics())
+
+            self.assertTrue(root.parent.is_dir())
+            self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
 
     def test_diagnoses_common_windows_failures_and_paths(self):
         cases = (
