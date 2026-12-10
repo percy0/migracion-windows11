@@ -204,7 +204,7 @@ ajustes ligados al usuario y al equipo. La aplicación separa los elementos de
 Outlook en `05_Outlook_Certificados`: los ajustes de
 `AppData\Local\Microsoft\Outlook` y las firmas de
 `AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
-`Datos_Outlook`, mientras que los PST/OST se guardan bajo `Archivos_PST_OST`.
+`Datos_Outlook`, mientras que los PST se guardan bajo `Archivos_PST`.
 No se crea una copia vacía de Outlook en `04_AppData`. En el PC nuevo hay que
 volver a iniciar sesión; las contraseñas no se transfieren.
 
@@ -233,9 +233,10 @@ configura la cuenta en el destino y deja que Outlook lo reconstruya.
    Importar o exportar > Importar de otro programa o archivo > Archivo de
    datos de Outlook (.pst)**. Elige cómo tratar los duplicados.
 4. Si el PST está en el paquete generado por la aplicación, búscalo bajo
-   `05_Outlook_Certificados\Archivos_PST_OST`. Si Outlook pide localizarlo,
-   selecciónalo en `Documentos\Archivos de Outlook` (o en
-   `Documents\Outlook Files` si esa carpeta inglesa ya existía) desde
+   `05_Outlook_Certificados\Archivos_PST`. La restauración consolida los PST
+   en una carpeta plana dentro de Documentos, reutilizando `Outlook Files` o
+   `Archivos de Outlook` si ya existe; si Outlook pide localizarlo,
+   selecciónalo desde
    **Configuración de la cuenta > Archivos de datos**.
 
 Si el perfil restaurado no abre, crea uno nuevo desde **Panel de control >
@@ -257,10 +258,12 @@ opciones de PST; usa Outlook clásico o consulta al administrador.
   alertas > Opciones > Exportar reglas**. En el destino usa **Importar reglas**
   desde ese mismo menú y revisa que las reglas apuntan al buzón correcto.
 
-Los ajustes de Outlook clásico, las firmas y los PST/OST quedan agrupados en
+Los ajustes de Outlook clásico, las firmas y los PST quedan agrupados en
 `05_Outlook_Certificados`. Si Outlook no reconoce los ajustes restaurados,
 configura una cuenta/perfil nuevo y vuelve a iniciar sesión; no hagas una
 segunda copia manual en otras carpetas del paquete.
+Los archivos `.ost` no se incluyen ni se restauran: Outlook los reconstruye
+como caché al configurar y sincronizar la cuenta en el destino.
 
 ## 7. Configuración de red del PC
 

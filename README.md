@@ -152,8 +152,10 @@ Para importar contraseñas CSV: Chrome, `chrome://password-manager/settings`;
 Edge, `edge://wallet/passwords`; Brave, `brave://password-manager/settings`;
 Firefox, `about:logins`. En el gestor correspondiente elige **Importar desde
 archivo/CSV** (el nombre y disponibilidad pueden variar por versión).
-Los archivos de cada navegador se guardan y restauran desde una sola ruta:
-`04_AppData\<usuario>\Navegadores`. Durante la restauración, el progreso y cada
+Los archivos permitidos de todos los perfiles detectados de Chrome, Edge,
+Brave y Firefox se guardan en `04_AppData\<usuario>\Navegadores`, manteniendo
+el nombre de cada perfil (`Default`, `Profile 1`, perfiles Firefox, etc.).
+Durante la restauración, el progreso y cada
 archivo que se copia aparecen en **Actividad y resultado**; no se abre una
 ventana de consola. Los archivos duplicados normales se guardan con un nombre
 alternativo. Los archivos permitidos del perfil del navegador reemplazan la
@@ -178,8 +180,11 @@ archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
 Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
-manualmente. Los `.pst` se restauran en `Documents\Archivos de Outlook`;
-si ya existe `Documents\Outlook Files`, se conserva esa carpeta inglesa.
+manualmente. Los `.pst` se buscan en el perfil y el paquete, se deduplican por
+contenido y se consolidan sin subcarpetas en la carpeta de Outlook dentro de
+Documentos. Se reutiliza `Outlook Files` o `Archivos de Outlook` si ya existe;
+si no, se crea una sola `Archivos de Outlook`. Los `.ost` no se copian porque
+son cachés de correo.
 Las firmas clásicas de Outlook se restauran en `%APPDATA%\Microsoft\Signatures`
 (o `Firmas`).
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta

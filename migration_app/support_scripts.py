@@ -1,11 +1,23 @@
 """Scripts parametrizados para restaurar el paquete en Windows 11."""
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import stat
 from pathlib import Path, PureWindowsPath
+
+
+def _is_default_offline_users_share(name, path):
+    return (
+        str(name or "").casefold() == "users"
+        and re.fullmatch(
+            r"[a-z]:\\(?:users|usuarios)\\?",
+            str(path or "").strip(),
+            re.IGNORECASE,
+        ) is not None
+    )
 
 
 CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
@@ -339,6 +351,53 @@ def _is_supported_browser_package_file(browser, relative_path):
     )
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _collect_pst_package_items(destination, outlook_data_dir):
+    legacy_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
+    search_roots = [outlook_data_dir]
+    if legacy_dir != outlook_data_dir and legacy_dir.is_dir():
+        search_roots.append(legacy_dir)
+    entries = []
+    used_hashes = set()
+    used_names = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for item in sorted(root.rglob("*"), key=lambda path: str(path).casefold()):
+            if (
+                not item.is_file()
+                or item.is_symlink()
+                or item.suffix.casefold() != ".pst"
+            ):
+                continue
+            digest = _file_sha256(item)
+            if digest in used_hashes:
+                continue
+            used_hashes.add(digest)
+            target_name = item.name
+            if target_name.casefold() in used_names:
+                target_name = "{}_{}{}".format(
+                    item.stem, digest[:8], item.suffix,
+                )
+                if target_name.casefold() in used_names:
+                    target_name = "{}_{}{}".format(
+                        item.stem, digest, item.suffix,
+                    )
+            used_names.add(target_name.casefold())
+            entries.append({
+                "origen": str(item.relative_to(destination)),
+                "destino_relativo": target_name,
+            })
+    return entries
+
+
 RESTORE_PS = r'''param(
   [string]$TargetProfile = $env:USERPROFILE,
   [string]$TransactionId = '',
@@ -512,7 +571,12 @@ function Copy-RestoreFile(
   [switch]$ReplaceExisting
 ) {
   if (Test-RestoreCancellation) { return }
+  $sourcePath = [IO.Path]::GetFullPath($Source)
   $Target = [IO.Path]::GetFullPath($Target)
+  if ($sourcePath -ieq $Target) {
+    Write-Host "Omitido (origen y destino son la misma ruta): $Target"
+    return
+  }
   if (Test-Path -LiteralPath $Target -PathType Container) {
     throw "El destino ya es una carpeta: $Target"
   }
@@ -532,6 +596,13 @@ function Copy-RestoreFile(
     $existingTarget = Get-Item -LiteralPath $Target -Force -ErrorAction Stop
     if (($existingTarget.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "Se rechazó un archivo de destino que es un punto de reanálisis: $Target"
+    }
+    $targetHash = (
+      Get-FileHash -LiteralPath $Target -Algorithm SHA256 -ErrorAction Stop
+    ).Hash.ToLowerInvariant()
+    if ($sourceHash -eq $targetHash) {
+      Write-Host "Omitido (el archivo ya es idéntico): $Target"
+      return
     }
     $choice = if ($ReplaceExisting) {
       'R'
@@ -642,6 +713,46 @@ $targetIsCurrent = $TargetProfile -ieq $activeProfile
 $env:USERPROFILE = $TargetProfile
 $env:APPDATA = Join-Path $TargetProfile 'AppData\Roaming'
 $env:LOCALAPPDATA = Join-Path $TargetProfile 'AppData\Local'
+$script:KnownFolderAliases = @{
+  Desktop = @('Desktop', 'Escritorio')
+  Documents = @('Documents', 'Documentos')
+  Downloads = @('Downloads', 'Descargas')
+  Pictures = @('Pictures', 'Imágenes', 'Imagenes', 'Images')
+  Music = @('Music', 'Música', 'Musica')
+  Videos = @('Videos', 'Vídeos')
+  Favorites = @('Favorites', 'Favoritos')
+}
+function Get-ProfileKnownFolder([string]$Name) {
+  if (-not $script:KnownFolderAliases.ContainsKey($Name)) {
+    throw "Carpeta conocida no admitida: $Name"
+  }
+  foreach ($alias in $script:KnownFolderAliases[$Name]) {
+    $candidate = Join-Path $TargetProfile $alias
+    if (Test-Path -LiteralPath $candidate -PathType Container) {
+      return [IO.Path]::GetFullPath($candidate).TrimEnd('\')
+    }
+  }
+  return [IO.Path]::GetFullPath(
+    (Join-Path $TargetProfile $script:KnownFolderAliases[$Name][0])
+  ).TrimEnd('\')
+}
+function Resolve-ProfileDestination([string]$Path) {
+  $fullPath = [IO.Path]::GetFullPath($Path)
+  foreach ($folderName in $script:KnownFolderAliases.Keys) {
+    foreach ($alias in $script:KnownFolderAliases[$folderName]) {
+      $prefix = Join-Path $TargetProfile $alias
+      if ($fullPath -ieq $prefix -or $fullPath.StartsWith(
+        $prefix.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase
+      )) {
+        $knownFolder = Get-ProfileKnownFolder $folderName
+        $suffix = $fullPath.Substring($prefix.TrimEnd('\').Length).TrimStart('\')
+        if ($suffix) { return Join-Path $knownFolder $suffix }
+        return $knownFolder
+      }
+    }
+  }
+  return $fullPath
+}
 $root = if ($PackageRoot) {
   [IO.Path]::GetFullPath($PackageRoot)
 } else {
@@ -738,6 +849,191 @@ if ($script:PackageScanSkippedLong -gt 0) {
     "Se omitieron $script:PackageScanSkippedLong ruta(s) de mas de 240 caracteres durante el analisis."
   )
 }
+function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
+  $pending = [System.Collections.Generic.Stack[string]]::new()
+  $results = [System.Collections.Generic.List[object]]::new()
+  $packagePath = [IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
+  $excludedDirectories = @(
+    'Windows', 'Program Files', 'Program Files (x86)', 'Archivos de programa',
+    'Archivos de programa (x86)', 'Cache', 'Cache2', 'Caches', 'OfflineCache',
+    'StartupCache', 'Code Cache', 'GPUCache', 'ShaderCache', 'Shader-Cache',
+    'DawnCache', 'CacheStorage', 'Crashes', 'Thumbnails', 'Crashpad', 'Temp',
+    'Tmp', 'Transactions', 'Transacciones', 'MigracionWindows11'
+  )
+  $pending.Push($ProfilePath)
+  while ($pending.Count -gt 0) {
+    $current = $pending.Pop()
+    try {
+      $entries = @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)
+    } catch {
+      $errorCode = $_.Exception.HResult -band 0xFFFF
+      if ($errorCode -notin @(2, 3)) {
+        Add-RestoreWarning "No se pudo buscar PST en $current : $_"
+      }
+      continue
+    }
+    foreach ($entry in $entries) {
+      if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        continue
+      }
+      if ($entry.FullName -ieq $packagePath -or $entry.FullName.StartsWith(
+        $packagePath + '\', [StringComparison]::OrdinalIgnoreCase
+      )) {
+        continue
+      }
+      if ($entry.PSIsContainer) {
+        if ($entry.Name -like 'Migracion_*' -or
+            $excludedDirectories -contains $entry.Name) {
+          continue
+        }
+        $relative = $entry.FullName.Substring(
+          $ProfilePath.TrimEnd('\').Length
+        ).TrimStart('\')
+        $parts = @($relative -split '\\')
+        if ($parts.Count -gt 0 -and $parts[0] -ieq 'AppData') {
+          $allowed = (
+            $parts.Count -eq 1 -or
+            ($parts.Count -eq 2 -and $parts[1] -ieq 'Local') -or
+            ($parts.Count -eq 3 -and $parts[1] -ieq 'Local' -and
+              $parts[2] -ieq 'Microsoft') -or
+            ($parts.Count -ge 4 -and $parts[1] -ieq 'Local' -and
+              $parts[2] -ieq 'Microsoft' -and $parts[3] -ieq 'Outlook')
+          )
+          if (-not $allowed) { continue }
+        }
+        if ($entry.FullName.Length -gt 240) {
+          Add-RestoreWarning "Se omitió una ruta de PST de más de 240 caracteres: $($entry.FullName)"
+          continue
+        }
+        $pending.Push($entry.FullName)
+      } elseif ($entry.Extension -ieq '.pst') {
+        if ($entry.FullName.Length -gt 240) {
+          Add-RestoreWarning "Se omitió un PST de más de 240 caracteres: $($entry.FullName)"
+          continue
+        }
+        $results.Add($entry)
+      }
+    }
+  }
+  return $results.ToArray()
+}
+function Get-PackagePstFiles([string]$PackageRoot, $PackageFiles) {
+  $excludedDirectories = @(
+    'Windows', 'Program Files', 'Program Files (x86)', 'Archivos de programa',
+    'Archivos de programa (x86)', 'Cache', 'Cache2', 'Caches', 'OfflineCache',
+    'StartupCache', 'Code Cache', 'GPUCache', 'ShaderCache', 'Shader-Cache',
+    'DawnCache', 'CacheStorage', 'Crashes', 'Thumbnails', 'Crashpad', 'Temp',
+    'Tmp', 'Transactions', 'Transacciones', 'MigracionWindows11'
+  )
+  $results = [System.Collections.Generic.List[object]]::new()
+  foreach ($file in $PackageFiles) {
+    if ($file.Extension -ine '.pst') { continue }
+    $relative = $file.FullName.Substring(
+      $PackageRoot.TrimEnd('\').Length
+    ).TrimStart('\')
+    $parts = @($relative -split '[\\/]')
+    $excluded = $false
+    for ($index = 0; $index -lt $parts.Count; $index++) {
+      if ($parts[$index] -like 'Migracion_*' -or
+          $excludedDirectories -contains $parts[$index]) {
+        $excluded = $true
+        break
+      }
+      if ($parts[$index] -ieq 'AppData') {
+        $isOutlookPath = $false
+        for ($outlookIndex = $index + 1; $outlookIndex -le $parts.Count - 3; $outlookIndex++) {
+          if ($parts[$outlookIndex] -ieq 'Local' -and
+              $parts[$outlookIndex + 1] -ieq 'Microsoft' -and
+              $parts[$outlookIndex + 2] -ieq 'Outlook') {
+            $isOutlookPath = $true
+            break
+          }
+        }
+        if (-not $isOutlookPath) {
+          $excluded = $true
+          break
+        }
+      }
+    }
+    if (-not $excluded) { $results.Add($file) }
+  }
+  return $results.ToArray()
+}
+function Get-PstHash([string]$Path) {
+  if (-not $script:PstHashCache.ContainsKey($Path)) {
+    $script:PstHashCache[$Path] = (
+      Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop
+    ).Hash.ToLowerInvariant()
+  }
+  return $script:PstHashCache[$Path]
+}
+function Test-PstAlreadyOnTarget($SourceInfo, [string]$SourceHash, $TargetFiles) {
+  $sourcePath = [IO.Path]::GetFullPath($SourceInfo.FullName)
+  foreach ($targetFile in $TargetFiles) {
+    $targetPath = [IO.Path]::GetFullPath($targetFile.FullName)
+    if ($sourcePath -ieq $targetPath) { return $true }
+    if ($SourceInfo.Length -ne $targetFile.Length) { continue }
+    if ((Get-PstHash $targetPath) -eq $SourceHash) { return $true }
+  }
+  return $false
+}
+function Get-UniquePstTarget([string]$Directory, $SourceInfo, [string]$Hash) {
+  $candidate = Join-Path $Directory $SourceInfo.Name
+  if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    return $candidate
+  }
+  $candidate = Join-Path $Directory (
+    $SourceInfo.BaseName + '_' + $Hash.Substring(0, 8) + $SourceInfo.Extension
+  )
+  $index = 2
+  while (Test-Path -LiteralPath $candidate) {
+    $candidate = Join-Path $Directory (
+      $SourceInfo.BaseName + '_' + $Hash.Substring(0, 8) + '_' + $index +
+      $SourceInfo.Extension
+    )
+    $index++
+  }
+  return $candidate
+}
+function Restore-PstFiles($PackageFiles) {
+  $script:PstHashCache = @{}
+  $targetFiles = @(Get-TargetPstFiles $TargetProfile $root)
+  $documentsPath = Get-ProfileKnownFolder 'Documents'
+  $outlookFolderCandidates = @(
+    (Join-Path $documentsPath 'Outlook Files'),
+    (Join-Path $documentsPath 'Archivos de Outlook')
+  )
+  $outlookTarget = $outlookFolderCandidates |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+    Select-Object -First 1
+  if (-not $outlookTarget) {
+    $outlookTarget = Join-Path $documentsPath 'Archivos de Outlook'
+  }
+  $script:CurrentCopyCategory = 'Archivos PST de Outlook'
+  $restored = 0
+  foreach ($pst in $PackageFiles) {
+    if (Test-RestoreCancellation) { break }
+    try {
+      $hash = Get-PstHash $pst.FullName
+      if (Test-PstAlreadyOnTarget $pst $hash $targetFiles) {
+        Write-Host "PST omitido (ya existe en el perfil de destino): $($pst.Name)"
+        continue
+      }
+      $target = Get-UniquePstTarget $outlookTarget $pst $hash
+      Copy-RestoreFile $pst.FullName $target -ReplaceExisting
+      if (Test-Path -LiteralPath $target -PathType Leaf) {
+        $targetFiles += Get-Item -LiteralPath $target -Force
+        $restored++
+      }
+    } catch {
+      Add-RestoreFailure "No se pudo consolidar el PST $($pst.FullName): $_" $outlookTarget
+    }
+  }
+  if ($restored -gt 0) {
+    Add-RestoreApplied "$restored archivo(s) PST consolidados en $outlookTarget."
+  }
+  Write-Host "Los archivos OST no se copian a Documentos porque son cachés de correo."
+}
 foreach ($file in $transferFiles) {
   $kind = $null
   if ($file.Extension -ieq '.html' -and $file.Name -match '(?i)(bookmark|marcador|favorit)') {
@@ -820,7 +1116,9 @@ foreach ($item in $config.carpetas_usuario) {
   if (Test-RestoreCancellation) { break }
   $source = Join-Path $root $item.origen
   if (Test-Path -LiteralPath $source) {
-    $target = [Environment]::ExpandEnvironmentVariables($item.destino)
+    $target = Resolve-ProfileDestination (
+      [Environment]::ExpandEnvironmentVariables($item.destino)
+    )
     try {
       Copy-RestoreDirectory $source $target
     } catch {
@@ -1076,36 +1374,9 @@ $restoreBrowserProfilesAction = {
     }
   }
 }
-$documentsTarget = Join-Path $TargetProfile 'Documents'
-if (-not (Test-Path -LiteralPath $documentsTarget) -and
-    (Test-Path -LiteralPath (Join-Path $TargetProfile 'Documentos'))) {
-  $documentsTarget = Join-Path $TargetProfile 'Documentos'
-}
-$localizedOutlookFilesTarget = Join-Path $documentsTarget 'Archivos de Outlook'
-$englishOutlookFilesTarget = Join-Path $documentsTarget 'Outlook Files'
-if (Test-Path -LiteralPath $localizedOutlookFilesTarget -PathType Container) {
-  $outlookFilesTarget = $localizedOutlookFilesTarget
-} elseif (Test-Path -LiteralPath $englishOutlookFilesTarget -PathType Container) {
-  $outlookFilesTarget = $englishOutlookFilesTarget
-} else {
-  $outlookFilesTarget = $localizedOutlookFilesTarget
-}
-$script:CurrentCopyCategory = 'PST/OST de Outlook'
-foreach ($item in $config.archivos_outlook) {
-  if (Test-RestoreCancellation) { break }
-  $source = Join-Path $root $item.origen
-  if (Test-Path -LiteralPath $source) {
-    $target = Join-Path $outlookFilesTarget $item.destino_relativo
-    try {
-      Copy-RestoreFile $source $target
-    } catch {
-      Add-RestoreFailure "No se pudo restaurar el archivo de Outlook $source en $target : $_" $target
-    }
-  } elseif ([IO.Path]::GetExtension($item.origen) -match '^\.(pst|ost)$') {
-    Add-RestoreWarning "No se encontró el archivo Outlook del paquete: $source"
-  }
-}
-Write-Host "Si Outlook solicita reubicar un archivo .pst almacenado en formato binario, reasígnelo en Archivos de datos; no es necesario rehacer el perfil."
+$packagePstFiles = @(Get-PackagePstFiles $root $transferFiles)
+Restore-PstFiles $packagePstFiles
+Write-Host "Los PST quedan consolidados en una única carpeta de Outlook dentro de Documentos; si Outlook solicita reubicar un archivo, reasígnelo en Archivos de datos."
 $script:CurrentCopyCategory = 'Correo y AppData'
 foreach ($item in $config.datos_appdata) {
   if (Test-RestoreCancellation) { break }
@@ -1325,14 +1596,6 @@ if ($registryHiveToUnload) {
   & reg.exe unload $registryHiveToUnload | Out-Null
   if ($LASTEXITCODE -ne 0) {
     Add-RestoreWarning "No se pudo descargar la clave $registryHiveToUnload (código $LASTEXITCODE). Si sigue montada, ejecute manualmente: reg.exe unload $registryHiveToUnload"
-  }
-}
-foreach ($item in $config.archivos_outlook) {
-  if ([IO.Path]::GetExtension($item.destino_relativo) -ieq '.pst') {
-    $expectedPst = Join-Path $outlookFilesTarget $item.destino_relativo
-    if (-not (Test-Path -LiteralPath $expectedPst -PathType Leaf)) {
-      Add-RestorePending "No se encontró el PST esperado: $expectedPst. Reasígnelo en Outlook > Archivos de datos."
-    }
   }
 }
 $pfxPaths = @(
@@ -1634,26 +1897,8 @@ def create_support_scripts(
     })
     cert_dir = destination / "05_Outlook_Certificados" / "Certificados_PFX"
     certs = [str(p.relative_to(destination)) for p in cert_dir.glob("*.pfx")] if cert_dir.exists() else []
-    outlook_data_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
-    outlook_data = []
-    if outlook_data_dir.exists():
-        outlook_prefixes = {
-            ("documents", "outlook files"),
-            ("documents", "archivos de outlook"),
-            ("documentos", "outlook files"),
-            ("documentos", "archivos de outlook"),
-        }
-        for item in outlook_data_dir.rglob("*"):
-            if not item.is_file() or item.suffix.lower() not in {".pst", ".ost"}:
-                continue
-            relative = item.relative_to(outlook_data_dir)
-            parts = relative.parts
-            if len(parts) > 2 and tuple(part.casefold() for part in parts[:2]) in outlook_prefixes:
-                relative = Path(*parts[2:])
-            outlook_data.append({
-                "origen": str(item.relative_to(destination)),
-                "destino_relativo": str(relative),
-            })
+    outlook_data_dir = destination / "05_Outlook_Certificados" / "Archivos_PST"
+    outlook_data = _collect_pst_package_items(destination, outlook_data_dir)
     browser_specs = {
         "Chrome": ("Local", "Google\\Chrome\\User Data"),
         "Edge": ("Local", "Microsoft\\Edge\\User Data"),
@@ -1722,7 +1967,17 @@ def create_support_scripts(
 
     network = {
         "unidades": report.get("red", {}).get("unidades_mapeadas", []),
-        "recursos_compartidos": report.get("recursos_compartidos", []),
+        "recursos_compartidos": [
+            share for share in report.get("recursos_compartidos", [])
+            if not (
+                report.get("equipo", {}).get("modo_origen")
+                == "Disco conectado (offline)"
+                and isinstance(share, dict)
+                and _is_default_offline_users_share(
+                    share.get("nombre"), share.get("ruta"),
+                )
+            )
+        ],
         "credenciales_windows": report.get("credenciales_windows", {}),
     }
     (scripts_dir / "red_config.json").write_text(

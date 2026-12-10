@@ -19,6 +19,7 @@ from .support_scripts import (
     PROGRAMS_DIRECTORY_NAME,
     PROGRAM_INVENTORY_NAME,
     WINGET_INSTALLER_NAME,
+    _is_default_offline_users_share,
 )
 
 
@@ -593,6 +594,8 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                                         .format(name)
                                     )
                                     path = ""
+                                if _is_default_offline_users_share(name, path):
+                                    continue
                                 output["recursos_compartidos"].append({
                                     "nombre": name, "ruta": path,
                                     "descripcion": "Configuración del hive offline",

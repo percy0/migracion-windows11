@@ -578,7 +578,7 @@ class MigrationApp:
             visible=True,
         )
         self.start_button = ft.FilledButton(
-            content="Crear informe y copiar",
+            content="Crear paquete",
             icon=ft.Icons.PLAY_ARROW,
             on_click=self._on_start,
         )
@@ -670,12 +670,6 @@ class MigrationApp:
                         ],
                         spacing=2,
                         expand=True,
-                    ),
-                    ft.Container(
-                        content=ft.Text("INFORME → COPIA", size=11, weight=ft.FontWeight.BOLD),
-                        bgcolor=ft.Colors.INDIGO_50,
-                        border_radius=20,
-                        padding=12,
                     ),
                 ],
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -844,7 +838,7 @@ class MigrationApp:
         self.start_button.disabled = self.method is None or self.running
         self.start_button.content = (
             "Restaurar paquete" if restoring
-            else "Crear informe y paquete" if extracting
+            else "Crear paquete" if extracting
             else "Selecciona un método"
         )
         self.start_button.icon = ft.Icons.RESTORE if restoring else ft.Icons.PLAY_ARROW
