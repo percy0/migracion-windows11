@@ -990,6 +990,7 @@ class RetrySummaryTests(unittest.TestCase):
             self.assertFalse(package.exists())
             self.assertIn("se eliminó el paquete de origen", summary["bloques"][0]["detalle"])
             self.assertFalse(runtime.parent.exists())
+            self.assertFalse(runtime.parent.parent.exists())
             app.tracer.delete_diagnostics.assert_called_once_with()
 
     def test_restore_worker_hides_console_streams_progress_and_reports_file_failures(self):

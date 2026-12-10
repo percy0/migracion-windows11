@@ -234,7 +234,9 @@ configura la cuenta en el destino y deja que Outlook lo reconstruya.
    datos de Outlook (.pst)**. Elige cómo tratar los duplicados.
 4. Si el PST está en el paquete generado por la aplicación, búscalo bajo
    `05_Outlook_Certificados\Archivos_PST_OST`. Si Outlook pide localizarlo,
-   selecciónalo desde **Configuración de la cuenta > Archivos de datos**.
+   selecciónalo en `Documentos\Archivos de Outlook` (o en
+   `Documents\Outlook Files` si esa carpeta inglesa ya existía) desde
+   **Configuración de la cuenta > Archivos de datos**.
 
 Si el perfil restaurado no abre, crea uno nuevo desde **Panel de control >
 Correo (Microsoft Outlook) > Mostrar perfiles > Agregar**, configura la cuenta
@@ -245,9 +247,10 @@ opciones de PST; usa Outlook clásico o consulta al administrador.
 
 - **Firmas de Outlook clásico:** en el paquete abre
   `05_Outlook_Certificados\Datos_Outlook\Roaming\Microsoft\Signatures` (o
-  `Firmas`). Copia su contenido a `%APPDATA%\Microsoft\Signatures` (o
-  `%APPDATA%\Microsoft\Firmas`) del usuario de destino y vuelve a abrir
-  Outlook. Si la aplicación ya las restauró, no hace falta copiarlas de nuevo.
+  `Firmas`). La restauración automática las coloca en
+  `%APPDATA%\Microsoft\Signatures` (o `%APPDATA%\Microsoft\Firmas`) del usuario
+  de destino. Si no aparecen, copia su contenido manualmente y vuelve a abrir
+  Outlook.
   En Outlook nuevo, revisa **Configuración > Cuentas > Firmas** y recréalas si
   no se sincronizaron.
 - **Reglas:** en Outlook clásico abre **Archivo > Administrar reglas y

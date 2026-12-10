@@ -1081,7 +1081,15 @@ if (-not (Test-Path -LiteralPath $documentsTarget) -and
     (Test-Path -LiteralPath (Join-Path $TargetProfile 'Documentos'))) {
   $documentsTarget = Join-Path $TargetProfile 'Documentos'
 }
-$outlookFilesTarget = Join-Path $documentsTarget 'Outlook Files'
+$localizedOutlookFilesTarget = Join-Path $documentsTarget 'Archivos de Outlook'
+$englishOutlookFilesTarget = Join-Path $documentsTarget 'Outlook Files'
+if (Test-Path -LiteralPath $localizedOutlookFilesTarget -PathType Container) {
+  $outlookFilesTarget = $localizedOutlookFilesTarget
+} elseif (Test-Path -LiteralPath $englishOutlookFilesTarget -PathType Container) {
+  $outlookFilesTarget = $englishOutlookFilesTarget
+} else {
+  $outlookFilesTarget = $localizedOutlookFilesTarget
+}
 $script:CurrentCopyCategory = 'PST/OST de Outlook'
 foreach ($item in $config.archivos_outlook) {
   if (Test-RestoreCancellation) { break }
@@ -1108,6 +1116,8 @@ foreach ($item in $config.datos_appdata) {
       $target = Join-Path (Join-Path $env:USERPROFILE 'AppData\LocalLow') $item.destino_relativo.Substring(9)
     } elseif ($item.destino_relativo.StartsWith('Local\')) {
       $target = Join-Path $env:LOCALAPPDATA $item.destino_relativo.Substring(6)
+    } elseif ($item.destino_relativo.StartsWith('Roaming\')) {
+      $target = Join-Path $env:APPDATA $item.destino_relativo.Substring(8)
     }
     $excludePaths = @()
     if ($item.excluir_directorios) {

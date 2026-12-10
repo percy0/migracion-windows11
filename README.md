@@ -178,7 +178,10 @@ archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
 Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
-manualmente. Agrega los `.pst` restaurados desde `Documents\Outlook Files`.
+manualmente. Los `.pst` se restauran en `Documents\Archivos de Outlook`;
+si ya existe `Documents\Outlook Files`, se conserva esa carpeta inglesa.
+Las firmas clásicas de Outlook se restauran en `%APPDATA%\Microsoft\Signatures`
+(o `Firmas`).
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta
 del navegador se asocian a Chrome, Edge, Brave o Firefox y se indican como
 importaciones manuales pendientes. La aplicación no abre navegadores ni pestañas

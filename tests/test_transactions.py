@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 import uuid
@@ -161,8 +162,30 @@ class RevertTransactionTests(unittest.TestCase):
         self.assertTrue(delete_all_transactions(self.profile))
 
         self.assertFalse(self.transaction.parent.exists())
+        self.assertFalse(self.transaction.parent.parent.exists())
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
         self.assertIsNone(latest_transaction(self.profile))
+
+    def test_keeps_migration_directory_when_other_data_remains(self):
+        migration_root = self.transaction.parent.parent
+        diagnostics = migration_root / "Diagnosticos"
+        diagnostics.mkdir()
+        keep = diagnostics / "keep.txt"
+        keep.write_text("keep", encoding="utf-8")
+
+        self.assertTrue(delete_all_transactions(self.profile))
+
+        self.assertFalse(self.transaction.parent.exists())
+        self.assertTrue(migration_root.is_dir())
+        self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
+
+    def test_removes_empty_migration_directory_when_transactions_are_already_absent(self):
+        migration_root = self.profile / TRANSACTION_ROOT.parent
+        shutil.rmtree(self.transaction.parent)
+
+        self.assertFalse(delete_all_transactions(self.profile))
+
+        self.assertFalse(migration_root.exists())
 
 
 if __name__ == "__main__":
