@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -1275,8 +1276,7 @@ class CopyResilienceTests(unittest.TestCase):
             robocopy.assert_called_once()
             self.assertEqual(
                 robocopy.call_args.args[1],
-                root / "output" / "05_Outlook_Certificados" / "Archivos_PST_OST"
-                / "Documents",
+                root / "output" / "05_Outlook_Certificados" / "Archivos_PST",
             )
             self.assertEqual(robocopy.call_args.kwargs["files"], ["archive.pst"])
             self.assertTrue(robocopy.call_args.kwargs["include_outlook_files"])
@@ -1286,9 +1286,99 @@ class CopyResilienceTests(unittest.TestCase):
                 trace,
             )
             self.assertIn(alternate_key.replace("\\", "\\\\"), trace)
-            self.assertIn("Archivos PST/OST seleccionados para copia mediante Robocopy: 1", trace)
+            self.assertIn("Archivos PST seleccionados para copia mediante Robocopy: 1", trace)
             self.assertTrue(any("exportado del Registro" in message for message in messages))
-            self.assertTrue(any("PST/OST seleccionados para copia" in message for message in messages))
+            self.assertTrue(any("PST seleccionados para copia" in message for message in messages))
+
+    def test_outlook_collection_flattens_unique_psts_and_never_collects_ost_or_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            documents = profile / "Documentos"
+            outlook = profile / "AppData" / "Local" / "Microsoft" / "Outlook"
+            cache = outlook / "Cache"
+            documents.mkdir(parents=True)
+            cache.mkdir(parents=True)
+            (documents / "archive.pst").write_bytes(b"same pst")
+            duplicate = documents / "Outlook Files" / "archive-copy.pst"
+            duplicate.parent.mkdir()
+            duplicate.write_bytes(b"same pst")
+            appdata_pst = outlook / "mailbox.pst"
+            appdata_pst.write_bytes(b"mailbox")
+            (outlook / "cache.ost").write_bytes(b"ost cache")
+            (cache / "cached.pst").write_bytes(b"cache pst")
+            roaming_pst = (
+                profile / "AppData" / "Roaming" / "Vendor" / "mail.pst"
+            )
+            roaming_pst.parent.mkdir(parents=True)
+            roaming_pst.write_bytes(b"roaming pst")
+            engine = self._engine(root, profile, root / "output")
+            with (
+                patch.object(engine, "_export_outlook_registry_profiles"),
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+        pst_calls = [
+            call for call in robocopy.call_args_list
+            if call.kwargs.get("include_outlook_files")
+        ]
+        copied_sources = {
+            Path(call.args[0]) / filename
+            for call in pst_calls
+            for filename in call.kwargs["files"]
+        }
+        self.assertEqual(copied_sources, {documents / "archive.pst", appdata_pst})
+        self.assertTrue(all(call.args[1].name == "Archivos_PST" for call in pst_calls))
+
+    def test_outlook_collection_keeps_same_name_different_psts_and_deduplicates_content(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            first = profile / "Documents" / "Mailbox" / "archive.pst"
+            second = profile / "Documents" / "Old" / "archive.pst"
+            identical = profile / "Documents" / "Backup" / "archive.pst"
+            for path, content in (
+                (first, b"mailbox one"),
+                (second, b"mailbox two"),
+                (identical, b"mailbox one"),
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            engine = self._engine(root, profile, root / "output")
+
+            def copy_selected(source, destination, files=None, **_kwargs):
+                if files:
+                    destination = Path(destination)
+                    destination.mkdir(parents=True, exist_ok=True)
+                    for filename in files:
+                        (destination / filename).write_bytes(
+                            (Path(source) / filename).read_bytes(),
+                        )
+
+            with (
+                patch.object(engine, "_export_outlook_registry_profiles"),
+                patch.object(engine, "_robocopy", side_effect=copy_selected),
+            ):
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            output = root / "output" / "05_Outlook_Certificados" / "Archivos_PST"
+            files = sorted(output.glob("*.pst"))
+            hashes = {
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in files
+            }
+
+        self.assertEqual(len(files), 2)
+        self.assertEqual(
+            hashes,
+            {
+                hashlib.sha256(b"mailbox one").hexdigest(),
+                hashlib.sha256(b"mailbox two").hexdigest(),
+            },
+        )
+        self.assertIn("archive.pst", {path.name for path in files})
+        self.assertTrue(any(path.name.startswith("archive_") for path in files))
 
     def test_outlook_2007_registry_export_traces_detected_version_and_key(self):
         with tempfile.TemporaryDirectory() as temporary:

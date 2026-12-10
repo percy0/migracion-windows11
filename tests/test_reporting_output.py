@@ -1,7 +1,9 @@
 import base64
 import json
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,8 @@ from migration_app.reporting import (
 )
 from migration_app.support_scripts import (
     RESTORE_PS,
+    _collect_pst_package_items,
+    _is_default_offline_users_share,
     _write_winget_helper,
     create_support_scripts,
     delete_generated_package,
@@ -120,6 +124,34 @@ class PowerShellEncodingTests(unittest.TestCase):
         self.assertIsNone(_offline_share_path(None))
         self.assertIsNone(_offline_share_path(42))
         self.assertEqual(_offline_share_path(["invalid", "Path=D:\\Shared"]), "D:\\Shared")
+
+    def test_offline_users_share_is_not_written_to_network_config(self):
+        self.assertTrue(_is_default_offline_users_share("Users", r"C:\Users"))
+        self.assertFalse(_is_default_offline_users_share("Projects", r"C:\Projects"))
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "package"
+            create_support_scripts(
+                destination,
+                {
+                    "equipo": {"modo_origen": "Disco conectado (offline)"},
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [
+                        {"nombre": "Users", "ruta": r"C:\Users"},
+                        {"nombre": "Projects", "ruta": r"D:\Projects"},
+                    ],
+                },
+                "Alice",
+            )
+            network = json.loads(
+                (destination / "06_Scripts_Windows11" / "red_config.json")
+                .read_text(encoding="utf-8"),
+            )
+
+        self.assertEqual(
+            network["recursos_compartidos"],
+            [{"nombre": "Projects", "ruta": r"D:\Projects"}],
+        )
 
 
 class HumanReadableReportTests(unittest.TestCase):
@@ -757,6 +789,31 @@ class CredentialInventoryTests(unittest.TestCase):
 
 
 class OutlookCompatibilityPolicyTests(unittest.TestCase):
+    def test_legacy_and_nonstandard_package_psts_are_collected_without_ost(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            legacy = (
+                package / "05_Outlook_Certificados" / "Archivos_PST_OST"
+                / "Documents" / "Outlook Files"
+            )
+            current = package / "05_Outlook_Certificados" / "Archivos_PST"
+            legacy.mkdir(parents=True)
+            current.mkdir(parents=True)
+            (legacy / "archive.pst").write_bytes(b"legacy archive")
+            (legacy / "cache.ost").write_bytes(b"mail cache")
+            (current / "archive.pst").write_bytes(b"second archive")
+            (current / "duplicate.pst").write_bytes(b"second archive")
+
+            items = _collect_pst_package_items(package, current)
+
+        self.assertEqual(len(items), 2)
+        destinations = [item["destino_relativo"] for item in items]
+        self.assertEqual(len({name.casefold() for name in destinations}), 2)
+        self.assertTrue(all(name.casefold().endswith(".pst") for name in destinations))
+        self.assertTrue(any("Archivos_PST_OST" in item["origen"] for item in items))
+
+
+class BrowserProfilePolicyTests(unittest.TestCase):
     def test_office_2007_package_marks_legacy_version_and_keeps_pst_restore_data(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "package"
@@ -772,6 +829,7 @@ class OutlookCompatibilityPolicyTests(unittest.TestCase):
             )
             pst_dir.mkdir(parents=True)
             (pst_dir / "archivo.pst").write_bytes(b"pst")
+            (pst_dir / "cache.ost").write_bytes(b"ost")
 
             create_support_scripts(
                 destination,
@@ -806,18 +864,13 @@ class OutlookCompatibilityPolicyTests(unittest.TestCase):
         )
         self.assertIn("Office 2007 (12.0)", restore_script)
         self.assertIn("configure un perfil nuevo", restore_script)
-        self.assertIn(
-            "$localizedOutlookFilesTarget = Join-Path $documentsTarget "
-            "'Archivos de Outlook'",
-            restore_script,
-        )
-        self.assertIn(
-            "$englishOutlookFilesTarget = Join-Path $documentsTarget "
-            "'Outlook Files'",
-            restore_script,
-        )
+        self.assertEqual(config["archivos_outlook"][0]["destino_relativo"], "archivo.pst")
+        self.assertIn("function Get-TargetPstFiles", restore_script)
+        self.assertIn("function Restore-PstFiles", restore_script)
+        self.assertIn("Get-ProfileKnownFolder 'Documents'", restore_script)
+        self.assertIn("Los archivos OST no se copian a Documentos", restore_script)
         self.assertLess(
-            restore_script.index("foreach ($item in $config.archivos_outlook)"),
+            restore_script.index("Restore-PstFiles $packagePstFiles"),
             restore_script.index("$office2007RegistryFiles"),
         )
 
@@ -843,17 +896,25 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             destination = Path(temporary) / "package"
             browser_root = destination / "04_AppData" / "Alice" / "Navegadores"
             for browser in ("Chrome", "Edge", "Brave"):
-                profile = browser_root / browser / "Default"
-                for filename in chromium_safe | {
-                    "Login Data", "Login Data-wal", "Login Data-journal",
-                    "Cookies", "Cookies-journal",
-                }:
-                    file_path = profile / filename
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    file_path.write_text(filename, encoding="utf-8")
-                cache_file = profile / "Cache" / "Bookmarks"
-                cache_file.parent.mkdir()
-                cache_file.write_text("cache", encoding="utf-8")
+                for profile_name in ("Default", "Profile 1", "Profile 2"):
+                    profile = browser_root / browser / profile_name
+                    filenames = (
+                        set(chromium_safe)
+                        if profile_name == "Default" else {"Bookmarks"}
+                    )
+                    if profile_name == "Default":
+                        filenames |= {
+                            "Login Data", "Login Data-wal", "Login Data-journal",
+                            "Cookies", "Cookies-journal",
+                        }
+                    for filename in filenames:
+                        file_path = profile / filename
+                        file_path.parent.mkdir(parents=True, exist_ok=True)
+                        file_path.write_text(filename, encoding="utf-8")
+                    if profile_name == "Default":
+                        cache_file = profile / "Cache" / "Bookmarks"
+                        cache_file.parent.mkdir()
+                        cache_file.write_text("cache", encoding="utf-8")
 
             firefox_root = browser_root / "Firefox"
             profile = firefox_root / "Profiles" / "abc.default-release"
@@ -869,6 +930,11 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             cache_file = profile / "Cache2" / "places.sqlite"
             cache_file.parent.mkdir()
             cache_file.write_text("cache", encoding="utf-8")
+            second_firefox_profile = firefox_root / "Profiles" / "other.default"
+            second_firefox_profile.mkdir(parents=True)
+            (second_firefox_profile / "places.sqlite").write_text(
+                "second profile", encoding="utf-8",
+            )
 
             create_support_scripts(
                 destination,
@@ -891,11 +957,25 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 for item in browsers[browser]["archivos"]
             }
             self.assertEqual(names, chromium_safe)
+            self.assertEqual(
+                {
+                    Path(item["destino_relativo"]).parts[0]
+                    for item in browsers[browser]["archivos"]
+                },
+                {"Default", "Profile 1", "Profile 2"},
+            )
         firefox_names = {
             Path(item["destino_relativo"]).name
             for item in browsers["Firefox"]["archivos"]
         }
         self.assertEqual(firefox_names, firefox_safe)
+        self.assertIn(
+            "Profiles/other.default/places.sqlite",
+            {
+                str(Path(item["destino_relativo"])).replace("\\", "/")
+                for item in browsers["Firefox"]["archivos"]
+            },
+        )
         self.assertIn("Login Data (-wal/-journal)", RESTORE_PS)
         self.assertIn("logins.json, key4.db", RESTORE_PS)
         self.assertIn("CloseMainWindow()", RESTORE_PS)
@@ -905,6 +985,166 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             RESTORE_PS.index("Get-Process -Name chrome, msedge, brave, firefox"),
             RESTORE_PS.index("$restoreBrowserProfilesAction = {"),
         )
+
+    def test_restore_copies_multiple_browser_profiles_and_is_idempotent_for_psts(self):
+        powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not powershell:
+            self.skipTest("PowerShell no está disponible para probar el script generado.")
+
+        chromium_files = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            target_profile = Path(temporary) / "target-profile"
+            browser_root = package / "04_AppData" / "Alice" / "Navegadores"
+            profile_definitions = {
+                "Chrome": {
+                    "Default": chromium_files,
+                    "Profile 1": ("Bookmarks", "Preferences"),
+                    "Profile 2": ("History",),
+                },
+                "Edge": {
+                    "Default": chromium_files,
+                    "Profile 1": ("Bookmarks", "Favicons"),
+                },
+                "Brave": {"Default": chromium_files},
+            }
+            browser_contents = {}
+            for browser, profiles in profile_definitions.items():
+                for profile_name, filenames in profiles.items():
+                    profile = browser_root / browser / profile_name
+                    profile.mkdir(parents=True)
+                    for filename in filenames:
+                        content = "{}:{}:{}".format(browser, profile_name, filename)
+                        (profile / filename).write_text(content, encoding="utf-8")
+                        browser_contents[(browser, profile_name, filename)] = content
+
+            firefox_root = browser_root / "Firefox"
+            firefox_root.mkdir(parents=True)
+            (firefox_root / "profiles.ini").write_text(
+                "[Profile0]\nPath=Profiles/alpha.default-release\n",
+                encoding="utf-8",
+            )
+            browser_contents[("Firefox", "", "profiles.ini")] = (
+                "[Profile0]\nPath=Profiles/alpha.default-release\n"
+            )
+            for profile_name in ("alpha.default-release", "beta.default"):
+                profile = firefox_root / "Profiles" / profile_name
+                profile.mkdir(parents=True)
+                content = "Firefox:" + profile_name
+                (profile / "places.sqlite").write_text(content, encoding="utf-8")
+                browser_contents[("Firefox", profile_name, "places.sqlite")] = content
+
+            legacy_psts = (
+                package / "05_Outlook_Certificados" / "Archivos_PST_OST"
+                / "Documents" / "Outlook Files"
+            )
+            legacy_psts.mkdir(parents=True)
+            (legacy_psts / "archive.pst").write_bytes(b"archive one")
+            nonstandard_psts = package / "extra-data" / "mail"
+            nonstandard_psts.mkdir(parents=True)
+            (nonstandard_psts / "archive.pst").write_bytes(b"archive two")
+            identical_psts = package / "extra-data" / "backup"
+            identical_psts.mkdir(parents=True)
+            (identical_psts / "archive.pst").write_bytes(b"archive one")
+            (nonstandard_psts / "mailbox.pst").write_bytes(b"mailbox")
+            (nonstandard_psts / "cache.ost").write_bytes(b"not a PST")
+
+            create_support_scripts(
+                package,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+            )
+            scripts = package / "06_Scripts_Windows11"
+            config = json.loads(
+                (scripts / "restauracion_config.json").read_text(encoding="utf-8"),
+            )
+            target_documents = target_profile / "Documentos"
+            target_documents.mkdir(parents=True)
+            target_outlook = target_documents / "Outlook Files"
+            target_outlook.mkdir()
+            (target_documents / "old-mail").mkdir()
+            (target_documents / "old-mail" / "existing.pst").write_bytes(
+                b"unrelated existing",
+            )
+            browser_target = (
+                target_profile / "AppData" / "Local" / "Google" / "Chrome"
+                / "User Data" / "Profile 1" / "Bookmarks"
+            )
+            browser_target.parent.mkdir(parents=True)
+            browser_target.write_text("previous value", encoding="utf-8")
+
+            restore_script = RESTORE_PS.replace(
+                "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
+                "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
+            )
+            restore_path = scripts / "Restaurar_Windows11.ps1"
+            restore_path.write_text(restore_script, encoding="utf-8-sig")
+            (scripts / "restauracion_config.json").write_text(
+                json.dumps(config, ensure_ascii=False), encoding="utf-8",
+            )
+
+            command = [
+                powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                str(restore_path), "-TargetProfile", str(target_profile),
+                "-PackageRoot", str(package), "-NonInteractive", "-NoPause",
+                "-ConflictMode", "SkipAll",
+            ]
+            for _run in range(2):
+                result = subprocess.run(
+                    command, capture_output=True, text=True, timeout=90,
+                )
+                self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+            self.assertTrue(
+                (target_profile / "AppData" / "Local" / "Google" / "Chrome"
+                 / "User Data" / "Default" / "Bookmarks").is_file(),
+                result.stdout + result.stderr,
+            )
+
+            expected_browser_contents = {}
+            browser_target_roots = {
+                "Chrome": Path("Google/Chrome/User Data"),
+                "Edge": Path("Microsoft/Edge/User Data"),
+                "Brave": Path("BraveSoftware/Brave-Browser/User Data"),
+            }
+            for browser, profiles in profile_definitions.items():
+                target_root = (
+                    target_profile / "AppData" / "Local"
+                    / browser_target_roots[browser]
+                )
+                for profile_name, filenames in profiles.items():
+                    for filename in filenames:
+                        expected_browser_contents[
+                            target_root / profile_name / filename
+                        ] = browser_contents[(browser, profile_name, filename)]
+            firefox_target_root = (
+                target_profile / "AppData" / "Roaming" / "Mozilla" / "Firefox"
+            )
+            expected_browser_contents[firefox_target_root / "profiles.ini"] = (
+                browser_contents[("Firefox", "", "profiles.ini")]
+            )
+            for profile_name in ("alpha.default-release", "beta.default"):
+                expected_browser_contents[
+                    firefox_target_root / "Profiles" / profile_name / "places.sqlite"
+                ] = browser_contents[("Firefox", profile_name, "places.sqlite")]
+            expected_browser_contents[browser_target] = (
+                "Chrome:Profile 1:Bookmarks"
+            )
+            pst_files = sorted(target_outlook.glob("*.pst"))
+            for path, content in expected_browser_contents.items():
+                with self.subTest(path=path):
+                    self.assertEqual(path.read_text(encoding="utf-8"), content)
+            self.assertEqual(len(pst_files), 3)
+            self.assertEqual(
+                {path.read_bytes() for path in pst_files},
+                {b"archive one", b"archive two", b"mailbox"},
+            )
+            self.assertTrue(any(
+                path.name.startswith("archive_") for path in pst_files
+            ), [path.name for path in pst_files])
 
 
 class RestoreMaterialsTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Orquestación del informe, copia y generación de scripts."""
 
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -3542,11 +3543,20 @@ class MigrationEngine:
                     target / "Datos_Outlook" / relative,
                 )
 
-        outlook_files = target / "Archivos_PST_OST"
-        excluded = {"cache", "code cache", "temp", "temporary internet files", "windows"}
+        outlook_files = target / "Archivos_PST"
+        excluded = {
+            "cache", "cache2", "caches", "offlinecache", "startupcache",
+            "code cache", "gpu cache", "shadercache", "shader-cache",
+            "dawncache", "cachestorage", "crashes", "thumbnails",
+            "temp", "tmp", "temporary internet files", "transactions",
+            "transacciones", "transaction", "transacción", "windows",
+            "program files", "program files (x86)", "migracionwindows11",
+        }
         found = 0
         selected_for_copy = 0
         walk_issues = []
+        seen_pst_names = set()
+        seen_pst_hashes = set()
 
         def record_walk_error(error):
             if _is_missing_path_error(error):
@@ -3599,13 +3609,38 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             current_path = Path(_strip_windows_long_path(current))
+            try:
+                relative_parts = tuple(
+                    part.casefold()
+                    for part in current_path.relative_to(self.profile_path).parts
+                )
+            except ValueError:
+                dirs[:] = []
+                continue
             kept_dirs = []
             for directory in dirs:
                 child = current_path / directory
-                if directory.casefold() in excluded:
-                    continue
-                if directory.casefold().startswith("migracion_"):
+                directory_key = directory.casefold()
+                if directory_key.startswith("migracion_"):
                     walk_issues.append((child, "paquete de migración previo omitido"))
+                    continue
+                if relative_parts and relative_parts[0] == "appdata":
+                    if (
+                        relative_parts == ("appdata",)
+                        and directory_key != "local"
+                    ) or (
+                        relative_parts == ("appdata", "local")
+                        and directory_key != "microsoft"
+                    ) or (
+                        relative_parts == ("appdata", "local", "microsoft")
+                        and directory_key != "outlook"
+                    ) or (
+                        len(relative_parts) > 3
+                        and relative_parts[:4]
+                        != ("appdata", "local", "microsoft", "outlook")
+                    ):
+                        continue
+                if directory_key in excluded:
                     continue
                 if self._path_inside_destination(child):
                     continue
@@ -3613,38 +3648,117 @@ class MigrationEngine:
                     kept_dirs.append(directory)
             dirs[:] = kept_dirs
             for name in names:
-                if name.casefold().endswith((".pst", ".ost")):
+                if name.casefold().endswith(".pst"):
                     source = current_path / name
                     if self._path_inside_destination(source):
                         continue
                     if not is_safe_data_file(source):
                         continue
-                    self._robocopy(source.parent, outlook_files / source.parent.relative_to(self.profile_path),
-                                   files=[source.name], include_outlook_files=True)
+                    try:
+                        source_hash = hashlib.sha256()
+                        with open(_windows_long_path(source, force=True), "rb") as stream:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                source_hash.update(chunk)
+                        digest = source_hash.hexdigest()
+                    except OSError as exc:
+                        walk_issues.append((source, exc))
+                        continue
+                    if digest in seen_pst_hashes:
+                        continue
+                    seen_pst_hashes.add(digest)
+                    filename_key = source.name.casefold()
+                    duplicate_name = filename_key in seen_pst_names
+                    seen_pst_names.add(filename_key)
+                    target_name = (
+                        "{}_{}{}".format(
+                            source.stem, digest[:8], source.suffix,
+                        )
+                        if duplicate_name else source.name
+                    )
+                    try:
+                        Path(_windows_long_path(outlook_files, force=True)).mkdir(
+                            parents=True, exist_ok=True,
+                        )
+                        target_file = outlook_files / target_name
+                        suffix_length = 8
+                        while target_file.is_file():
+                            target_hash = hashlib.sha256()
+                            with open(
+                                _windows_long_path(target_file, force=True), "rb",
+                            ) as stream:
+                                for chunk in iter(
+                                    lambda: stream.read(1024 * 1024), b"",
+                                ):
+                                    target_hash.update(chunk)
+                            if target_hash.hexdigest() == digest:
+                                target_file = None
+                                break
+                            target_name = "{}_{}{}".format(
+                                source.stem, digest[:suffix_length], source.suffix,
+                            )
+                            if suffix_length < len(digest):
+                                suffix_length = min(suffix_length + 4, len(digest))
+                            else:
+                                target_name = "{}_{}_{}{}".format(
+                                    source.stem, digest, suffix_length, source.suffix,
+                                )
+                                suffix_length += 1
+                            target_file = outlook_files / target_name
+                        if target_file is None:
+                            continue
+                        if target_name.casefold() != source.name.casefold():
+                            with tempfile.TemporaryDirectory(
+                                prefix=".pst-stage-", dir=outlook_files,
+                            ) as staging:
+                                self._robocopy(
+                                    source.parent,
+                                    Path(staging),
+                                    files=[source.name],
+                                    include_outlook_files=True,
+                                )
+                                staged_file = Path(staging) / source.name
+                                if staged_file.is_file():
+                                    shutil.move(
+                                        str(staged_file),
+                                        _windows_long_path(target_file, force=True),
+                                    )
+                        else:
+                            self._robocopy(
+                                source.parent,
+                                outlook_files,
+                                files=[source.name],
+                                include_outlook_files=True,
+                            )
+                    except OSError as exc:
+                        walk_issues.append((source, exc))
+                        continue
                     found += 1
                     selected_for_copy += 1
-        self.log("Archivos PST/OST localizados: " + str(found))
+        self.log(
+            "Archivos PST recopilados: {}; los OST se omiten porque son cachés "
+            "de correo y no se restauran en Documentos.".format(found)
+        )
         trace_token = self.tracer.begin_step(
-            "Resultado de archivos PST/OST de Outlook",
+            "Resultado de archivos PST de Outlook",
             operation="outlook_data_file_copy",
             path=outlook_files,
         )
         self.tracer.end_step(
             trace_token,
             detail=(
-                "Archivos PST/OST seleccionados para copia mediante Robocopy: {}. "
-                "Son archivos de datos, independientes de la exportación del Registro."
+                "Archivos PST seleccionados para copia mediante Robocopy: {}. "
+                "Los archivos OST se omiten por ser cachés."
             ).format(selected_for_copy),
         )
         self.log(
-            "Archivos PST/OST seleccionados para copia mediante Robocopy: {}; "
+            "Archivos PST seleccionados para copia mediante Robocopy: {}; "
             "la exportación del perfil de Registro se informa por separado.".format(
                 selected_for_copy,
             )
         )
         if walk_issues:
             self._record_warning_summary(
-                "Archivos PST/OST",
+                "Archivos PST",
                 len(walk_issues),
                 [
                     "{} ({})".format(path, error)
