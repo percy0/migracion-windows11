@@ -854,11 +854,14 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
   $results = [System.Collections.Generic.List[object]]::new()
   $packagePath = [IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
   $excludedDirectories = @(
-    'Windows', 'Program Files', 'Program Files (x86)', 'Archivos de programa',
-    'Archivos de programa (x86)', 'Cache', 'Cache2', 'Caches', 'OfflineCache',
-    'StartupCache', 'Code Cache', 'GPUCache', 'ShaderCache', 'Shader-Cache',
-    'DawnCache', 'CacheStorage', 'Crashes', 'Thumbnails', 'Crashpad', 'Temp',
-    'Tmp', 'Transactions', 'Transacciones', 'MigracionWindows11'
+    'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)',
+    'Archivos de programa', 'Archivos de programa (x86)', '$Recycle.Bin',
+    'System Volume Information', 'Recovery', 'PerfLogs', 'Config.Msi',
+    'Cache', 'Cache2', 'Caches', 'OfflineCache', 'StartupCache', 'Code Cache',
+    'GPUCache', 'ShaderCache', 'Shader-Cache', 'DawnCache', 'CacheStorage',
+    'Crashes', 'Thumbnails', 'Crashpad', 'Temp', 'Tmp',
+    'Temporary Internet Files', 'Transactions', 'Transaction', 'Transacciones',
+    'Transacción', 'MigracionWindows11'
   )
   $pending.Push($ProfilePath)
   while ($pending.Count -gt 0) {
@@ -886,21 +889,6 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
             $excludedDirectories -contains $entry.Name) {
           continue
         }
-        $relative = $entry.FullName.Substring(
-          $ProfilePath.TrimEnd('\').Length
-        ).TrimStart('\')
-        $parts = @($relative -split '\\')
-        if ($parts.Count -gt 0 -and $parts[0] -ieq 'AppData') {
-          $allowed = (
-            $parts.Count -eq 1 -or
-            ($parts.Count -eq 2 -and $parts[1] -ieq 'Local') -or
-            ($parts.Count -eq 3 -and $parts[1] -ieq 'Local' -and
-              $parts[2] -ieq 'Microsoft') -or
-            ($parts.Count -ge 4 -and $parts[1] -ieq 'Local' -and
-              $parts[2] -ieq 'Microsoft' -and $parts[3] -ieq 'Outlook')
-          )
-          if (-not $allowed) { continue }
-        }
         if ($entry.FullName.Length -gt 240) {
           Add-RestoreWarning "Se omitió una ruta de PST de más de 240 caracteres: $($entry.FullName)"
           continue
@@ -919,11 +907,14 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
 }
 function Get-PackagePstFiles([string]$PackageRoot, $PackageFiles) {
   $excludedDirectories = @(
-    'Windows', 'Program Files', 'Program Files (x86)', 'Archivos de programa',
-    'Archivos de programa (x86)', 'Cache', 'Cache2', 'Caches', 'OfflineCache',
-    'StartupCache', 'Code Cache', 'GPUCache', 'ShaderCache', 'Shader-Cache',
-    'DawnCache', 'CacheStorage', 'Crashes', 'Thumbnails', 'Crashpad', 'Temp',
-    'Tmp', 'Transactions', 'Transacciones', 'MigracionWindows11'
+    'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)',
+    'Archivos de programa', 'Archivos de programa (x86)', '$Recycle.Bin',
+    'System Volume Information', 'Recovery', 'PerfLogs', 'Config.Msi',
+    'Cache', 'Cache2', 'Caches', 'OfflineCache', 'StartupCache', 'Code Cache',
+    'GPUCache', 'ShaderCache', 'Shader-Cache', 'DawnCache', 'CacheStorage',
+    'Crashes', 'Thumbnails', 'Crashpad', 'Temp', 'Tmp',
+    'Temporary Internet Files', 'Transactions', 'Transaction', 'Transacciones',
+    'Transacción', 'MigracionWindows11'
   )
   $results = [System.Collections.Generic.List[object]]::new()
   foreach ($file in $PackageFiles) {
@@ -938,21 +929,6 @@ function Get-PackagePstFiles([string]$PackageRoot, $PackageFiles) {
           $excludedDirectories -contains $parts[$index]) {
         $excluded = $true
         break
-      }
-      if ($parts[$index] -ieq 'AppData') {
-        $isOutlookPath = $false
-        for ($outlookIndex = $index + 1; $outlookIndex -le $parts.Count - 3; $outlookIndex++) {
-          if ($parts[$outlookIndex] -ieq 'Local' -and
-              $parts[$outlookIndex + 1] -ieq 'Microsoft' -and
-              $parts[$outlookIndex + 2] -ieq 'Outlook') {
-            $isOutlookPath = $true
-            break
-          }
-        }
-        if (-not $isOutlookPath) {
-          $excluded = $true
-          break
-        }
       }
     }
     if (-not $excluded) { $results.Add($file) }

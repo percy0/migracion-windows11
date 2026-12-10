@@ -299,6 +299,10 @@ def revert_transaction(profile):
                     errors.append(
                         "No se pudo comprobar la carpeta {}: {}".format(directory, listing_error)
                     )
+                else:
+                    skipped.append(
+                        "Se conservó la carpeta porque aún contiene datos: " + str(directory)
+                    )
             continue
 
         if entry.get("tipo") != "archivo":
