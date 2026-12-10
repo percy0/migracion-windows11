@@ -805,7 +805,7 @@ class CopyResilienceTests(unittest.TestCase):
                 engine._copy_outlook({"perfiles_correo": {"outlook": []}})
 
             self.assertTrue(any(str(firefox) in message and "3" in message for message in messages))
-            self.assertTrue(any(str(profile) in message and "3" in message for message in messages))
+            self.assertTrue(any(str(source) in message and "3" in message for message in messages))
             self.assertFalse(engine.failures)
 
     def test_browser_and_outlook_scans_skip_reparse_points_and_destination(self):
@@ -821,7 +821,7 @@ class CopyResilienceTests(unittest.TestCase):
             (output / "places.sqlite").write_bytes(b"destination")
             (output / "mail.pst").write_bytes(b"destination")
             engine = self._engine(
-                profile.anchor, profile, output,
+                profile.parents[1], profile, output,
             )
 
             def reparse_point(path, _details=None):
@@ -1290,10 +1290,11 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertTrue(any("exportado del Registro" in message for message in messages))
             self.assertTrue(any("PST seleccionados para copia" in message for message in messages))
 
-    def test_outlook_collection_flattens_unique_psts_and_never_collects_ost_or_cache(self):
+    def test_outlook_collection_finds_psts_across_source_disk_and_skips_cache_and_ost(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            profile = root / "Users" / "Alice"
+            source = root / "D"
+            profile = source / "Users" / "Alice"
             documents = profile / "Documentos"
             outlook = profile / "AppData" / "Local" / "Microsoft" / "Outlook"
             cache = outlook / "Cache"
@@ -1312,7 +1313,16 @@ class CopyResilienceTests(unittest.TestCase):
             )
             roaming_pst.parent.mkdir(parents=True)
             roaming_pst.write_bytes(b"roaming pst")
-            engine = self._engine(root, profile, root / "output")
+            outside_profile_pst = source / "Archives" / "mailbox.pst"
+            outside_profile_pst.parent.mkdir(parents=True)
+            outside_profile_pst.write_bytes(b"outside profile")
+            windows_pst = source / "Windows" / "Mail" / "system.pst"
+            windows_pst.parent.mkdir(parents=True)
+            windows_pst.write_bytes(b"system")
+            program_files_pst = source / "Program Files" / "Vendor" / "mail.pst"
+            program_files_pst.parent.mkdir(parents=True)
+            program_files_pst.write_bytes(b"program")
+            engine = self._engine(source, profile, root / "output")
             with (
                 patch.object(engine, "_export_outlook_registry_profiles"),
                 patch.object(engine, "_robocopy") as robocopy,
@@ -1328,8 +1338,42 @@ class CopyResilienceTests(unittest.TestCase):
             for call in pst_calls
             for filename in call.kwargs["files"]
         }
-        self.assertEqual(copied_sources, {documents / "archive.pst", appdata_pst})
-        self.assertTrue(all(call.args[1].name == "Archivos_PST" for call in pst_calls))
+        self.assertEqual(
+            copied_sources,
+            {
+                documents / "archive.pst",
+                appdata_pst,
+                roaming_pst,
+                outside_profile_pst,
+            },
+        )
+        pst_output = root / "output" / "05_Outlook_Certificados" / "Archivos_PST"
+        self.assertTrue(all(
+            call.args[1] == pst_output or pst_output in call.args[1].parents
+            for call in pst_calls
+        ))
+
+    def test_outlook_size_estimate_includes_psts_outside_profile_but_not_ost_or_cache(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            documents = profile / "Documents"
+            outlook_cache = (
+                profile / "AppData" / "Local" / "Microsoft" / "Outlook" / "Cache"
+            )
+            external = source / "Archive"
+            documents.mkdir(parents=True)
+            outlook_cache.mkdir(parents=True)
+            external.mkdir()
+            (documents / "mail.pst").write_bytes(b"12345")
+            (external / "other.pst").write_bytes(b"1234567")
+            (external / "cache.ost").write_bytes(b"not counted")
+            (outlook_cache / "cached.pst").write_bytes(b"not counted")
+            engine = self._engine(source, profile, root / "output")
+            engine.blocks = {"outlook": True}
+
+            self.assertEqual(engine._estimate_copy_bytes(), 12)
 
     def test_outlook_collection_keeps_same_name_different_psts_and_deduplicates_content(self):
         with tempfile.TemporaryDirectory() as temporary:

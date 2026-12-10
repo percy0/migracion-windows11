@@ -1200,6 +1200,22 @@ class ExitConfirmationTests(unittest.TestCase):
 
 
 class CleanupPromptTests(unittest.TestCase):
+    def test_cleanup_selects_the_only_valid_local_migration_package(self):
+        package = Path("C:/Migracion_Test")
+        app = MigrationApp.__new__(MigrationApp)
+        app.running = False
+        app._cleanup_target_profile = Path("C:/Users/Test")
+        app._cleanup_target_package = None
+        app._docking_package_search_root = Mock(return_value=Path("C:/"))
+        app._discover_docking_packages = Mock(return_value=[package])
+        app.page = SimpleNamespace(show_dialog=Mock())
+
+        app._confirm_data_cleanup(None)
+
+        self.assertEqual(app._cleanup_target_package, package)
+        dialog = app.page.show_dialog.call_args.args[0]
+        self.assertIn(str(package), dialog.content.value)
+
     def test_restore_summary_does_not_prompt_after_automatic_cleanup(self):
         app = MigrationApp.__new__(MigrationApp)
         app._restore_transfer_materials = {

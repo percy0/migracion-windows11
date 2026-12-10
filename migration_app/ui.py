@@ -2849,11 +2849,24 @@ class MigrationApp:
             return
         profile = Path(self._cleanup_target_profile)
         package = getattr(self, "_cleanup_target_package", None)
+        discovered_packages = []
+        if package is None:
+            root = self._docking_package_search_root()
+            discovered_packages = self._discover_docking_packages(root)
+            if len(discovered_packages) == 1:
+                package = discovered_packages[0]
+                self._cleanup_target_package = package
         package_message = (
             "\nTambién se eliminará este paquete de migración si sigue siendo válido:\n{}"
             .format(package)
             if package else
-            "\nNo hay ningún paquete de migración seleccionado para eliminar."
+            (
+                "\nSe encontraron {} paquetes de migración en {}. No se eliminarán "
+                "automáticamente para evitar borrar la copia equivocada."
+                .format(len(discovered_packages), root)
+                if discovered_packages else
+                "\nNo se encontró un paquete de migración válido para eliminar."
+            )
         )
 
         async def start_data_cleanup(_event):

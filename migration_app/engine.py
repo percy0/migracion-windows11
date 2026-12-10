@@ -47,6 +47,16 @@ ROOT_EXCLUDES = {
     "archivos de programa", "archivos de programa (x86)", "windows.old",
     "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "dumpstack.log.tmp",
 }
+OUTLOOK_PST_EXCLUDED_DIRS = {
+    "windows", "windows.old", "program files", "program files (x86)",
+    "archivos de programa", "archivos de programa (x86)", "$recycle.bin",
+    "system volume information", "recovery", "perflogs", "config.msi",
+    "cache", "cache2", "caches", "offlinecache", "startupcache", "code cache",
+    "gpu cache", "gpucache", "shadercache", "shader-cache", "dawncache",
+    "cachestorage", "crashes", "thumbnails", "crashpad", "temp", "tmp",
+    "temporary internet files", "transactions", "transacciones", "transaction",
+    "transacción", "migracionwindows11",
+}
 PROFILE_STANDARD = {
     "appdata", "application data", "cookies", "local settings", "ntuser.dat",
     "ntuser.dat.log1", "ntuser.dat.log2", "ntuser.ini", "sendto", "templates",
@@ -1770,7 +1780,7 @@ class MigrationEngine:
 
         def tree_size(path, excluded_dirs=(), file_names=None, extensions=None,
                       excluded_paths=(), report_missing=False,
-                      top_level_files_only=False):
+                      top_level_files_only=False, excluded_extensions=()):
             path = Path(_windows_long_path(path, force=True))
             excluded_names = {name.casefold() for name in excluded_dirs}
             allowed_names = (
@@ -1780,6 +1790,9 @@ class MigrationEngine:
                 {extension.casefold() for extension in extensions}
                 if extensions is not None else None
             )
+            blocked_extensions = {
+                extension.casefold() for extension in excluded_extensions
+            }
             excluded = {
                 _path_key(item)
                 for item in excluded_paths
@@ -1838,6 +1851,8 @@ class MigrationEngine:
                     if allowed_names is not None and item.name.casefold() not in allowed_names:
                         continue
                     if allowed_extensions is not None and item.suffix.casefold() not in allowed_extensions:
+                        continue
+                    if item.suffix.casefold() in blocked_extensions:
                         continue
                     size += os.stat(_windows_long_path(item)).st_size
                 except OSError as exc:
@@ -1971,13 +1986,10 @@ class MigrationEngine:
             )
 
         if self.blocks.get("outlook"):
-            outlook_excluded = {
-                "cache", "code cache", "temp", "temporary internet files", "windows",
-            }
             total += tree_size(
-                self.profile_path,
-                excluded_dirs=outlook_excluded,
-                extensions={".pst", ".ost"},
+                self.source_root,
+                excluded_dirs=OUTLOOK_PST_EXCLUDED_DIRS,
+                extensions={".pst"},
                 excluded_paths=(self.destination,),
                 report_missing=True,
             )
@@ -1985,6 +1997,14 @@ class MigrationEngine:
                 total += tree_size(
                     self.profile_path / "AppData" / relative,
                     excluded_paths=(self.destination,),
+                    excluded_dirs=(
+                        OUTLOOK_PST_EXCLUDED_DIRS
+                        if relative == Path("Local/Microsoft/Outlook") else ()
+                    ),
+                    excluded_extensions=(
+                        {".pst", ".ost"}
+                        if relative == Path("Local/Microsoft/Outlook") else ()
+                    ),
                 )
 
         if walk_errors:
@@ -3544,14 +3564,8 @@ class MigrationEngine:
                 )
 
         outlook_files = target / "Archivos_PST"
-        excluded = {
-            "cache", "cache2", "caches", "offlinecache", "startupcache",
-            "code cache", "gpu cache", "shadercache", "shader-cache",
-            "dawncache", "cachestorage", "crashes", "thumbnails",
-            "temp", "tmp", "temporary internet files", "transactions",
-            "transacciones", "transaction", "transacción", "windows",
-            "program files", "program files (x86)", "migracionwindows11",
-        }
+        excluded = OUTLOOK_PST_EXCLUDED_DIRS
+        pst_scan_root = self.source_root
         found = 0
         selected_for_copy = 0
         walk_issues = []
@@ -3562,10 +3576,17 @@ class MigrationEngine:
             if _is_missing_path_error(error):
                 return
             if isinstance(error, PermissionError):
-                self._request_profile_unlock()
-                return
+                try:
+                    Path(_strip_windows_long_path(error.filename)).relative_to(
+                        self.profile_path,
+                    )
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    self._request_profile_unlock()
+                    return
             walk_issues.append((
-                getattr(error, "filename", None) or self.profile_path,
+                getattr(error, "filename", None) or pst_scan_root,
                 error,
             ))
 
@@ -3590,7 +3611,15 @@ class MigrationEngine:
                 if getattr(exc, "errno", None) == 32 or getattr(exc, "winerror", None) == 32:
                     return True
                 if isinstance(exc, PermissionError):
-                    self._request_profile_unlock()
+                    try:
+                        Path(_strip_windows_long_path(path)).relative_to(
+                            self.profile_path,
+                        )
+                    except (TypeError, ValueError):
+                        walk_issues.append((path, exc))
+                        return False
+                    else:
+                        self._request_profile_unlock()
                     try:
                         details = os.lstat(_windows_long_path(path))
                     except OSError:
@@ -3603,20 +3632,12 @@ class MigrationEngine:
             return stat.S_ISREG(details.st_mode)
 
         for current, dirs, names in os.walk(
-            _windows_long_path(self.profile_path, force=True),
+            _windows_long_path(pst_scan_root, force=True),
             onerror=record_walk_error,
         ):
             if self.cancel_event and self.cancel_event.is_set():
                 break
             current_path = Path(_strip_windows_long_path(current))
-            try:
-                relative_parts = tuple(
-                    part.casefold()
-                    for part in current_path.relative_to(self.profile_path).parts
-                )
-            except ValueError:
-                dirs[:] = []
-                continue
             kept_dirs = []
             for directory in dirs:
                 child = current_path / directory
@@ -3624,22 +3645,6 @@ class MigrationEngine:
                 if directory_key.startswith("migracion_"):
                     walk_issues.append((child, "paquete de migración previo omitido"))
                     continue
-                if relative_parts and relative_parts[0] == "appdata":
-                    if (
-                        relative_parts == ("appdata",)
-                        and directory_key != "local"
-                    ) or (
-                        relative_parts == ("appdata", "local")
-                        and directory_key != "microsoft"
-                    ) or (
-                        relative_parts == ("appdata", "local", "microsoft")
-                        and directory_key != "outlook"
-                    ) or (
-                        len(relative_parts) > 3
-                        and relative_parts[:4]
-                        != ("appdata", "local", "microsoft", "outlook")
-                    ):
-                        continue
                 if directory_key in excluded:
                     continue
                 if self._path_inside_destination(child):

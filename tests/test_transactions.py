@@ -36,7 +36,6 @@ class RevertTransactionTests(unittest.TestCase):
         self.new_file = self.target_directory / "new.txt"
         self.new_file.write_text("new data", encoding="utf-8")
         entries = [
-            {"tipo": "directorio", "ruta": str(self.target_directory)},
             {
                 "tipo": "archivo",
                 "destino": str(self.original),
@@ -104,6 +103,53 @@ class RevertTransactionTests(unittest.TestCase):
         self.assertEqual(self.new_file.read_text(encoding="utf-8"), "user change")
         self.assertEqual(len(result["omitidos"]), 1)
         self.assertIsNotNone(latest_transaction(self.profile))
+
+    def test_removes_created_directory_outside_profile_on_system_drive(self):
+        directory = self.profile.parent / ("restored-root-" + uuid.uuid4().hex)
+        directory.mkdir()
+        restored_file = directory / "driver.txt"
+        restored_file.write_text("restored", encoding="utf-8")
+        journal = self.transaction / "journal.jsonl"
+        entries = [
+            {"tipo": "directorio", "ruta": str(directory)},
+            {
+                "tipo": "archivo",
+                "destino": str(restored_file),
+                "original": False,
+                "copia_original": None,
+                "hash": hashlib.sha256(b"restored").hexdigest(),
+            },
+        ]
+        existing_entries = journal.read_text(encoding="utf-8")
+        journal.write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n" + existing_entries,
+            encoding="utf-8",
+        )
+
+        result = revert_transaction(self.profile)
+
+        self.assertFalse(directory.exists())
+        self.assertEqual(result["errores"], [])
+        self.assertFalse(any(str(directory) in skipped for skipped in result["omitidos"]))
+
+    def test_reports_created_directory_that_contains_untracked_data(self):
+        directory = self.profile.parent / ("restored-root-" + uuid.uuid4().hex)
+        directory.mkdir()
+        keep = directory / "user-file.txt"
+        keep.write_text("keep", encoding="utf-8")
+        journal = self.transaction / "journal.jsonl"
+        existing_entries = journal.read_text(encoding="utf-8")
+        journal.write_text(
+            json.dumps({"tipo": "directorio", "ruta": str(directory)})
+            + "\n" + existing_entries,
+            encoding="utf-8",
+        )
+
+        result = revert_transaction(self.profile)
+
+        self.assertTrue(directory.is_dir())
+        self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(any(str(directory) in skipped for skipped in result["omitidos"]))
 
     def test_blocked_file_does_not_stop_reverting_other_entries(self):
         with patch(

@@ -205,6 +205,11 @@ Outlook en `05_Outlook_Certificados`: los ajustes de
 `AppData\Local\Microsoft\Outlook` y las firmas de
 `AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
 `Datos_Outlook`, mientras que los PST se guardan bajo `Archivos_PST`.
+La búsqueda de PST recorre el volumen de origen seleccionado, no solo el perfil
+activo: incluye Documentos, AppData y otras carpetas, y omite Windows,
+Program Files, cachés y paquetes de migración. Los PST idénticos se deduplican;
+si dos PST distintos tienen el mismo nombre, se conservan con nombres únicos.
+Los directorios inaccesibles pueden producir avisos.
 No se crea una copia vacía de Outlook en `04_AppData`. En el PC nuevo hay que
 volver a iniciar sesión; las contraseñas no se transfieren.
 
