@@ -48,8 +48,7 @@ ROOT_EXCLUDES = {
     "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "dumpstack.log.tmp",
 }
 OUTLOOK_PST_EXCLUDED_DIRS = {
-    "windows", "windows.old", "program files", "program files (x86)",
-    "archivos de programa", "archivos de programa (x86)", "$recycle.bin",
+    "windows", "windows.old", "$recycle.bin",
     "system volume information", "recovery", "perflogs", "config.msi",
     "cache", "cache2", "caches", "offlinecache", "startupcache", "code cache",
     "gpu cache", "gpucache", "shadercache", "shader-cache", "dawncache",
@@ -57,6 +56,9 @@ OUTLOOK_PST_EXCLUDED_DIRS = {
     "temporary internet files", "transactions", "transacciones", "transaction",
     "transacción", "migracionwindows11",
 }
+OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS = (
+    Path("ProgramData/Microsoft/Windows Defender Advanced Threat Protection"),
+)
 PROFILE_STANDARD = {
     "appdata", "application data", "cookies", "local settings", "ntuser.dat",
     "ntuser.dat.log1", "ntuser.dat.log2", "ntuser.ini", "sendto", "templates",
@@ -1986,11 +1988,18 @@ class MigrationEngine:
             )
 
         if self.blocks.get("outlook"):
+            pst_excluded_paths = (
+                self.destination,
+                *(
+                    self.source_root / relative
+                    for relative in OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS
+                ),
+            )
             total += tree_size(
                 self.source_root,
                 excluded_dirs=OUTLOOK_PST_EXCLUDED_DIRS,
                 extensions={".pst"},
-                excluded_paths=(self.destination,),
+                excluded_paths=pst_excluded_paths,
                 report_missing=True,
             )
             for relative in OUTLOOK_APPDATA_RELATIVE_PATHS:
@@ -3566,6 +3575,10 @@ class MigrationEngine:
         outlook_files = target / "Archivos_PST"
         excluded = OUTLOOK_PST_EXCLUDED_DIRS
         pst_scan_root = self.source_root
+        excluded_paths = {
+            _path_key(self.source_root / relative)
+            for relative in OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS
+        }
         found = 0
         selected_for_copy = 0
         walk_issues = []
@@ -3645,6 +3658,8 @@ class MigrationEngine:
                 if directory_key.startswith("migracion_"):
                     walk_issues.append((child, "paquete de migración previo omitido"))
                     continue
+                if _path_key(child) in excluded_paths:
+                    continue
                 if directory_key in excluded:
                     continue
                 if self._path_inside_destination(child):
@@ -3670,7 +3685,6 @@ class MigrationEngine:
                         continue
                     if digest in seen_pst_hashes:
                         continue
-                    seen_pst_hashes.add(digest)
                     filename_key = source.name.casefold()
                     duplicate_name = filename_key in seen_pst_names
                     seen_pst_names.add(filename_key)
@@ -3710,6 +3724,8 @@ class MigrationEngine:
                                 suffix_length += 1
                             target_file = outlook_files / target_name
                         if target_file is None:
+                            seen_pst_hashes.add(digest)
+                            found += 1
                             continue
                         if target_name.casefold() != source.name.casefold():
                             with tempfile.TemporaryDirectory(
@@ -3722,11 +3738,14 @@ class MigrationEngine:
                                     include_outlook_files=True,
                                 )
                                 staged_file = Path(staging) / source.name
-                                if staged_file.is_file():
-                                    shutil.move(
-                                        str(staged_file),
-                                        _windows_long_path(target_file, force=True),
+                                if not staged_file.is_file():
+                                    raise OSError(
+                                        "Robocopy no dejó el PST en la carpeta temporal."
                                     )
+                                shutil.move(
+                                    str(staged_file),
+                                    _windows_long_path(target_file, force=True),
+                                )
                         else:
                             self._robocopy(
                                 source.parent,
@@ -3734,9 +3753,32 @@ class MigrationEngine:
                                 files=[source.name],
                                 include_outlook_files=True,
                             )
+                        if not target_file.is_file():
+                            raise OSError(
+                                "Robocopy no dejó el PST en la carpeta del paquete."
+                            )
+                        copied_hash = hashlib.sha256()
+                        with open(
+                            _windows_long_path(target_file, force=True), "rb",
+                        ) as stream:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                copied_hash.update(chunk)
+                        if copied_hash.hexdigest() != digest:
+                            raise OSError(
+                                "El PST copiado no coincide con el archivo de origen."
+                            )
                     except OSError as exc:
+                        if target_file is not None and target_file.is_file():
+                            try:
+                                target_file.unlink()
+                            except OSError as cleanup_error:
+                                exc = OSError(
+                                    "{} Además, no se pudo retirar la copia parcial: {}"
+                                    .format(exc, cleanup_error)
+                                )
                         walk_issues.append((source, exc))
                         continue
+                    seen_pst_hashes.add(digest)
                     found += 1
                     selected_for_copy += 1
         self.log(

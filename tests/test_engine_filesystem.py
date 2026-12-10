@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -1254,6 +1255,11 @@ class CopyResilienceTests(unittest.TestCase):
                 )
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
 
+            def copy_selected(source, destination, files=None, **_kwargs):
+                Path(destination).mkdir(parents=True, exist_ok=True)
+                for filename in files or []:
+                    shutil.copy2(Path(source) / filename, Path(destination) / filename)
+
             report = {"perfiles_correo": {"outlook": [{"registro": detected_key}]}}
             with (
                 patch("migration_app.engine.subprocess.run", side_effect=registry_command),
@@ -1261,7 +1267,7 @@ class CopyResilienceTests(unittest.TestCase):
                     "migration_app.engine.offline_hive",
                     return_value=self._mounted_test_hive(),
                 ) as mount_hive,
-                patch.object(engine, "_robocopy") as robocopy,
+                patch.object(engine, "_robocopy", side_effect=copy_selected) as robocopy,
             ):
                 engine._copy_outlook(report)
 
@@ -1306,6 +1312,12 @@ class CopyResilienceTests(unittest.TestCase):
             duplicate.write_bytes(b"same pst")
             appdata_pst = outlook / "mailbox.pst"
             appdata_pst.write_bytes(b"mailbox")
+            microsoft_appdata_pst = (
+                profile / "AppData" / "Local" / "Microsoft" / "Office" / "Outlook"
+                / "Mailbox" / "mail.pst"
+            )
+            microsoft_appdata_pst.parent.mkdir(parents=True)
+            microsoft_appdata_pst.write_bytes(b"microsoft appdata")
             (outlook / "cache.ost").write_bytes(b"ost cache")
             (cache / "cached.pst").write_bytes(b"cache pst")
             roaming_pst = (
@@ -1323,9 +1335,18 @@ class CopyResilienceTests(unittest.TestCase):
             program_files_pst.parent.mkdir(parents=True)
             program_files_pst.write_bytes(b"program")
             engine = self._engine(source, profile, root / "output")
+
+            def copy_selected(source_dir, destination, files=None, **_kwargs):
+                Path(destination).mkdir(parents=True, exist_ok=True)
+                for filename in files or []:
+                    shutil.copy2(
+                        Path(source_dir) / filename,
+                        Path(destination) / filename,
+                    )
+
             with (
                 patch.object(engine, "_export_outlook_registry_profiles"),
-                patch.object(engine, "_robocopy") as robocopy,
+                patch.object(engine, "_robocopy", side_effect=copy_selected) as robocopy,
             ):
                 engine._copy_outlook({"perfiles_correo": {"outlook": []}})
 
@@ -1343,14 +1364,46 @@ class CopyResilienceTests(unittest.TestCase):
             {
                 documents / "archive.pst",
                 appdata_pst,
+                microsoft_appdata_pst,
                 roaming_pst,
                 outside_profile_pst,
+                program_files_pst,
             },
         )
         pst_output = root / "output" / "05_Outlook_Certificados" / "Archivos_PST"
         self.assertTrue(all(
             call.args[1] == pst_output or pst_output in call.args[1].parents
             for call in pst_calls
+        ))
+
+    def test_outlook_collection_skips_inaccessible_defender_tree_without_losing_other_psts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            pst = source / "Archives" / "kept.pst"
+            pst.parent.mkdir(parents=True)
+            pst.write_bytes(b"kept")
+            protected = (
+                source / "ProgramData" / "Microsoft"
+                / "Windows Defender Advanced Threat Protection"
+            )
+            protected.mkdir(parents=True)
+            engine = self._engine(source, profile, root / "output")
+
+            with (
+                patch.object(engine, "_export_outlook_registry_profiles"),
+                patch.object(engine, "_robocopy") as robocopy,
+            ):
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+        self.assertTrue(any(
+            pst.name in call.kwargs.get("files", [])
+            for call in robocopy.call_args_list
+        ))
+        self.assertFalse(any(
+            protected.name in str(call.args[0])
+            for call in robocopy.call_args_list
         ))
 
     def test_outlook_size_estimate_includes_psts_outside_profile_but_not_ost_or_cache(self):

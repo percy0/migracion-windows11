@@ -854,8 +854,7 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
   $results = [System.Collections.Generic.List[object]]::new()
   $packagePath = [IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
   $excludedDirectories = @(
-    'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)',
-    'Archivos de programa', 'Archivos de programa (x86)', '$Recycle.Bin',
+    'Windows', 'Windows.old', '$Recycle.Bin',
     'System Volume Information', 'Recovery', 'PerfLogs', 'Config.Msi',
     'Cache', 'Cache2', 'Caches', 'OfflineCache', 'StartupCache', 'Code Cache',
     'GPUCache', 'ShaderCache', 'Shader-Cache', 'DawnCache', 'CacheStorage',
@@ -907,8 +906,7 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
 }
 function Get-PackagePstFiles([string]$PackageRoot, $PackageFiles) {
   $excludedDirectories = @(
-    'Windows', 'Windows.old', 'Program Files', 'Program Files (x86)',
-    'Archivos de programa', 'Archivos de programa (x86)', '$Recycle.Bin',
+    'Windows', 'Windows.old', '$Recycle.Bin',
     'System Volume Information', 'Recovery', 'PerfLogs', 'Config.Msi',
     'Cache', 'Cache2', 'Caches', 'OfflineCache', 'StartupCache', 'Code Cache',
     'GPUCache', 'ShaderCache', 'Shader-Cache', 'DawnCache', 'CacheStorage',
