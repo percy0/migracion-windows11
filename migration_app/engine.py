@@ -85,6 +85,11 @@ COPY_BLOCKS = (
     ("outlook", "Outlook y certificados"),
 )
 APPDATA_SCOPES = ("Local", "Roaming", "LocalLow")
+OUTLOOK_APPDATA_RELATIVE_PATHS = (
+    Path("Local/Microsoft/Outlook"),
+    Path("Roaming/Microsoft/Signatures"),
+    Path("Roaming/Microsoft/Firmas"),
+)
 APPDATA_VENDOR_GROUPS = {"microsoft", "google", "mozilla", "bravesoftware"}
 APPDATA_IGNORED_DIRECTORY_NAMES = {
     "cache", "caches", "code cache", "crashpad", "gpucache",
@@ -1148,62 +1153,6 @@ def _is_reparse_point(path, details=None):
     return bool(attributes & 0x400)
 
 
-def open_browser_password_manager(log):
-    found_browser = False
-    attempted = set()
-    browser_specs = (
-        ("Microsoft Edge", "msedge.exe", "edge://wallet/passwords", (
-            ("PROGRAMFILES(X86)", "Microsoft", "Edge", "Application", "msedge.exe"),
-            ("PROGRAMFILES", "Microsoft", "Edge", "Application", "msedge.exe"),
-            ("LOCALAPPDATA", "Microsoft", "Edge", "Application", "msedge.exe"),
-        )),
-        ("Google Chrome", "chrome.exe", "chrome://password-manager/settings", (
-            ("PROGRAMFILES", "Google", "Chrome", "Application", "chrome.exe"),
-            ("PROGRAMFILES(X86)", "Google", "Chrome", "Application", "chrome.exe"),
-            ("LOCALAPPDATA", "Google", "Chrome", "Application", "chrome.exe"),
-        )),
-        ("Brave", "brave.exe", "brave://password-manager/settings", (
-            ("PROGRAMFILES", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            ("PROGRAMFILES(X86)", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-            ("LOCALAPPDATA", "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
-        )),
-    )
-    for browser_name, executable_name, settings_url, locations in browser_specs:
-        candidates = []
-        executable = shutil.which(executable_name)
-        if executable:
-            candidates.append(Path(executable))
-        for location in locations:
-            base = os.environ.get(location[0])
-            if base:
-                candidates.append(Path(base).joinpath(*location[1:]))
-        for candidate in candidates:
-            candidate_key = os.path.normcase(str(candidate))
-            if candidate_key in attempted:
-                continue
-            attempted.add(candidate_key)
-            if not candidate.is_file():
-                continue
-            found_browser = True
-            try:
-                subprocess.Popen(
-                    [str(candidate), settings_url],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except OSError as exc:
-                log("AVISO: no se pudo abrir {}: {}".format(browser_name, exc))
-                continue
-            log("Ajustes de contraseñas abiertos en {}.".format(browser_name))
-            return True
-    if found_browser:
-        log("AVISO: se detectaron navegadores compatibles, pero no se pudo abrir ninguno.")
-    else:
-        log("AVISO: no se encontró Chrome, Edge ni Brave para abrir los ajustes de contraseñas.")
-    return False
-
-
 def detect_volumes():
     """Unidades accesibles, priorizando discos con un perfil de Windows."""
     drives = []
@@ -1970,10 +1919,7 @@ class MigrationEngine:
                 )
             for relative in (
                 Path("Local/Thunderbird"),
-                Path("Local/Microsoft/Outlook"),
                 Path("Roaming/Thunderbird"),
-                Path("Roaming/Microsoft/Signatures"),
-                Path("Roaming/Microsoft/Firmas"),
             ):
                 total += tree_size(appdata / relative, excluded_paths=(self.destination,))
 
@@ -2032,6 +1978,11 @@ class MigrationEngine:
                 excluded_paths=(self.destination,),
                 report_missing=True,
             )
+            for relative in OUTLOOK_APPDATA_RELATIVE_PATHS:
+                total += tree_size(
+                    self.profile_path / "AppData" / relative,
+                    excluded_paths=(self.destination,),
+                )
 
         if walk_errors:
             self._record_warning_summary(
@@ -3041,10 +2992,7 @@ class MigrationEngine:
                 )
         for relative in (
             Path("Local/Thunderbird"),
-            Path("Local/Microsoft/Outlook"),
             Path("Roaming/Thunderbird"),
-            Path("Roaming/Microsoft/Signatures"),
-            Path("Roaming/Microsoft/Firmas"),
         ):
             if self.cancel_event and self.cancel_event.is_set():
                 return
@@ -3581,6 +3529,16 @@ class MigrationEngine:
             registry_dir,
             report.get("perfiles_correo", {}).get("outlook", []),
         )
+
+        for relative in OUTLOOK_APPDATA_RELATIVE_PATHS:
+            if self.cancel_event and self.cancel_event.is_set():
+                return
+            source = self.profile_path / "AppData" / relative
+            if source.is_dir():
+                self._robocopy(
+                    source,
+                    target / "Datos_Outlook" / relative,
+                )
 
         outlook_files = target / "Archivos_PST_OST"
         excluded = {"cache", "code cache", "temp", "temporary internet files", "windows"}

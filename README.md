@@ -136,8 +136,10 @@ También puedes detectar carpetas adicionales de aplicaciones en `AppData\Local`
 `Roaming` y `LocalLow` y marcar cuáles incluir antes de extraer. Solo se copian
 las que marques. Se omiten ubicaciones conocidas de Windows, cachés, perfiles
 de navegador ya tratados y algunos nombres conocidos de archivos de credenciales;
-las elegidas se restauran en la ruta equivalente del perfil de destino. Las firmas de Outlook se copian desde
-`AppData\Roaming\Microsoft\Signatures` (o `Firmas`) y vuelven a esa misma ruta.
+las elegidas se restauran en la ruta equivalente del perfil de destino. Los
+ajustes de Outlook y las firmas se guardan en
+`05_Outlook_Certificados\Datos_Outlook` y vuelven a sus rutas equivalentes de
+AppData; no se duplican en `04_AppData`.
 No se siguen junctions ni enlaces. No es posible reconocer todos los formatos
 privados de terceros: algunos datos copiados aún podrían contener credenciales o
 tokens, así que revisa el paquete antes de compartirlo.
@@ -156,12 +158,12 @@ archivo que se copia aparecen en **Actividad y resultado**; no se abre una
 ventana de consola. Los archivos duplicados normales se guardan con un nombre
 alternativo. Los archivos permitidos del perfil del navegador reemplazan la
 versión existente y se respaldan en la transacción para que Chrome pueda leer
-los marcadores desde su nombre original. Si el paquete incluye perfiles y hay
-navegadores abiertos, la aplicación detiene la restauración antes de copiar
-archivos y pide cerrar las ventanas del navegador; vuelve a pulsar Restaurar
-cuando estén cerradas. Los procesos de navegador en segundo plano no se
-consideran ventanas abiertas.
-No se cierran navegadores automáticamente.
+los marcadores desde su nombre original. Al terminar el resto de la
+restauración, la aplicación intenta cerrar Chrome, Edge, Brave y Firefox
+normalmente y espera 15 segundos. Si algún proceso sigue activo, pregunta antes
+de forzar su cierre. Si no autorizas el cierre forzado, omite solo esos perfiles
+y conserva lo ya restaurado; puedes importar los marcadores manualmente según
+la guía. Forzar el cierre puede perder sesiones o datos no guardados.
 
 La restauración propone por defecto el usuario actual, pero permite elegir otro
 perfil de Windows existente en el equipo de destino; la aplicación no crea

@@ -48,16 +48,23 @@ Instala o abre el mismo navegador y usa su función de importación:
 - **Firefox:** `about:logins` > menú de tres puntos > **Importar desde un
   archivo**.
 
-Selecciona el CSV correspondiente. Los nombres de los botones pueden variar
-según la versión o las políticas del navegador. Comprueba que puedes iniciar
-sesión en algunos sitios antes de borrar el CSV. Después elimina tanto la copia
-del USB como la del PC y vacía la Papelera.
+La aplicación no abre el navegador ni sus ajustes automáticamente: abre tú el
+navegador y selecciona el CSV correspondiente. Los nombres de los botones
+pueden variar según la versión o las políticas del navegador. Comprueba que
+puedes iniciar sesión en algunos sitios antes de borrar el CSV. Después elimina
+tanto la copia del USB como la del PC y vacía la Papelera.
 
 ## 2. Marcadores o favoritos
 
-El programa copia automáticamente algunos datos de perfil del navegador. La
-exportación HTML es el respaldo manual recomendado si quieres comprobarlos o
-importarlos por separado.
+El programa copia automáticamente algunos datos de perfil del navegador si
+está cerrado durante la fase final de la restauración. Antes de aplicar esos
+archivos, la aplicación intenta cerrar Chrome, Edge, Brave y Firefox
+normalmente y espera 15 segundos. Si algún proceso sigue activo, te pregunta
+antes de forzar el cierre. Forzarlo puede perder sesiones o datos no guardados.
+Si eliges no forzar, se omiten solo los perfiles del navegador y se conserva el
+resto de la restauración; importa entonces los marcadores desde el HTML como se
+indica abajo. La exportación HTML también es el respaldo manual recomendado si
+quieres comprobarlos o importarlos por separado.
 
 ### Exportar en el PC de origen
 
@@ -86,7 +93,8 @@ directamente.
   marcadores desde HTML**.
 
 Selecciona el HTML exportado y comprueba la carpeta de marcadores importados.
-Evita importar el mismo archivo dos veces para no duplicar favoritos.
+Evita importar el mismo archivo dos veces para no duplicar favoritos. La
+aplicación no abre el navegador ni sus ajustes automáticamente.
 
 ## 3. Certificados digitales
 
@@ -126,7 +134,8 @@ válido desde ese certificado.
    lo acepta.
 
 La aplicación de migración puede dejar los PFX en
-`05_Outlook_Certificados`; la importación debe hacerse en la sesión adecuada.
+`05_Outlook_Certificados\Certificados_PFX`; la importación debe hacerse en la
+sesión adecuada.
 
 ## 4. Licencia y activación de Windows
 
@@ -191,9 +200,13 @@ conversaciones.
 ## 6. Perfil y archivos de Outlook
 
 Un perfil de Outlook no es una copia portátil de la cuenta: contiene rutas y
-ajustes ligados al usuario y al equipo. La aplicación puede copiar sus ajustes
-y los archivos Outlook al paquete, pero en el PC nuevo hay que volver a iniciar
-sesión; las contraseñas no se transfieren.
+ajustes ligados al usuario y al equipo. La aplicación separa los elementos de
+Outlook en `05_Outlook_Certificados`: los ajustes de
+`AppData\Local\Microsoft\Outlook` y las firmas de
+`AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
+`Datos_Outlook`, mientras que los PST/OST se guardan bajo `Archivos_PST_OST`.
+No se crea una copia vacía de Outlook en `04_AppData`. En el PC nuevo hay que
+volver a iniciar sesión; las contraseñas no se transfieren.
 
 ### Exportar correo a PST desde Outlook clásico
 
@@ -230,16 +243,21 @@ opciones de PST; usa Outlook clásico o consulta al administrador.
 
 ### Firmas y reglas, si no aparecen
 
-- **Firmas de Outlook clásico:** cierra Outlook, copia la carpeta
-  `%APPDATA%\Microsoft\Signatures` desde el origen al mismo lugar del usuario
-  de destino y vuelve a abrir Outlook. En Outlook nuevo, revisa
-  **Configuración > Cuentas > Firmas** y recréalas si no se sincronizaron.
+- **Firmas de Outlook clásico:** en el paquete abre
+  `05_Outlook_Certificados\Datos_Outlook\Roaming\Microsoft\Signatures` (o
+  `Firmas`). Copia su contenido a `%APPDATA%\Microsoft\Signatures` (o
+  `%APPDATA%\Microsoft\Firmas`) del usuario de destino y vuelve a abrir
+  Outlook. Si la aplicación ya las restauró, no hace falta copiarlas de nuevo.
+  En Outlook nuevo, revisa **Configuración > Cuentas > Firmas** y recréalas si
+  no se sincronizaron.
 - **Reglas:** en Outlook clásico abre **Archivo > Administrar reglas y
   alertas > Opciones > Exportar reglas**. En el destino usa **Importar reglas**
   desde ese mismo menú y revisa que las reglas apuntan al buzón correcto.
 
-La aplicación guarda los PST/OST detectados en el destino Outlook del paquete;
-no hagas una segunda copia manual en otras carpetas del paquete.
+Los ajustes de Outlook clásico, las firmas y los PST/OST quedan agrupados en
+`05_Outlook_Certificados`. Si Outlook no reconoce los ajustes restaurados,
+configura una cuenta/perfil nuevo y vuelve a iniciar sesión; no hagas una
+segunda copia manual en otras carpetas del paquete.
 
 ## 7. Configuración de red del PC
 

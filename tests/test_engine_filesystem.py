@@ -1083,6 +1083,37 @@ class CopyResilienceTests(unittest.TestCase):
 
         robocopy.assert_not_called()
 
+    def test_outlook_appdata_is_grouped_under_outlook_package_section(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            profile = root / "Users" / "Alice"
+            source_paths = (
+                Path("Local/Microsoft/Outlook"),
+                Path("Roaming/Microsoft/Signatures"),
+                Path("Roaming/Microsoft/Firmas"),
+            )
+            for relative in source_paths:
+                source = profile / "AppData" / relative
+                source.mkdir(parents=True)
+                (source / "data.dat").write_bytes(b"data")
+            package = root / "package"
+            engine = self._engine(root, profile, package)
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_appdata()
+                robocopy.assert_not_called()
+
+                with patch.object(engine, "_export_outlook_registry_profiles"):
+                    engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+        self.assertEqual(
+            {call.args[1] for call in robocopy.call_args_list},
+            {
+                package / "05_Outlook_Certificados" / "Datos_Outlook" / relative
+                for relative in source_paths
+            },
+        )
+
     def test_browser_scan_ignores_firefox_background_tasks_profile(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
