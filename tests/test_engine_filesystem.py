@@ -1376,7 +1376,7 @@ class CopyResilienceTests(unittest.TestCase):
             for call in pst_calls
         ))
 
-    def test_outlook_collection_skips_inaccessible_defender_tree_without_losing_other_psts(self):
+    def test_outlook_collection_and_size_estimate_exclude_defender_trees(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "D"
@@ -1384,16 +1384,26 @@ class CopyResilienceTests(unittest.TestCase):
             pst = source / "Archives" / "kept.pst"
             pst.parent.mkdir(parents=True)
             pst.write_bytes(b"kept")
-            protected = (
+            protected_paths = (
                 source / "ProgramData" / "Microsoft"
-                / "Windows Defender Advanced Threat Protection"
+                / "Windows Defender Advanced Threat Protection",
+                source / "Program Files" / "Windows Defender Advanced Threat Protection",
             )
-            protected.mkdir(parents=True)
+            for protected in protected_paths:
+                protected.mkdir(parents=True)
             engine = self._engine(source, profile, root / "output")
+            real_walk = os.walk
+            visited_paths = []
+
+            def track_walk(path, **kwargs):
+                for current, directories, filenames in real_walk(path, **kwargs):
+                    visited_paths.append(Path(current))
+                    yield current, directories, filenames
 
             with (
                 patch.object(engine, "_export_outlook_registry_profiles"),
                 patch.object(engine, "_robocopy") as robocopy,
+                patch("migration_app.engine.os.walk", side_effect=track_walk),
             ):
                 engine._copy_outlook({"perfiles_correo": {"outlook": []}})
 
@@ -1401,10 +1411,15 @@ class CopyResilienceTests(unittest.TestCase):
             pst.name in call.kwargs.get("files", [])
             for call in robocopy.call_args_list
         ))
-        self.assertFalse(any(
-            protected.name in str(call.args[0])
-            for call in robocopy.call_args_list
-        ))
+        for protected in protected_paths:
+            self.assertFalse(any(
+                protected == visited or protected in visited.parents
+                for visited in visited_paths
+            ))
+            self.assertFalse(any(
+                protected == call.args[0] or protected in call.args[0].parents
+                for call in robocopy.call_args_list
+            ))
 
     def test_outlook_size_estimate_includes_psts_outside_profile_but_not_ost_or_cache(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1423,6 +1438,12 @@ class CopyResilienceTests(unittest.TestCase):
             (external / "other.pst").write_bytes(b"1234567")
             (external / "cache.ost").write_bytes(b"not counted")
             (outlook_cache / "cached.pst").write_bytes(b"not counted")
+            defender_pst = (
+                source / "Program Files" / "Windows Defender Advanced Threat Protection"
+                / "Classification" / "Configuration" / "internal.pst"
+            )
+            defender_pst.parent.mkdir(parents=True)
+            defender_pst.write_bytes(b"not migrated")
             engine = self._engine(source, profile, root / "output")
             engine.blocks = {"outlook": True}
 
