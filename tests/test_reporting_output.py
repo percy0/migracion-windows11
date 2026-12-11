@@ -812,6 +812,37 @@ class OutlookCompatibilityPolicyTests(unittest.TestCase):
         self.assertTrue(all(name.casefold().endswith(".pst") for name in destinations))
         self.assertTrue(any("Archivos_PST_OST" in item["origen"] for item in items))
 
+    def test_psts_in_preserved_profile_and_outlook_paths_are_found_without_archive_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            profile_pst = (
+                package / "03_Perfil" / "Alice" / "Documents"
+                / "Archivos de Outlook" / "archivo.pst"
+            )
+            appdata_pst = (
+                package / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook" / "buzon.pst"
+            )
+            profile_pst.parent.mkdir(parents=True)
+            appdata_pst.parent.mkdir(parents=True)
+            profile_pst.write_bytes(b"profile pst")
+            appdata_pst.write_bytes(b"appdata pst")
+            archive_dir = (
+                package / "05_Outlook_Certificados" / "Archivos_PST"
+            )
+
+            items = _collect_pst_package_items(package, archive_dir)
+            expected_origins = {
+                str(profile_pst.relative_to(package)),
+                str(appdata_pst.relative_to(package)),
+            }
+            self.assertFalse(archive_dir.exists())
+
+        self.assertEqual(
+            {item["origen"] for item in items},
+            expected_origins,
+        )
+
 
 class BrowserProfilePolicyTests(unittest.TestCase):
     def test_office_2007_package_marks_legacy_version_and_keeps_pst_restore_data(self):

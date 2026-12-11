@@ -105,6 +105,9 @@ OUTLOOK_APPDATA_RELATIVE_PATHS = (
     Path("Roaming/Microsoft/Signatures"),
     Path("Roaming/Microsoft/Firmas"),
 )
+OUTLOOK_DOCUMENTS_DIRECTORY_NAMES = {
+    "documents", "documentos",
+}
 APPDATA_VENDOR_GROUPS = {"microsoft", "google", "mozilla", "bravesoftware"}
 APPDATA_IGNORED_DIRECTORY_NAMES = {
     "cache", "caches", "code cache", "crashpad", "gpucache",
@@ -1991,6 +1994,12 @@ class MigrationEngine:
         if self.blocks.get("outlook"):
             pst_excluded_paths = (
                 self.destination,
+                self.profile_path / "AppData" / OUTLOOK_APPDATA_RELATIVE_PATHS[0],
+                *(
+                    self.profile_path / name
+                    for name in OUTLOOK_DOCUMENTS_DIRECTORY_NAMES
+                    if self.blocks.get("profile")
+                ),
                 *(
                     self.source_root / relative
                     for relative in OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS
@@ -2007,14 +2016,6 @@ class MigrationEngine:
                 total += tree_size(
                     self.profile_path / "AppData" / relative,
                     excluded_paths=(self.destination,),
-                    excluded_dirs=(
-                        OUTLOOK_PST_EXCLUDED_DIRS
-                        if relative == Path("Local/Microsoft/Outlook") else ()
-                    ),
-                    excluded_extensions=(
-                        {".pst", ".ost"}
-                        if relative == Path("Local/Microsoft/Outlook") else ()
-                    ),
                 )
 
         if walk_errors:
@@ -2931,15 +2932,25 @@ class MigrationEngine:
                 if self._path_inside_destination(item):
                     self.log("Omitida la carpeta de destino dentro del perfil: " + str(item))
                     continue
+                include_outlook_files = (
+                    lower in OUTLOOK_DOCUMENTS_DIRECTORY_NAMES
+                    or item.suffix.casefold() in {".pst", ".ost"}
+                )
                 if stat.S_ISDIR(details.st_mode):
                     excluded_migration_dirs = self._migration_package_directories(item)
                     self._robocopy(
                         item,
                         target / item.name,
                         exclude_dirs=excluded_migration_dirs,
+                        include_outlook_files=include_outlook_files,
                     )
                 elif stat.S_ISREG(details.st_mode):
-                    self._robocopy(item.parent, target, files=[item.name])
+                    self._robocopy(
+                        item.parent,
+                        target,
+                        files=[item.name],
+                        include_outlook_files=include_outlook_files,
+                    )
             except PermissionError as exc:
                 self._record_permission_failure(item, exc)
             except OSError as exc:
@@ -3571,6 +3582,7 @@ class MigrationEngine:
                 self._robocopy(
                     source,
                     target / "Datos_Outlook" / relative,
+                    include_outlook_files=relative == Path("Local/Microsoft/Outlook"),
                 )
 
         outlook_files = target / "Archivos_PST"
@@ -3645,6 +3657,46 @@ class MigrationEngine:
                 return False
             return stat.S_ISREG(details.st_mode)
 
+        preserved_pst_hashes = set()
+        preserved_pst_roots = [
+            target / "Datos_Outlook" / OUTLOOK_APPDATA_RELATIVE_PATHS[0],
+        ]
+        if self.blocks.get("profile"):
+            preserved_pst_roots.extend(
+                self.destination / "03_Perfil" / self.profile_name / name
+                for name in OUTLOOK_DOCUMENTS_DIRECTORY_NAMES
+            )
+        for preserved_root in preserved_pst_roots:
+            if not preserved_root.is_dir():
+                continue
+            for current, dirs, names in os.walk(
+                _windows_long_path(preserved_root, force=True),
+                onerror=record_walk_error,
+            ):
+                current_path = Path(_strip_windows_long_path(current))
+                dirs[:] = [
+                    name for name in dirs
+                    if is_safe_walk_directory(current_path / name)
+                ]
+                for name in names:
+                    preserved_file = current_path / name
+                    if (
+                        preserved_file.suffix.casefold() != ".pst"
+                        or not is_safe_data_file(preserved_file)
+                    ):
+                        continue
+                    try:
+                        preserved_hash = hashlib.sha256()
+                        with open(
+                            _windows_long_path(preserved_file, force=True), "rb",
+                        ) as stream:
+                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                preserved_hash.update(chunk)
+                    except OSError as exc:
+                        walk_issues.append((preserved_file, exc))
+                        continue
+                    preserved_pst_hashes.add(preserved_hash.hexdigest())
+
         for current, dirs, names in os.walk(
             _windows_long_path(pst_scan_root, force=True),
             onerror=record_walk_error,
@@ -3683,6 +3735,11 @@ class MigrationEngine:
                         digest = source_hash.hexdigest()
                     except OSError as exc:
                         walk_issues.append((source, exc))
+                        continue
+                    if digest in preserved_pst_hashes:
+                        if digest not in seen_pst_hashes:
+                            seen_pst_hashes.add(digest)
+                            found += 1
                         continue
                     if digest in seen_pst_hashes:
                         continue
@@ -3783,8 +3840,9 @@ class MigrationEngine:
                     found += 1
                     selected_for_copy += 1
         self.log(
-            "Archivos PST recopilados: {}; los OST se omiten porque son cachés "
-            "de correo y no se restauran en Documentos.".format(found)
+            "Archivos PST recopilados para importación: {}. Los PST/OST de las "
+            "rutas conocidas de Outlook también se conservan en su ubicación "
+            "relativa dentro del paquete.".format(found)
         )
         trace_token = self.tracer.begin_step(
             "Resultado de archivos PST de Outlook",
@@ -3795,7 +3853,8 @@ class MigrationEngine:
             trace_token,
             detail=(
                 "Archivos PST seleccionados para copia mediante Robocopy: {}. "
-                "Los archivos OST se omiten por ser cachés."
+                "Los archivos de datos de las rutas conocidas se conservan "
+                "también en su estructura original."
             ).format(selected_for_copy),
         )
         self.log(
