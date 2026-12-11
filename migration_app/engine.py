@@ -29,6 +29,7 @@ from .reporting import (
     write_report,
 )
 from .support_scripts import (
+    CHROMIUM_CACHE_DIRECTORIES,
     CHROMIUM_PROFILE_FILES,
     FIREFOX_CACHE_DIRECTORIES,
     FIREFOX_PROFILE_FILES,
@@ -1007,13 +1008,17 @@ class MigrationError(Exception):
     pass
 
 
-def is_locked_system_file(path):
-    """Indica si una ruta es una hive del Registro o un archivo de sistema bloqueado."""
+def _is_windows_config_tree(path):
     parts = tuple(part.casefold() for part in PureWindowsPath(str(path)).parts)
-    if any(
+    return any(
         parts[index:index + 3] == ("windows", "system32", "config")
         for index in range(max(0, len(parts) - 2))
-    ):
+    )
+
+
+def is_locked_system_file(path):
+    """Indica si una ruta es una hive del Registro o un archivo de sistema bloqueado."""
+    if _is_windows_config_tree(path):
         return True
 
     name = Path(path).name.casefold()
@@ -1938,7 +1943,7 @@ class MigrationEngine:
                     excluded_dirs=cache_names,
                     excluded_paths=(
                         self.destination,
-                        google_root / "Chrome" / "User Data",
+                        google_root / "Chrome",
                     ),
                 )
             for relative in (
@@ -1957,28 +1962,19 @@ class MigrationEngine:
                 )
 
             for browser_root in (
-                appdata / "Local/Google/Chrome/User Data",
-                appdata / "Local/Microsoft/Edge/User Data",
-                appdata / "Local/BraveSoftware/Brave-Browser/User Data",
+                appdata / "Local/Google/Chrome",
+                appdata / "Local/Microsoft/Edge",
+                appdata / "Local/BraveSoftware/Brave-Browser",
             ):
                 if scan_is_dir(browser_root):
-                    try:
-                        browser_profiles = Path(
-                            _windows_long_path(browser_root),
-                        ).iterdir()
-                        for profile in browser_profiles:
-                            if profile.name.casefold().startswith("migracion_"):
-                                continue
-                            if scan_is_dir(profile, include_missing=True):
-                                total += tree_size(
-                                    profile,
-                                    file_names=CHROMIUM_PROFILE_FILES,
-                                    excluded_paths=(self.destination,),
-                                    report_missing=True,
-                                    top_level_files_only=True,
-                                )
-                    except OSError as exc:
-                        record_unreadable(browser_root, exc)
+                    total += tree_size(
+                        browser_root,
+                        excluded_dirs=CHROMIUM_CACHE_DIRECTORIES | {
+                            "application", "installer", "setupmetrics",
+                        },
+                        file_names=CHROMIUM_PROFILE_FILES,
+                        excluded_paths=(self.destination,),
+                    )
             firefox_root = appdata / "Roaming/Mozilla/Firefox"
             total += tree_size(
                 firefox_root / "profiles.ini",
@@ -2491,7 +2487,7 @@ class MigrationEngine:
         if self.cancel_event and self.cancel_event.is_set():
             return
         source, target = Path(source), Path(target)
-        if is_locked_system_file(source):
+        if _is_windows_config_tree(source):
             self.log("Omitido archivo del sistema o hive del Registro: " + str(source))
             return
         try:
@@ -2511,7 +2507,10 @@ class MigrationEngine:
             self._record_permission_failure(source, exc)
             return
         if not source_is_dir:
-            self.log("Omitido (no existe): " + str(source))
+            if is_locked_system_file(source):
+                self.log("Omitido archivo del sistema o hive del Registro: " + str(source))
+            else:
+                self.log("Omitido (no existe): " + str(source))
             return
         Path(_windows_long_path(target, force=True)).mkdir(parents=True, exist_ok=True)
         copy_mode = "/ZB" if is_admin() else "/Z"
@@ -2519,9 +2518,13 @@ class MigrationEngine:
             "robocopy.exe",
             _strip_windows_long_path(_windows_long_path(source, force=True)),
             _strip_windows_long_path(_windows_long_path(target, force=True)),
+        ]
+        if files:
+            command.extend(files)
+        command.extend([
             "/E", copy_mode, "/R:2", "/W:2",
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
-        ]
+        ])
         excluded_files = list(LOCKED_SYSTEM_FILE_PATTERNS)
         if not include_outlook_files:
             excluded_files.extend(["*.pst", "*.ost"])
@@ -2554,8 +2557,6 @@ class MigrationEngine:
                 if Path(path).is_absolute() else os.fspath(path)
                 for path in exclude_dirs
             ])
-        if files:
-            command.extend(files)
         self.log("Copiando: " + str(source) + " -> " + str(target))
         trace_token = self.tracer.begin_step(
             "Ejecución de Robocopy",
@@ -2997,10 +2998,10 @@ class MigrationEngine:
         if (appdata / "Local" / "Google").is_dir():
             google_root = appdata / "Local" / "Google"
             google_exclusions = cache_names + [
-                google_root / "Chrome" / "User Data",
+                google_root / "Chrome",
             ]
             excluded_names = {name.casefold() for name in cache_names}
-            excluded_user_data = _path_key(google_root / "Chrome" / "User Data")
+            excluded_chrome_root = _path_key(google_root / "Chrome")
             has_copyable_files = False
 
             def on_google_walk_error(error):
@@ -3018,7 +3019,7 @@ class MigrationEngine:
                     child = current_path / name
                     if name.casefold() in excluded_names:
                         continue
-                    if _path_key(child) == excluded_user_data:
+                    if _path_key(child) == excluded_chrome_root:
                         continue
                     kept_directories.append(name)
                 directories[:] = kept_directories
@@ -3078,7 +3079,6 @@ class MigrationEngine:
                 "archivo de perfil no encontrado",
                 "archivo de perfil firefox no encontrado",
                 "punto de reanálisis omitido",
-                "no se encontraron perfiles chromium compatibles",
                 "no se encontraron perfiles compatibles",
             )):
                 return
@@ -3143,47 +3143,122 @@ class MigrationEngine:
             )
 
         chromium_roots = (
-            ("Chrome", appdata / "Local" / "Google" / "Chrome" / "User Data"),
-            ("Edge", appdata / "Local" / "Microsoft" / "Edge" / "User Data"),
-            ("Brave", appdata / "Local" / "BraveSoftware" / "Brave-Browser" / "User Data"),
+            (
+                "Chrome",
+                appdata / "Local" / "Google" / "Chrome",
+                appdata / "Local" / "Google" / "Chrome" / "User Data",
+            ),
+            (
+                "Edge",
+                appdata / "Local" / "Microsoft" / "Edge",
+                appdata / "Local" / "Microsoft" / "Edge" / "User Data",
+            ),
+            (
+                "Brave",
+                appdata / "Local" / "BraveSoftware" / "Brave-Browser",
+                appdata / "Local" / "BraveSoftware" / "Brave-Browser" / "User Data",
+            ),
         )
-        for browser, root in chromium_roots:
+        chromium_scan_excluded = CHROMIUM_CACHE_DIRECTORIES | {
+            "application", "installer", "setupmetrics",
+        }
+
+        def copy_chromium_profile(profile, browser_target, seen_targets):
+            if (
+                profile.name.casefold().startswith("migracion_")
+                or not scan_directory(profile)
+                or self._path_inside_destination(profile)
+            ):
+                return 0
+            profile_files = {
+                item.name.casefold(): item
+                for item in scan_children(profile)
+            }
+            safe_files = {name.casefold() for name in CHROMIUM_PROFILE_FILES}
+            if not safe_files.intersection(profile_files):
+                return 0
+            profile_target_name = profile.name
+            target_base_name = profile_target_name
+            suffix = 2
+            while profile_target_name.casefold() in seen_targets:
+                if suffix == 2:
+                    profile_target_name = "{}_{}".format(
+                        profile.parent.name, target_base_name,
+                    )
+                else:
+                    profile_target_name = "{}_{}_{}".format(
+                        profile.parent.name, target_base_name, suffix,
+                    )
+                suffix += 1
+            seen_targets.add(profile_target_name.casefold())
+            profile_target = browser_target / profile_target_name
+            copied_files = 0
+            for filename in CHROMIUM_PROFILE_FILES:
+                source = profile_files.get(filename.casefold())
+                if source is None:
+                    record_scan_issue(
+                        profile / filename,
+                        "archivo de perfil no encontrado",
+                    )
+                    continue
+                if scan_file(source) and not self._path_inside_destination(source):
+                    self._robocopy(profile, profile_target, files=[filename])
+                    copied_files += 1
+            return copied_files
+
+        for browser, app_root, user_data_root in chromium_roots:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             copied = 0
-            if scan_directory(root):
-                profile_count = 0
-                for profile in sorted(scan_children(root), key=lambda item: item.name.casefold()):
+            seen_targets = set()
+            browser_target = target / "Navegadores" / browser
+            if scan_directory(user_data_root):
+                for profile in sorted(
+                    scan_children(user_data_root),
+                    key=lambda item: item.name.casefold(),
+                ):
                     if self.cancel_event and self.cancel_event.is_set():
                         break
-                    if profile.name.casefold().startswith("migracion_"):
-                        record_scan_issue(profile, "paquete de migración previo omitido")
-                        continue
-                    if not scan_directory(profile) or self._path_inside_destination(profile):
-                        continue
-                    profile_files = {
-                        item.name.casefold(): item
-                        for item in scan_children(profile)
-                    }
+                    copied += copy_chromium_profile(
+                        profile, browser_target, seen_targets,
+                    )
+            if copied == 0 and scan_directory(app_root):
+                for current, dirs, names in os.walk(
+                    _windows_long_path(app_root, force=True),
+                    onerror=record_walk_error,
+                ):
+                    if self.cancel_event and self.cancel_event.is_set():
+                        break
+                    current_path = Path(_strip_windows_long_path(current))
+                    kept_dirs = []
+                    for name in dirs:
+                        child = current_path / name
+                        if (
+                            name.casefold() in chromium_scan_excluded
+                            or name.casefold().startswith("migracion_")
+                            or not scan_directory(child)
+                        ):
+                            continue
+                        kept_dirs.append(name)
+                    dirs[:] = kept_dirs
                     if not set(name.casefold() for name in CHROMIUM_PROFILE_FILES).intersection(
-                        profile_files,
+                        name.casefold() for name in names
                     ):
                         continue
-                    profile_count += 1
-                    profile_target = target / "Navegadores" / browser / profile.name
-                    for filename in CHROMIUM_PROFILE_FILES:
-                        source = profile_files.get(filename.casefold())
-                        if source is None:
-                            record_scan_issue(
-                                profile / filename,
-                                "archivo de perfil no encontrado",
-                            )
-                            continue
-                        if scan_file(source) and not self._path_inside_destination(source):
-                            self._robocopy(profile, profile_target, files=[filename])
-                            copied += 1
-                if profile_count == 0:
-                    record_scan_issue(root, "no se encontraron perfiles Chromium compatibles")
+                    copied += copy_chromium_profile(
+                        current_path, browser_target, seen_targets,
+                    )
+            if copied == 0:
+                if scan_directory(app_root):
+                    record_scan_issue(
+                        app_root,
+                        "no se encontraron perfiles Chromium compatibles",
+                    )
+                else:
+                    self.log(
+                        "{}: no se encontró el directorio de datos {}."
+                        .format(browser, user_data_root)
+                    )
             self.log("{}: {} archivo(s) de perfil copiados.".format(browser, copied))
 
         if self.cancel_event and self.cancel_event.is_set():

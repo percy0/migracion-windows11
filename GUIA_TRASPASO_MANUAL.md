@@ -65,6 +65,11 @@ Si eliges no forzar, se omiten solo los perfiles del navegador y se conserva el
 resto de la restauración; importa entonces los marcadores desde el HTML como se
 indica abajo. La exportación HTML también es el respaldo manual recomendado si
 quieres comprobarlos o importarlos por separado.
+Durante la extracción busca perfiles de Chrome, Edge y Brave tanto en
+`User Data` como en otras subcarpetas de datos de cada navegador, y copia todos
+los perfiles compatibles que encuentre; Firefox se busca por separado. Si ve
+la carpeta del navegador pero no encuentra archivos de perfil compatibles,
+deja un aviso con la ruta revisada en el resumen.
 
 ### Exportar en el PC de origen
 
