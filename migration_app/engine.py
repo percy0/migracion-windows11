@@ -58,6 +58,7 @@ OUTLOOK_PST_EXCLUDED_DIRS = {
 }
 OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS = (
     Path("ProgramData/Microsoft/Windows Defender Advanced Threat Protection"),
+    Path("Program Files/Windows Defender Advanced Threat Protection"),
 )
 PROFILE_STANDARD = {
     "appdata", "application data", "cookies", "local settings", "ntuser.dat",

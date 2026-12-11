@@ -143,7 +143,7 @@ class StartupElevationTests(unittest.TestCase):
 
         relaunch.assert_called_once_with()
         flet_run.assert_not_called()
-    def test_failed_or_cancelled_elevation_starts_flet_without_retry(self):
+    def test_failed_or_cancelled_elevation_does_not_start_flet(self):
         tracer = _mock_step_tracer()
         with (
             patch("migration_app.ui.platform.system", return_value="Windows"),
@@ -155,7 +155,8 @@ class StartupElevationTests(unittest.TestCase):
             run()
 
         relaunch.assert_called_once_with()
-        flet_run.assert_called_once()
+        flet_run.assert_not_called()
+        tracer.record_issue.assert_called_once()
 
     def test_non_windows_starts_flet_without_elevation_checks(self):
         tracer = _mock_step_tracer()

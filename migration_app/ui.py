@@ -3802,11 +3802,14 @@ def run():
                 )
                 return
             tracer.record_issue(
-                "aviso",
-                "El relanzamiento no se completó; UAC pudo cancelarse o fallar la elevación.",
+                "error",
+                "No se pudo iniciar con privilegios de administrador; UAC pudo cancelarse "
+                "o fallar la elevación. La aplicación no continuará para evitar una copia "
+                "incompleta.",
                 step="Solicitud de elevación UAC",
                 operation="relaunch_as_admin",
             )
+            return
         with tracer.step("Inicio de la interfaz Flet", operation="ft.run"):
             ft.run(
                 main,
