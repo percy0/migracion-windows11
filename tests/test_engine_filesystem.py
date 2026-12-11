@@ -561,6 +561,95 @@ class CopyResilienceTests(unittest.TestCase):
             )
             self.assertNotIn("Migracion_*", picture_call.kwargs["exclude_dirs"])
 
+    def test_outlook_mail_files_are_copied_from_known_documents_and_appdata_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            documents_outlook = profile / "Documents" / "Archivos de Outlook"
+            appdata_outlook = (
+                profile / "AppData" / "Local" / "Microsoft" / "Outlook"
+            )
+            (documents_outlook / "Subcarpeta").mkdir(parents=True)
+            (appdata_outlook / "RoamCache").mkdir(parents=True)
+            (documents_outlook / "Subcarpeta" / "archivo.pst").write_bytes(b"pst-docs")
+            (documents_outlook / "archivo.ost").write_bytes(b"ost-docs")
+            (appdata_outlook / "buzon.pst").write_bytes(b"pst-appdata")
+            (appdata_outlook / "buzon.ost").write_bytes(b"ost-appdata")
+            (appdata_outlook / "RoamCache" / "stream.dat").write_bytes(b"cache-data")
+            destination = root / "package"
+            engine = self._engine(source, profile, destination)
+            engine.blocks = {"profile": True, "outlook": True}
+
+            def copy_selected(
+                source_dir, target_dir, files=None, include_outlook_files=False,
+                **_kwargs,
+            ):
+                source_dir, target_dir = Path(source_dir), Path(target_dir)
+                selected = (
+                    [source_dir / name for name in files]
+                    if files is not None
+                    else [
+                        Path(current) / name
+                        for current, _, names in os.walk(source_dir)
+                        for name in names
+                    ]
+                )
+                for item in selected:
+                    if (
+                        item.suffix.casefold() in {".pst", ".ost"}
+                        and not include_outlook_files
+                    ):
+                        continue
+                    relative = item.relative_to(source_dir)
+                    output = target_dir / relative
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, output)
+
+            with (
+                patch.object(engine, "_robocopy", side_effect=copy_selected) as robocopy,
+                patch.object(engine, "_export_outlook_registry_profiles"),
+            ):
+                engine._copy_profile()
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            copied_documents = (
+                destination / "03_Perfil" / "Alice" / "Documents"
+                / "Archivos de Outlook"
+            )
+            copied_appdata = (
+                destination / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook"
+            )
+            self.assertEqual(
+                (copied_documents / "Subcarpeta" / "archivo.pst").read_bytes(),
+                b"pst-docs",
+            )
+            self.assertEqual(
+                (copied_documents / "archivo.ost").read_bytes(),
+                b"ost-docs",
+            )
+            self.assertEqual((copied_appdata / "buzon.pst").read_bytes(), b"pst-appdata")
+            self.assertEqual((copied_appdata / "buzon.ost").read_bytes(), b"ost-appdata")
+            self.assertEqual(
+                (copied_appdata / "RoamCache" / "stream.dat").read_bytes(),
+                b"cache-data",
+            )
+            archive = (
+                destination / "05_Outlook_Certificados" / "Archivos_PST"
+                / "buzon.pst"
+            )
+            self.assertFalse(archive.exists())
+            outlook_calls = [
+                call for call in robocopy.call_args_list
+                if Path(call.args[0]) in {profile / "Documents", appdata_outlook}
+            ]
+            self.assertTrue(outlook_calls)
+            self.assertTrue(all(
+                call.kwargs.get("include_outlook_files")
+                for call in outlook_calls
+            ))
+
     def test_robocopy_terminates_and_drains_output_on_cancel(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D" / "Documents"
@@ -1352,7 +1441,7 @@ class CopyResilienceTests(unittest.TestCase):
 
         pst_calls = [
             call for call in robocopy.call_args_list
-            if call.kwargs.get("include_outlook_files")
+            if call.kwargs.get("include_outlook_files") and "files" in call.kwargs
         ]
         copied_sources = {
             Path(call.args[0]) / filename
@@ -1421,7 +1510,7 @@ class CopyResilienceTests(unittest.TestCase):
                 for call in robocopy.call_args_list
             ))
 
-    def test_outlook_size_estimate_includes_psts_outside_profile_but_not_ost_or_cache(self):
+    def test_outlook_size_estimate_includes_files_copied_from_outlook_data_folder(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "D"
@@ -1438,6 +1527,7 @@ class CopyResilienceTests(unittest.TestCase):
             (external / "other.pst").write_bytes(b"1234567")
             (external / "cache.ost").write_bytes(b"not counted")
             (outlook_cache / "cached.pst").write_bytes(b"not counted")
+            (outlook_cache / "mail.ost").write_bytes(b"ost-data")
             defender_pst = (
                 source / "Program Files" / "Windows Defender Advanced Threat Protection"
                 / "Classification" / "Configuration" / "internal.pst"
@@ -1447,7 +1537,11 @@ class CopyResilienceTests(unittest.TestCase):
             engine = self._engine(source, profile, root / "output")
             engine.blocks = {"outlook": True}
 
-            self.assertEqual(engine._estimate_copy_bytes(), 12)
+            engine.blocks = {"outlook": True, "profile": True}
+            self.assertEqual(
+                engine._estimate_copy_bytes(),
+                12 + len(b"not counted") + len(b"ost-data"),
+            )
 
     def test_outlook_collection_keeps_same_name_different_psts_and_deduplicates_content(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -361,9 +361,12 @@ def _file_sha256(path):
 
 def _collect_pst_package_items(destination, outlook_data_dir):
     legacy_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
-    search_roots = [outlook_data_dir]
-    if legacy_dir != outlook_data_dir and legacy_dir.is_dir():
-        search_roots.append(legacy_dir)
+    search_roots = [
+        outlook_data_dir,
+        legacy_dir,
+        destination / "03_Perfil",
+        destination / "05_Outlook_Certificados" / "Datos_Outlook",
+    ]
     entries = []
     used_hashes = set()
     used_names = set()

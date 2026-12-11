@@ -191,8 +191,14 @@ inaccesibles pueden generar avisos. Los duplicados idénticos se consolidan por
 contenido y los PST distintos se conservan, incluso si comparten nombre. En el
 destino se consolidan sin subcarpetas en la carpeta de Outlook dentro de
 Documentos. Se reutiliza `Outlook Files` o `Archivos de Outlook` si ya existe;
-si no, se crea una sola `Archivos de Outlook`. Los `.ost` no se copian porque
-son cachés de correo.
+si no, se crea una sola `Archivos de Outlook`. Además, los `.pst` y `.ost` de
+las carpetas conocidas `Documents`/`Documentos` y
+`AppData\Local\Microsoft\Outlook` se conservan dentro del paquete con su ruta
+relativa original y no se vuelven a copiar a `Archivos_PST`. Los PST hallados
+fuera de esas carpetas se guardan allí si no los incluye otro bloque. La
+restauración busca los PST en ambas ubicaciones. Los `.ost` son solo una copia
+de respaldo: no se importan en el equipo nuevo, donde Outlook debe
+reconstruirlos al iniciar sesión.
 Las firmas clásicas de Outlook se restauran en `%APPDATA%\Microsoft\Signatures`
 (o `Firmas`).
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta
