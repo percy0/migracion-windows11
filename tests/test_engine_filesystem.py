@@ -816,6 +816,51 @@ class CopyResilienceTests(unittest.TestCase):
         self.assertFalse(command[2].startswith("\\\\?\\"))
         self.assertFalse(engine.failures)
 
+    def test_robocopy_places_selected_files_before_options(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "D" / "User Data" / "Default"
+            source.mkdir(parents=True)
+            engine = self._engine(
+                source.parent, source, Path(temporary) / "output",
+            )
+
+            class FakeStdout:
+                closed = False
+
+                def __iter__(self):
+                    return iter(())
+
+                def close(self):
+                    self.closed = True
+
+            class FakeProcess:
+                stdout = FakeStdout()
+
+                def poll(self):
+                    return 1
+
+                def wait(self, timeout=None):
+                    return 1
+
+            with (
+                patch("migration_app.engine.is_admin", return_value=False),
+                patch(
+                    "migration_app.engine.subprocess.Popen",
+                    return_value=FakeProcess(),
+                ) as popen,
+            ):
+                engine._robocopy(
+                    source,
+                    Path(temporary) / "output" / "Documents",
+                    files=["Bookmarks", "History"],
+                )
+
+        command = popen.call_args.args[0]
+        self.assertEqual(command[3:5], ["Bookmarks", "History"])
+        self.assertLess(command.index("History"), command.index("/XF"))
+        self.assertLess(command.index("History"), command.index("/XD"))
+        self.assertFalse(engine.failures)
+
     def test_robocopy_failure_preserves_console_output_in_summary(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "D" / "Documents"
@@ -1040,7 +1085,7 @@ class CopyResilienceTests(unittest.TestCase):
         self.assertNotIn("archivo de perfil no encontrado", warning)
         self.assertFalse(engine.failures)
 
-    def test_google_robocopy_excludes_cache_names_and_chrome_user_data(self):
+    def test_google_robocopy_excludes_cache_names_and_chrome_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "D"
@@ -1079,7 +1124,7 @@ class CopyResilienceTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(any(
-                value.casefold().endswith(r"\google\chrome\user data")
+                value.casefold().endswith(r"\google\chrome")
                 for value in google_exclusions
             ))
             self.assertFalse(any("Downloads" in value for value in google_exclusions))
@@ -1108,6 +1153,76 @@ class CopyResilienceTests(unittest.TestCase):
                 and call.kwargs.get("files") == ["Bookmarks"]
                 for call in robocopy.call_args_list
             ))
+
+    def test_browser_copy_finds_profiles_below_nonstandard_chromium_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            appdata = profile / "AppData"
+            profile_files = {
+                Path("Local/Google/Chrome/Profile 1"): ("Bookmarks", "Preferences"),
+                Path("Local/Microsoft/Edge/Custom Data/Default"): ("History",),
+                Path("Local/BraveSoftware/Brave-Browser/Profile 2"): ("Favicons",),
+            }
+            expected_sources = set()
+            expected_targets = set()
+            for relative, filenames in profile_files.items():
+                browser_profile = appdata / relative
+                browser_profile.mkdir(parents=True)
+                browser = (
+                    "Chrome" if "Google" in relative.parts else
+                    "Edge" if "Microsoft" in relative.parts else "Brave"
+                )
+                for filename in filenames:
+                    source_file = browser_profile / filename
+                    source_file.write_bytes(filename.encode("utf-8"))
+                    expected_sources.add(source_file)
+                    expected_targets.add(
+                        root / "package" / "Navegadores" / browser
+                        / browser_profile.name
+                    )
+            engine = self._engine(source, profile, root / "output")
+            engine.blocks = {"appdata": True}
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_browser_data(appdata, root / "package")
+                estimated_bytes = engine._estimate_copy_bytes()
+
+            copied_sources = {
+                Path(call.args[0]) / filename
+                for call in robocopy.call_args_list
+                for filename in call.kwargs.get("files", [])
+            }
+            copied_targets = {
+                call.args[1] for call in robocopy.call_args_list
+            }
+            expected_bytes = sum(path.stat().st_size for path in expected_sources)
+
+        self.assertEqual(copied_sources, expected_sources)
+        self.assertEqual(copied_targets, expected_targets)
+        self.assertEqual(estimated_bytes, expected_bytes)
+
+    def test_browser_copy_reports_existing_root_without_recognized_profiles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            appdata = profile / "AppData"
+            chrome_root = appdata / "Local" / "Google" / "Chrome"
+            (chrome_root / "Application").mkdir(parents=True)
+            messages = []
+            engine = self._engine(source, profile, root / "output", messages.append)
+
+            with patch.object(engine, "_robocopy") as robocopy:
+                engine._copy_browser_data(appdata, root / "package")
+
+        robocopy.assert_not_called()
+        self.assertTrue(any(
+            "no se encontraron perfiles Chromium compatibles" in message
+            and str(chrome_root) in message
+            for message in messages
+        ))
 
     def test_appdata_discovery_skips_windows_browser_and_already_copied_folders(self):
         with tempfile.TemporaryDirectory() as temporary:
