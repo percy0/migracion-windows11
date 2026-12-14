@@ -1113,6 +1113,19 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             )
             browser_target.parent.mkdir(parents=True)
             browser_target.write_text("previous value", encoding="utf-8")
+            chrome_user_data = browser_target.parents[1]
+            (chrome_user_data / "Local State").write_text(
+                json.dumps({
+                    "profile": {
+                        "info_cache": {
+                            "Default": {"name": "Perfil existente"},
+                        },
+                        "last_used": "Default",
+                    },
+                    "preserved_setting": "keep",
+                }),
+                encoding="utf-8",
+            )
 
             restore_script = RESTORE_PS.replace(
                 "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
@@ -1140,7 +1153,29 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                  / "User Data" / "Default" / "Bookmarks").is_file(),
                 result.stdout + result.stderr,
             )
-
+            chrome_user_data = (
+                target_profile / "AppData" / "Local" / "Google" / "Chrome"
+                / "User Data"
+            )
+            chrome_local_state = json.loads(
+                (chrome_user_data / "Local State").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Profile 1",
+                chrome_local_state["profile"]["info_cache"],
+            )
+            self.assertEqual(
+                chrome_local_state["profile"]["info_cache"]["Default"]["name"],
+                "Perfil existente",
+            )
+            self.assertEqual(
+                chrome_local_state["profile"]["last_used"],
+                "Default",
+            )
+            self.assertEqual(chrome_local_state["preserved_setting"], "keep")
+            self.assertFalse(
+                (browser_root / "Chrome" / "Profile 1" / "Bookmarks").exists(),
+            )
             expected_browser_contents = {}
             browser_target_roots = {
                 "Chrome": Path("Google/Chrome/User Data"),
@@ -1410,8 +1445,11 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn('Read-Host "Contraseña para $relativePfxPath" -AsSecureString', RESTORE_PS)
         self.assertIn("[switch]$NonInteractive", RESTORE_PS)
         self.assertIn("PFX pendiente de importación manual", RESTORE_PS)
-        self.assertIn("Copiando archivo: $Source -> $Target", RESTORE_PS)
-        self.assertIn("Copiado correctamente [$script:CurrentCopyCategory]", RESTORE_PS)
+        self.assertIn("Moviendo archivo: $Source -> $Target", RESTORE_PS)
+        self.assertIn("Move-Item -LiteralPath $Source -Destination $Target", RESTORE_PS)
+        self.assertIn("Restaurado correctamente [$script:CurrentCopyCategory]", RESTORE_PS)
+        self.assertIn("function Register-RestoredChromiumProfiles", RESTORE_PS)
+        self.assertIn("info_cache", RESTORE_PS)
         self.assertIn("fallos_detalle = @($script:FailureMessages.ToArray())", RESTORE_PS)
         self.assertIn("-CertStoreLocation Cert:\\CurrentUser\\My", RESTORE_PS)
         self.assertIn("-Password $password -Exportable", RESTORE_PS)
@@ -1426,7 +1464,7 @@ class RestoreMaterialsTests(unittest.TestCase):
             RESTORE_PS.index("& $restoreBrowserProfilesAction"),
             RESTORE_PS.index("Import-PfxCertificate"),
         )
-        self.assertIn("Copy-RestoreFile $source $target -ReplaceExisting", RESTORE_PS)
+        self.assertIn("Move-RestoreFile $source $target -ReplaceExisting", RESTORE_PS)
         self.assertIn("Marcadores HTML pendientes", RESTORE_PS)
         self.assertNotIn("Start-Process -FilePath", RESTORE_PS)
         self.assertIn("ni se copia al Escritorio", RESTORE_PS)

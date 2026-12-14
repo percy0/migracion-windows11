@@ -995,18 +995,23 @@ class CopyResilienceTests(unittest.TestCase):
                 Path("Local/BraveSoftware/Brave-Browser/User Data"),
             ):
                 browser_root = appdata / relative_root
-                browser_profile = browser_root / "Default"
-                for filename in chromium_names:
-                    file_path = browser_profile / filename
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    file_path.write_text(filename, encoding="utf-8")
-                    if filename in {
-                        "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
-                    }:
-                        expected_sources.add(file_path)
-                cache_file = browser_profile / "Cache" / "Bookmarks"
-                cache_file.parent.mkdir()
-                cache_file.write_text("cache", encoding="utf-8")
+                profile_names = (
+                    ("Default", "Profile 1")
+                    if "Google" in relative_root.parts else ("Default",)
+                )
+                for profile_name in profile_names:
+                    browser_profile = browser_root / profile_name
+                    for filename in chromium_names:
+                        file_path = browser_profile / filename
+                        file_path.parent.mkdir(parents=True, exist_ok=True)
+                        file_path.write_text(filename, encoding="utf-8")
+                        if filename in {
+                            "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
+                        }:
+                            expected_sources.add(file_path)
+                    cache_file = browser_profile / "Cache" / "Bookmarks"
+                    cache_file.parent.mkdir()
+                    cache_file.write_text("cache", encoding="utf-8")
 
             firefox_root = appdata / "Roaming" / "Mozilla" / "Firefox"
             firefox_profile = firefox_root / "Profiles" / "abc.default-release"

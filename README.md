@@ -56,6 +56,9 @@ Al restaurar se ocultan los selectores del disco y perfil antiguos; elige el
 paquete detectado y el perfil de Windows de destino. Si hay varias copias,
 selecciona la correcta; si no aparece, usa **Examinar** y elige la carpeta que
 contiene `06_Scripts_Windows11\Restaurar_Windows11.ps1`.
+La restauración mueve al perfil de destino los archivos que aplica, en vez de
+mantener duplicados en el paquete. Conserva una copia aparte del paquete antes
+de empezar solo si necesitas repetir la restauración.
 
 ### Unidad intermedia (USB / disco externo)
 
@@ -160,7 +163,7 @@ Los archivos permitidos de todos los perfiles detectados de Chrome, Edge,
 Brave y Firefox se guardan en `04_AppData\<usuario>\Navegadores`, manteniendo
 el nombre de cada perfil (`Default`, `Profile 1`, perfiles Firefox, etc.).
 Durante la restauración, el progreso y cada
-archivo que se copia aparecen en **Actividad y resultado**; no se abre una
+archivo que se mueve al destino aparecen en **Actividad y resultado**; no se abre una
 ventana de consola. Los archivos duplicados normales se guardan con un nombre
 alternativo. Los archivos permitidos del perfil del navegador reemplazan la
 versión existente y se respaldan en la transacción para que Chrome pueda leer
@@ -219,9 +222,10 @@ las trazas, diagnósticos ni el JSON del resumen.
 Al restaurar desde la aplicación, si un archivo ya existe en el destino se
 conserva y el restaurado se guarda como `nombre copia.ext` (añade un número si
 ese nombre también existe). **Cancelar tarea** termina el
-archivo actual antes de detener la restauración; no mueve ni elimina los
-archivos del paquete; el resumen indica cuántos se copiaron y permite conservar
-la copia parcial o deshacerla. **Deshacer última restauración** también está
+archivo actual antes de detener la restauración; los archivos ya restaurados se
+han movido al destino y el resto permanece en el paquete. El resumen indica
+cuántos se restauraron y permite conservar la restauración parcial o deshacerla.
+**Deshacer última restauración** también está
 disponible después de completar una restauración: elimina archivos nuevos y
 recupera las versiones reemplazadas. Si un archivo cambió después de la
 restauración, se conserva y se indica en el resumen. El registro y las copias originales para deshacer se

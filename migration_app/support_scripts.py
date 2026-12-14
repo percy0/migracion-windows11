@@ -568,7 +568,7 @@ function Resolve-DuplicateAction([string]$Source, [string]$Target) {
     }
   }
 }
-function Copy-RestoreFile(
+function Move-RestoreFile(
   [string]$Source,
   [string]$Target,
   [switch]$ReplaceExisting
@@ -621,7 +621,7 @@ function Copy-RestoreFile(
       $targetExisted = $false
     }
   }
-  Write-Host "Copiando archivo: $Source -> $Target"
+  Write-Host "Moviendo archivo: $Source -> $Target"
   $parent = Split-Path -Parent $Target
   Ensure-RestoreDirectory $parent
   $backupPath = $null
@@ -642,13 +642,8 @@ function Copy-RestoreFile(
     copia_original = $backupPath
     hash = $sourceHash
   }
-  $temporaryPath = Join-Path $parent ('.traspaso-' + [guid]::NewGuid().ToString('N') + '.tmp')
   $originalAttributes = $null
   try {
-    Copy-Item -LiteralPath $Source -Destination $temporaryPath -Force -ErrorAction Stop
-    $temporaryInfo = Get-Item -LiteralPath $temporaryPath -ErrorAction Stop
-    $temporaryInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
-    $temporaryInfo.Attributes = $sourceInfo.Attributes
     if ($targetExisted) {
       $targetInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
       $originalAttributes = $targetInfo.Attributes
@@ -656,25 +651,95 @@ function Copy-RestoreFile(
         $targetInfo.Attributes = $originalAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
       }
     }
-    Move-Item -LiteralPath $temporaryPath -Destination $Target -Force -ErrorAction Stop
+    Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+    $restoredInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
+    $restoredInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
+    $restoredInfo.Attributes = $sourceInfo.Attributes
     $script:CopiedFileCount++
     if (-not $script:CopyCounts.ContainsKey($script:CurrentCopyCategory)) {
       $script:CopyCounts[$script:CurrentCopyCategory] = 0
     }
     $script:CopyCounts[$script:CurrentCopyCategory]++
-    Write-Host "Copiado correctamente [$script:CurrentCopyCategory]: $Target (total: $script:CopiedFileCount)"
+    Write-Host "Restaurado correctamente [$script:CurrentCopyCategory]: $Target (total: $script:CopiedFileCount)"
   } catch {
     if ($originalAttributes -and (Test-Path -LiteralPath $Target -PathType Leaf)) {
       (Get-Item -LiteralPath $Target).Attributes = $originalAttributes
     }
     throw
+  }
+}
+function Register-RestoredChromiumProfiles(
+  [string]$UserDataRoot,
+  [string[]]$ProfileDirectories
+) {
+  if (-not $ProfileDirectories -or $ProfileDirectories.Count -eq 0) { return }
+  $localStatePath = Join-Path $UserDataRoot 'Local State'
+  if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
+    $state = Get-Content -LiteralPath $localStatePath -Raw -Encoding UTF8 -ErrorAction Stop |
+      ConvertFrom-Json -ErrorAction Stop
+  } else {
+    $state = [pscustomobject]@{}
+  }
+  if ($null -eq $state -or $state -isnot [pscustomobject]) {
+    throw "El archivo Local State no contiene un objeto JSON válido: $localStatePath"
+  }
+  if ($null -eq $state.PSObject.Properties['profile'] -or $null -eq $state.profile) {
+    $state | Add-Member -Force -MemberType NoteProperty -Name profile -Value ([pscustomobject]@{})
+  }
+  $profileState = $state.profile
+  if (
+    $null -eq $profileState.PSObject.Properties['info_cache'] -or
+    $null -eq $profileState.info_cache
+  ) {
+    $profileState | Add-Member -Force -MemberType NoteProperty -Name info_cache -Value ([pscustomobject]@{})
+  }
+  $profileInfo = $profileState.info_cache
+  if ($null -eq $profileInfo -or $profileInfo -isnot [pscustomobject]) {
+    throw "La metadata de perfiles de Chrome no tiene un formato reconocido: $localStatePath"
+  }
+  $addedProfile = $false
+  foreach ($profileDirectory in $ProfileDirectories) {
+    if (
+      [string]::IsNullOrWhiteSpace($profileDirectory) -or
+      $profileDirectory -match '[\\/:*?"<>|]' -or
+      $profileDirectory -in @('.', '..')
+    ) {
+      continue
+    }
+    if ($null -eq $profileInfo.PSObject.Properties[$profileDirectory]) {
+      $profileInfo | Add-Member -MemberType NoteProperty -Name $profileDirectory -Value (
+        [pscustomobject]@{
+          name = $profileDirectory
+          is_using_default_name = $true
+          is_using_default_avatar = $true
+          avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
+        }
+      )
+      $addedProfile = $true
+    }
+  }
+  if (-not $addedProfile) { return }
+  $temporaryPath = Join-Path $UserDataRoot ('.Local State.' + [guid]::NewGuid().ToString('N') + '.tmp')
+  try {
+    $json = ConvertTo-Json -InputObject $state -Depth 100
+    [IO.File]::WriteAllText(
+      $temporaryPath,
+      $json,
+      [Text.UTF8Encoding]::new($false)
+    )
+    Move-RestoreFile $temporaryPath $localStatePath -ReplaceExisting
+    Add-RestoreApplied "Perfiles Chromium registrados en la lista de perfiles: $localStatePath"
   } finally {
-    if (Test-Path -LiteralPath $temporaryPath) {
-      Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+      try {
+        Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+      } catch {
+        Add-RestoreWarning "No se pudo quitar el archivo temporal de Local State $temporaryPath : $_"
+      }
     }
   }
 }
-function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$ExcludedPaths = @()) {
+function Move-RestoreDirectory([string]$Source, [string]$Target, [string[]]$ExcludedPaths = @()) {
   if (Test-RestoreCancellation) { return }
   Ensure-RestoreDirectory $Target
   try {
@@ -701,11 +766,11 @@ function Copy-RestoreDirectory([string]$Source, [string]$Target, [string[]]$Excl
         }
       }
       if (-not $excluded) {
-        Copy-RestoreDirectory $entry.FullName $destination $ExcludedPaths
+        Move-RestoreDirectory $entry.FullName $destination $ExcludedPaths
       }
     } else {
       try {
-        Copy-RestoreFile $entry.FullName $destination
+        Move-RestoreFile $entry.FullName $destination
       } catch {
         Add-RestoreFailure "No se pudo restaurar el archivo $($entry.FullName) en $destination : $_" $destination
       }
@@ -997,7 +1062,7 @@ function Restore-PstFiles($PackageFiles) {
         continue
       }
       $target = Get-UniquePstTarget $outlookTarget $pst $hash
-      Copy-RestoreFile $pst.FullName $target -ReplaceExisting
+      Move-RestoreFile $pst.FullName $target -ReplaceExisting
       if (Test-Path -LiteralPath $target -PathType Leaf) {
         $targetFiles += Get-Item -LiteralPath $target -Force
         $restored++
@@ -1080,7 +1145,7 @@ foreach ($item in $config.carpetas_raiz) {
   if (Test-Path -LiteralPath $source) {
     $target = Join-Path $env:SystemDrive (Split-Path -Leaf $item)
     try {
-      Copy-RestoreDirectory $source $target
+      Move-RestoreDirectory $source $target
     } catch {
       Add-RestoreFailure "No se pudo restaurar la carpeta de raíz $source en $target : $_" $target
     }
@@ -1097,7 +1162,7 @@ foreach ($item in $config.carpetas_usuario) {
       [Environment]::ExpandEnvironmentVariables($item.destino)
     )
     try {
-      Copy-RestoreDirectory $source $target
+      Move-RestoreDirectory $source $target
     } catch {
       Add-RestoreFailure "No se pudo restaurar la carpeta $source en $target : $_" $target
     }
@@ -1111,7 +1176,7 @@ foreach ($item in $config.carpetas_perfil_extra) {
   if (Test-Path -LiteralPath $source) {
     $target = Join-Path $env:USERPROFILE $item.nombre
     try {
-      Copy-RestoreDirectory $source $target
+      Move-RestoreDirectory $source $target
     } catch {
       Add-RestoreFailure "No se pudo restaurar $source en $target : $_" $target
     }
@@ -1124,7 +1189,7 @@ foreach ($item in $config.archivos_usuario) {
   $source = Join-Path $root $item
   if (Test-Path -LiteralPath $source) {
     $target = Join-Path $env:USERPROFILE (Split-Path -Leaf $item)
-    try { Copy-RestoreFile $source $target }
+    try { Move-RestoreFile $source $target }
     catch { Add-RestoreFailure "No se pudo restaurar el archivo de usuario $source en $target : $_" $target }
   } else {
     Add-RestoreWarning "No se encontró el archivo de usuario en el paquete: $source"
@@ -1136,7 +1201,7 @@ foreach ($item in $config.archivos_raiz) {
   $source = Join-Path $root $item
   if (Test-Path -LiteralPath $source) {
     $target = Join-Path $env:SystemDrive (Split-Path -Leaf $item)
-    try { Copy-RestoreFile $source $target }
+    try { Move-RestoreFile $source $target }
     catch { Add-RestoreFailure "No se pudo restaurar el archivo de raíz $source en $target : $_" $target }
   } else {
     Add-RestoreWarning "No se encontró el archivo de raíz en el paquete: $source"
@@ -1282,7 +1347,7 @@ $restoreBrowserProfilesAction = {
         try {
           $targetKey = [System.IO.Path]::GetFullPath($target)
           if ($restoredBrowserTargets.Add($targetKey)) {
-            Copy-RestoreFile $source $target -ReplaceExisting
+            Move-RestoreFile $source $target -ReplaceExisting
           }
         } catch {
           Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
@@ -1300,6 +1365,9 @@ $restoreBrowserProfilesAction = {
       }
       $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
       $targetRoot = Join-Path $base $browser.destino_raiz
+      $restoredChromiumProfiles = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+      )
       foreach ($item in $browser.archivos) {
         if (Test-RestoreCancellation) { break }
         $relativePath = [string]$item.destino_relativo
@@ -1318,7 +1386,9 @@ $restoreBrowserProfilesAction = {
           $allowedPath = (
             $sourceName -ieq $fileName -and
             $browserAllowedFiles[$browserName] -contains $fileName -and
-            $relativeParts.Count -eq 2
+            $relativeParts.Count -eq 2 -and
+            $relativeParts[0] -notin @('.', '..') -and
+            $relativeParts[0] -notmatch '[\\/:*?"<>|]'
           )
         }
         if ($allowedPath -and $relativeParts.Count -gt 1) {
@@ -1339,13 +1409,28 @@ $restoreBrowserProfilesAction = {
           try {
             $targetKey = [System.IO.Path]::GetFullPath($target)
             if ($restoredBrowserTargets.Add($targetKey)) {
-              Copy-RestoreFile $source $target -ReplaceExisting
+              Move-RestoreFile $source $target -ReplaceExisting
+              if (
+                $browserName -in @('Chrome', 'Edge', 'Brave') -and
+                (Test-Path -LiteralPath $target -PathType Leaf)
+              ) {
+                [void]$restoredChromiumProfiles.Add($relativeParts[0])
+              }
             }
           } catch {
             Add-RestoreFailure "No se pudo restaurar el archivo de navegador $source en $target : $_" $target
           }
         } else {
           Add-RestoreWarning "No se encontró el archivo de perfil del navegador en el paquete: $source"
+        }
+      }
+      if ($browserName -in @('Chrome', 'Edge', 'Brave') -and $restoredChromiumProfiles.Count -gt 0) {
+        try {
+          Register-RestoredChromiumProfiles $targetRoot @($restoredChromiumProfiles)
+        } catch {
+          Add-RestoreFailure (
+            "No se pudieron registrar los perfiles de $browserName en su lista de perfiles: $_"
+          ) (Join-Path $targetRoot 'Local State')
         }
       }
     }
@@ -1372,7 +1457,7 @@ foreach ($item in $config.datos_appdata) {
       $excludePaths = @($item.excluir_directorios | ForEach-Object { Join-Path $source $_ })
     }
     try {
-      Copy-RestoreDirectory $source $target $excludePaths
+      Move-RestoreDirectory $source $target $excludePaths
     } catch {
       Add-RestoreFailure "No se pudo restaurar AppData $source en $target : $_" $target
     }
@@ -1626,7 +1711,7 @@ if (-not (Test-RestoreCancellation)) {
 foreach ($category in $script:CopyCounts.Keys) {
   $categoryCount = [int]$script:CopyCounts[$category]
   if ($categoryCount -gt 0) {
-    Add-RestoreApplied "${category}: $categoryCount archivo(s) copiado(s)."
+    Add-RestoreApplied "${category}: $categoryCount archivo(s) restaurado(s)."
   }
 }
 if ($script:CopiedFileCount -gt 0) {
@@ -1656,7 +1741,7 @@ if ($script:TransactionRegistered) {
 }
 $completion | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $script:TransactionDirectory 'estado.json') -Encoding UTF8
 if ($script:Cancelled) {
-  Write-Host "Restauración cancelada después de copiar $script:CopiedFileCount archivo(s). Los archivos de origen no se han movido ni eliminado."
+  Write-Host "Restauración cancelada después de restaurar $script:CopiedFileCount archivo(s). Los archivos ya restaurados se movieron al destino; el resto permanece en el paquete."
 } else {
 Write-Host "Restauración finalizada. Avisos/incidencias: $script:WarningCount."
 Write-Host 'Revise los avisos y vuelva a autenticar correo/navegadores si lo solicitan.'

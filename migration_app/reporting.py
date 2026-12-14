@@ -1944,7 +1944,7 @@ def _manual_guide_steps(report, package_root=None):
         {
             "titulo": "Antes de empezar: elegir paquete y perfil de destino",
             "instrucciones": machine_details + package_details + [
-                "Conserve una copia intacta del paquete. En la aplicación elija Docking > Restaurar datos; seleccione el paquete detectado, el usuario de Windows de destino y marque la confirmación antes de pulsar Restaurar paquete.",
+                "La restauración mueve al destino los archivos restaurados del paquete. Si necesita repetirla, conserve una copia adicional antes de empezar. En la aplicación elija Docking > Restaurar datos; seleccione el paquete detectado, el usuario de Windows de destino y marque la confirmación antes de pulsar Restaurar paquete.",
                 "La búsqueda local muestra carpetas Migracion_* de la raíz del disco del sistema. Si no aparece, pulse Examinar y seleccione la carpeta que contiene 06_Scripts_Windows11\\Restaurar_Windows11.ps1 y restauracion_config.json.",
                 "Durante la restauración no seleccione el disco antiguo ni el perfil de origen: elija el perfil de Windows nuevo donde deben quedar los datos.",
                 "Si no puede usar la aplicación, abra el paquete en el Explorador de archivos y siga los pasos siguientes; copie solo los datos indicados, no toda la carpeta del sistema.",
