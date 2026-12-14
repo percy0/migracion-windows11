@@ -1076,6 +1076,9 @@ function Restore-PstFiles($PackageFiles) {
   }
   Write-Host "Los archivos OST no se copian a Documentos porque son cachés de correo."
 }
+$packagePstFiles = @(Get-PackagePstFiles $root $transferFiles)
+Restore-PstFiles $packagePstFiles
+Write-Host "Los PST quedan consolidados en una única carpeta de Outlook dentro de Documentos; si Outlook solicita reubicar un archivo, reasígnelo en Archivos de datos."
 foreach ($file in $transferFiles) {
   $kind = $null
   if ($file.Extension -ieq '.html' -and $file.Name -match '(?i)(bookmark|marcador|favorit)') {
@@ -1436,9 +1439,6 @@ $restoreBrowserProfilesAction = {
     }
   }
 }
-$packagePstFiles = @(Get-PackagePstFiles $root $transferFiles)
-Restore-PstFiles $packagePstFiles
-Write-Host "Los PST quedan consolidados en una única carpeta de Outlook dentro de Documentos; si Outlook solicita reubicar un archivo, reasígnelo en Archivos de datos."
 $script:CurrentCopyCategory = 'Correo y AppData'
 foreach ($item in $config.datos_appdata) {
   if (Test-RestoreCancellation) { break }

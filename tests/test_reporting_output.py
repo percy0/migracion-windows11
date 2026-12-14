@@ -1085,6 +1085,13 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             program_psts.mkdir(parents=True)
             (program_psts / "legacy.pst").write_bytes(b"program files mailbox")
             (nonstandard_psts / "cache.ost").write_bytes(b"not a PST")
+            profile_pst_directory = (
+                package / "03_Perfil" / "Alice" / "Documents" / "Archivos de Outlook"
+            )
+            profile_pst_directory.mkdir(parents=True)
+            (profile_pst_directory / "profile-mailbox.pst").write_bytes(
+                b"profile mailbox",
+            )
 
             create_support_scripts(
                 package,
@@ -1099,6 +1106,10 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             config = json.loads(
                 (scripts / "restauracion_config.json").read_text(encoding="utf-8"),
             )
+            config["carpetas_usuario"] = [{
+                "origen": "03_Perfil\\Alice\\Documents",
+                "destino": "%USERPROFILE%\\Documents",
+            }]
             target_documents = target_profile / "Documentos"
             target_documents.mkdir(parents=True)
             target_outlook = target_documents / "Outlook Files"
@@ -1209,7 +1220,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             for path, content in expected_browser_contents.items():
                 with self.subTest(path=path):
                     self.assertEqual(path.read_text(encoding="utf-8"), content)
-            self.assertEqual(len(pst_files), 5)
+            self.assertEqual(len(pst_files), 6)
             self.assertEqual(
                 {path.read_bytes() for path in pst_files},
                 {
@@ -1218,8 +1229,10 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                     b"mailbox",
                     b"appdata mailbox",
                     b"program files mailbox",
+                    b"profile mailbox",
                 },
             )
+            self.assertFalse((profile_pst_directory / "profile-mailbox.pst").exists())
             self.assertTrue(any(
                 path.name.startswith("archive_") for path in pst_files
             ), [path.name for path in pst_files])
