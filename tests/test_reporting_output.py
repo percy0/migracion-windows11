@@ -26,6 +26,7 @@ from migration_app.reporting import (
     _format_storage_size,
     _storage_text,
     _thunderbird_profiles,
+    _windows_version_label,
     _write_manual_guide,
     build_report,
     write_report,
@@ -151,6 +152,36 @@ class PowerShellEncodingTests(unittest.TestCase):
         self.assertEqual(
             network["recursos_compartidos"],
             [{"nombre": "Projects", "ruta": r"D:\Projects"}],
+        )
+
+
+class WindowsVersionDetectionTests(unittest.TestCase):
+    def test_build_number_corrects_misleading_windows_product_name(self):
+        self.assertEqual(
+            _windows_version_label(
+                "Windows 10 Pro", "24H2", "26100", 4651, "Client",
+            ),
+            "Windows 11 Pro 24H2 (compilación 26100.4651)",
+        )
+
+    def test_windows_10_release_and_build_are_reported(self):
+        self.assertEqual(
+            _windows_version_label(
+                "Windows 10 Pro", "22H2", "19045", 5737, "Client",
+            ),
+            "Windows 10 Pro 22H2 (compilación 19045.5737)",
+        )
+
+    def test_server_and_older_windows_names_are_not_reclassified_by_build(self):
+        self.assertEqual(
+            _windows_version_label(
+                "Windows Server 2025 Datacenter", "24H2", "26100", "", "Server",
+            ),
+            "Windows Server 2025 Datacenter 24H2 (compilación 26100)",
+        )
+        self.assertEqual(
+            _windows_version_label("Windows 8.1 Pro", "", "9600"),
+            "Windows 8.1 Pro (compilación 9600)",
         )
 
 

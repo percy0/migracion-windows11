@@ -104,6 +104,14 @@ y se puede abrir en cualquier navegador. `02_Programas_No_Microsoft` conserva
 las carpetas copiadas y `inventario.json`; el script de restauración las
 identifica, pero no instala programas.
 
+El botón **Generar informe**, en la parte superior de la aplicación, permite
+crear ese inventario sin extraer ni restaurar archivos. Puedes analizar el PC
+actual o elegir un disco conectado con una instalación de Windows y uno de sus
+perfiles; después seleccionas dónde guardar el informe. La versión de Windows
+se obtiene del registro del sistema analizado y se contrasta con su compilación
+para distinguir Windows 10, Windows 11 y otras ediciones, incluido Windows
+Server.
+
 La aplicación registra pasos y diagnósticos en
 `00_Informe_Equipo\traza_diagnostico.jsonl` y
 `00_Informe_Equipo\DIAGNOSTICO_FALLOS.txt`. Para incluir trazas ampliadas,

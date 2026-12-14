@@ -114,6 +114,116 @@ class LiveProgressTests(unittest.TestCase):
         app.page.run_task.assert_called_once_with(app._progress_clock, 1)
 
 
+class StandaloneReportTests(unittest.TestCase):
+    def test_report_action_uses_current_pc_and_selected_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = MigrationApp.__new__(MigrationApp)
+            app.running = False
+            app.report_source_group = SimpleNamespace(value="current")
+            app.file_picker = SimpleNamespace(
+                get_directory_path=self._directory_picker(temporary),
+            )
+            app.page = SimpleNamespace(pop_dialog=Mock(), run_thread=Mock())
+            app.tracer = SimpleNamespace(clear_issues=Mock())
+            app._begin = Mock()
+            app._safe_path_component = MigrationApp._safe_path_component
+            app._log = Mock()
+
+            with (
+                patch("migration_app.ui.current_profile", return_value=Path("C:/Users/Alice")),
+                patch("migration_app.ui.current_user_name", return_value="Alice"),
+                patch("migration_app.ui.platform.node", return_value="Equipo"),
+                patch("migration_app.ui.time.strftime", return_value="20261214_120000"),
+            ):
+                asyncio.run(app._start_report_only())
+
+        app.tracer.clear_issues.assert_called_once_with()
+        app._begin.assert_called_once_with("Generando informe…")
+        worker, source, profile, username, offline, report_dir = (
+            app.page.run_thread.call_args.args
+        )
+        self.assertEqual(worker, app._report_worker)
+        self.assertEqual(source, Path("C:/"))
+        self.assertEqual(profile, Path("C:/Users/Alice"))
+        self.assertEqual(username, "Alice")
+        self.assertFalse(offline)
+        self.assertEqual(
+            report_dir,
+            Path(temporary) / "Informe_Equipo_20261214_120000",
+        )
+
+    def test_report_action_uses_selected_offline_windows_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = MigrationApp.__new__(MigrationApp)
+            app.running = False
+            app.report_source_group = SimpleNamespace(value="offline")
+            app.report_drive_dropdown = SimpleNamespace(value="D:\\")
+            app.report_profile_dropdown = SimpleNamespace(value="LegacyUser")
+            app.file_picker = SimpleNamespace(
+                get_directory_path=self._directory_picker(temporary),
+            )
+            app.page = SimpleNamespace(pop_dialog=Mock(), run_thread=Mock())
+            app.tracer = SimpleNamespace(clear_issues=Mock())
+            app._begin = Mock()
+            app._safe_path_component = MigrationApp._safe_path_component
+            app._log = Mock()
+            profile_path = Path("D:/Users/LegacyUser")
+
+            with (
+                patch("migration_app.ui.valid_profile_path", return_value=profile_path) as valid,
+                patch("migration_app.ui.platform.node", return_value="Equipo"),
+                patch("migration_app.ui.time.strftime", return_value="20261214_120001"),
+            ):
+                asyncio.run(app._start_report_only())
+
+        valid.assert_called_once_with(
+            "D:\\", "LegacyUser", app._log, tracer=app.tracer,
+        )
+        worker, source, profile, username, offline, _report_dir = (
+            app.page.run_thread.call_args.args
+        )
+        self.assertEqual(worker, app._report_worker)
+        self.assertEqual(source, Path("D:\\"))
+        self.assertEqual(profile, profile_path)
+        self.assertEqual(username, "LegacyUser")
+        self.assertTrue(offline)
+
+    def test_report_worker_generates_report_without_executing_migration(self):
+        app = MigrationApp.__new__(MigrationApp)
+        app._log = Mock()
+        app._transfer_progress = Mock()
+        app._step_progress = Mock()
+        app.cancel_event = threading.Event()
+        app.tracer = SimpleNamespace(
+            record_issue=Mock(),
+            output_paths=Mock(return_value={}),
+            write_diagnostics=Mock(),
+        )
+        app._finish = Mock()
+        engine = Mock()
+        report_dir = Path("C:/reports/standalone")
+
+        with patch("migration_app.ui.MigrationEngine", return_value=engine):
+            app._report_worker(
+                Path("C:/"), Path("C:/Users/Alice"), "Alice",
+                False, report_dir,
+            )
+
+        engine.generate_report_only.assert_called_once_with(report_dir)
+        engine.execute.assert_not_called()
+        app._finish.assert_called_once()
+        self.assertEqual(
+            app._finish.call_args.args[0]["operacion"],
+            "report",
+        )
+
+    @staticmethod
+    def _directory_picker(path):
+        async def pick_directory(**_kwargs):
+            return path
+        return pick_directory
+
+
 class StartupElevationTests(unittest.TestCase):
     def test_windows_admin_starts_flet_without_relaunching(self):
         tracer = _mock_step_tracer()

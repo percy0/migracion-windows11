@@ -594,6 +594,11 @@ class MigrationApp:
             on_click=self._confirm_undo,
             visible=False,
         )
+        self.generate_report_button = ft.OutlinedButton(
+            content="Generar informe",
+            icon=ft.Icons.DESCRIPTION_OUTLINED,
+            on_click=self._open_report_dialog,
+        )
         self.cleanup_button = ft.OutlinedButton(
             content="Borrar datos locales",
             icon=ft.Icons.DELETE_OUTLINE,
@@ -671,6 +676,7 @@ class MigrationApp:
                         spacing=2,
                         expand=True,
                     ),
+                    self.generate_report_button,
                 ],
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
@@ -1879,6 +1885,262 @@ class MigrationApp:
         self._active_operation = "backup"
         self.page.run_thread(self._backup_worker, *params, previous_summary)
 
+    def _open_report_dialog(self, _event=None):
+        self.report_source_group = ft.RadioGroup(
+            value="current",
+            on_change=self._on_report_source_change,
+            content=ft.Column(
+                controls=[
+                    ft.Radio(
+                        value="current",
+                        label="Este PC (Windows iniciado y conectado)",
+                    ),
+                    ft.Radio(
+                        value="offline",
+                        label="Disco conectado con una instalación de Windows (Docking)",
+                    ),
+                ],
+                spacing=4,
+            ),
+        )
+        self.report_drive_dropdown = ft.Dropdown(
+            label="Disco Windows",
+            options=[],
+            on_select=self._on_report_drive_change,
+            expand=True,
+        )
+        self.report_profile_dropdown = ft.Dropdown(
+            label="Perfil de usuario",
+            options=[],
+            expand=True,
+        )
+        self.report_offline_note = ft.Text(
+            "El informe leerá el Windows y perfil seleccionados sin copiar datos.",
+            size=12,
+            color=ft.Colors.BLUE_GREY_600,
+        )
+        self.report_offline_controls = ft.Column(
+            controls=[
+                self.report_drive_dropdown,
+                self.report_profile_dropdown,
+                self.report_offline_note,
+            ],
+            spacing=8,
+            visible=False,
+        )
+        self._refresh_report_drives()
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Generar informe"),
+                content=ft.Container(
+                    content=ft.Column(
+                        controls=[
+                            ft.Text(
+                                "Elige el equipo que se analizará. El informe incluirá "
+                                "inventario del sistema, perfiles y limitaciones detectadas; "
+                                "esta acción no copia ni restaura archivos.",
+                                selectable=True,
+                            ),
+                            self.report_source_group,
+                            self.report_offline_controls,
+                        ],
+                        tight=True,
+                        spacing=12,
+                    ),
+                    width=560,
+                ),
+                actions=[
+                    ft.TextButton(
+                        content="Cancelar",
+                        on_click=lambda _: self.page.pop_dialog(),
+                    ),
+                    ft.FilledButton(
+                        content="Elegir carpeta y generar",
+                        icon=ft.Icons.FOLDER_OPEN,
+                        on_click=self._start_report_only,
+                    ),
+                ],
+                actions_alignment=ft.MainAxisAlignment.END,
+            )
+        )
+
+    def _refresh_report_drives(self):
+        try:
+            volumes = detect_volumes()
+        except OSError as exc:
+            volumes = []
+            self.report_offline_note.value = (
+                "No se pudieron detectar discos: {}".format(exc)
+            )
+        self.report_drive_dropdown.options = [
+            ft.DropdownOption(
+                key=volume,
+                text=(
+                    "{} (Windows detectado)".format(volume)
+                    if has_windows_profile(volume) else volume
+                ),
+            )
+            for volume in volumes
+        ]
+        if self.report_drive_dropdown.value not in volumes:
+            self.report_drive_dropdown.value = volumes[0] if volumes else None
+        self._refresh_report_profiles()
+
+    def _refresh_report_profiles(self):
+        volume = self.report_drive_dropdown.value
+        try:
+            profiles = list_profiles(volume) if volume else []
+        except OSError as exc:
+            profiles = []
+            self.report_offline_note.value = (
+                "No se pudieron leer los perfiles de {}: {}".format(volume, exc)
+            )
+        self.report_profile_dropdown.options = [
+            ft.DropdownOption(key=name, text=name) for name in profiles
+        ]
+        if self.report_profile_dropdown.value not in profiles:
+            self.report_profile_dropdown.value = (
+                profiles[0] if len(profiles) == 1 else None
+            )
+        if not profiles and not self.report_offline_note.value.startswith("No se pudieron"):
+            self.report_offline_note.value = (
+                "No se encontraron perfiles de usuario en el disco seleccionado."
+                if volume else "Conecta un disco con Users o Usuarios para usar el modo Docking."
+            )
+
+    def _on_report_source_change(self, event):
+        offline = event.control.value == "offline"
+        self.report_offline_controls.visible = offline
+        self.page.update()
+
+    def _on_report_drive_change(self, _event):
+        self._refresh_report_profiles()
+        self.page.update()
+
+    async def _start_report_only(self, _event=None):
+        if self.running:
+            return
+        try:
+            if self.report_source_group.value == "offline":
+                volume = (self.report_drive_dropdown.value or "").strip()
+                profile_name = (self.report_profile_dropdown.value or "").strip()
+                if not volume or not profile_name:
+                    raise MigrationError(
+                        "Selecciona un disco Windows y un perfil de usuario."
+                    )
+                profile_path = valid_profile_path(
+                    volume, profile_name, self._log, tracer=self.tracer,
+                )
+                source_root = Path(volume)
+                offline = True
+            else:
+                profile_path = current_profile()
+                profile_name = current_user_name()
+                source_root = Path(profile_path.anchor)
+                offline = False
+        except (MigrationError, OSError) as exc:
+            self._show_error(str(exc))
+            return
+
+        self.page.pop_dialog()
+        try:
+            selected_directory = await self.file_picker.get_directory_path(
+                dialog_title="Seleccione dónde guardar el informe",
+            )
+        except Exception as exc:
+            self._show_error("No se pudo elegir la carpeta del informe: " + str(exc))
+            return
+        if not selected_directory:
+            return
+
+        report_parent = Path(selected_directory)
+        report_name = "Informe_{}_{}".format(
+            self._safe_path_component(platform.node() or "Equipo"),
+            time.strftime("%Y%m%d_%H%M%S"),
+        )
+        report_dir = report_parent / report_name
+        suffix = 2
+        while report_dir.exists():
+            report_dir = report_parent / "{}_{}".format(report_name, suffix)
+            suffix += 1
+
+        self.tracer.clear_issues()
+        self._begin("Generando informe…")
+        self._active_operation = "report"
+        self.page.run_thread(
+            self._report_worker,
+            source_root,
+            profile_path,
+            profile_name,
+            offline,
+            report_dir,
+        )
+
+    def _report_worker(
+        self, source_root, profile_path, profile_name, offline, report_dir,
+    ):
+        try:
+            engine = MigrationEngine(
+                source_root,
+                profile_path,
+                profile_name,
+                report_dir,
+                offline,
+                {},
+                "",
+                self._log,
+                self._transfer_progress,
+                self.cancel_event,
+                tracer=self.tracer,
+                status_callback=self._step_progress,
+            )
+            engine.generate_report_only(report_dir)
+            summary = {
+                "estado": "Completado",
+                "operacion": "report",
+                "origen": str(source_root),
+                "destino": str(report_dir),
+                "bloques": [{
+                    "bloque": "Informe del equipo",
+                    "estado": "Completado",
+                    "detalle": "Inventario guardado sin copiar datos.",
+                }],
+                "fallos": [],
+                "avisos": [],
+                "informe_html": str(report_dir / "INFORME_PC.html"),
+                "informe_txt": str(report_dir / "INFORME_PC.txt"),
+                "informe_json": str(report_dir / "INFORME_PC.json"),
+                "recomendacion_general": "Revise el informe y sus limitaciones.",
+            }
+        except Exception as exc:
+            issue = self.tracer.record_issue(
+                "error",
+                str(exc),
+                step="Generación de informe independiente",
+                path=report_dir,
+                error=exc,
+            )
+            summary = self._fatal_summary(
+                str(source_root),
+                str(report_dir),
+                str(exc),
+                "Comprueba el disco, los permisos y la carpeta de destino del informe.",
+            )
+            summary["operacion"] = "report"
+            summary["fallos"][0]["causa_probable"] = issue["causa_probable"]
+            summary["fallos"][0]["accion_sugerida"] = issue["accion_sugerida"]
+            try:
+                self.tracer.write_diagnostics()
+            except OSError as diagnostic_error:
+                self._log(
+                    "AVISO: no se pudo guardar el diagnóstico: {}".format(
+                        diagnostic_error,
+                    )
+                )
+        summary.update(self.tracer.output_paths())
+        self._finish(summary)
+
     def _start_restore(self):
         self.tracer.clear_issues()
         validation_token = self.tracer.begin_step(
@@ -2073,6 +2335,8 @@ class MigrationApp:
         self.undo_button.disabled = True
         if hasattr(self, "cleanup_button"):
             self.cleanup_button.disabled = True
+        if hasattr(self, "generate_report_button"):
+            self.generate_report_button.disabled = True
         self.progress_region.visible = True
         self.progress_card.visible = True
         self.progress.visible = True
@@ -3313,6 +3577,7 @@ class MigrationApp:
         self._active_operation = None
         for control_name, attributes in (
             ("start_button", {"disabled": False}),
+            ("generate_report_button", {"disabled": False}),
             ("cancel_button", {"visible": False, "disabled": False}),
             ("cleanup_button", {"disabled": False}),
         ):
@@ -3344,11 +3609,13 @@ class MigrationApp:
             status_message = {
                 "backup": "Datos copiados",
                 "restore": "Datos restaurados",
+                "report": "Informe generado",
             }.get(operation, "Proceso completado")
         elif estado == "Completado con avisos":
             status_message = {
                 "backup": "Copia terminada con avisos",
                 "restore": "Restauración terminada con avisos",
+                "report": "Informe generado con avisos",
             }.get(operation, "Proceso completado con avisos")
         elif estado == "Cancelado":
             status_message = "Tarea cancelada"

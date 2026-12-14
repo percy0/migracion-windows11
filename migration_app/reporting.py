@@ -47,6 +47,64 @@ OUTLOOK_OFFICE_VERSION_LABELS = {
 }
 
 
+def _windows_version_label(product, display_version, build, ubr="", installation_type=""):
+    product = " ".join(str(product or "").split())
+    display_version = str(display_version or "").strip()
+    build = str(build or "").strip()
+    ubr = str(ubr or "").strip()
+    installation_type = str(installation_type or "").strip()
+    try:
+        build_number = int(build)
+    except (TypeError, ValueError):
+        build_number = 0
+
+    is_server = (
+        "server" in product.casefold()
+        or installation_type.casefold() == "server"
+    )
+    if build_number >= 10240 and not is_server:
+        detected_name = "Windows 11" if build_number >= 22000 else "Windows 10"
+        if re.match(r"^(?:Microsoft\s+)?Windows\s+(?:10|11)\b", product, re.IGNORECASE):
+            product = re.sub(
+                r"^(?:Microsoft\s+)?Windows\s+(?:10|11)\b",
+                detected_name,
+                product,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        elif not product:
+            product = detected_name
+    elif not product and is_server:
+        product = "Windows Server"
+
+    label_parts = [product] if product else []
+    if display_version and display_version.casefold() not in product.casefold():
+        label_parts.append(display_version)
+    if build:
+        build_label = build + ("." + ubr if ubr else "")
+        label_parts.append("(compilación {})".format(build_label))
+    return " ".join(label_parts)
+
+
+def _windows_version_from_registry(key):
+    values = {}
+    for name in (
+        "ProductName", "DisplayVersion", "ReleaseId", "CurrentBuildNumber",
+        "CurrentBuild", "UBR", "InstallationType",
+    ):
+        try:
+            values[name] = winreg.QueryValueEx(key, name)[0]
+        except OSError:
+            continue
+    return _windows_version_label(
+        values.get("ProductName"),
+        values.get("DisplayVersion") or values.get("ReleaseId"),
+        values.get("CurrentBuildNumber") or values.get("CurrentBuild"),
+        values.get("UBR", ""),
+        values.get("InstallationType", ""),
+    )
+
+
 def _outlook_office_version(registry_path):
     normalized_path = registry_path.casefold()
     for path, _ in OUTLOOK_PROFILE_REGISTRY_PATHS:
@@ -424,15 +482,7 @@ def _offline_os_and_system(source_root, log=None, profile_registry_root=None, tr
                 current = r"Microsoft\Windows NT\CurrentVersion"
                 try:
                     with winreg.OpenKey(software_root, current) as key:
-                        product = str(winreg.QueryValueEx(key, "ProductName")[0])
-                        version = ""
-                        for value_name in ("DisplayVersion", "ReleaseId", "CurrentBuildNumber"):
-                            try:
-                                version = str(winreg.QueryValueEx(key, value_name)[0])
-                                break
-                            except OSError:
-                                continue
-                        output["version_windows"] = " ".join(filter(None, (product, version)))
+                        output["version_windows"] = _windows_version_from_registry(key)
                 except OSError:
                     pass
 
@@ -1407,7 +1457,10 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
         "equipo": offline_data.get("equipo") if is_offline else platform.node(),
         "usuario_ejecucion": os.environ.get("USERNAME", os.environ.get("USER", "")),
         "usuario_origen": username,
-        "sistema_operativo": platform.platform(),
+        "sistema_operativo": (
+            offline_data.get("version_windows", "")
+            if is_offline else platform.platform()
+        ),
         "version_windows": offline_data.get("version_windows", "") if is_offline else "",
         "fecha_informe": datetime.now().astimezone().isoformat(),
         "modo_origen": "Disco conectado (offline)" if is_offline else "Equipo en ejecución",
@@ -1416,17 +1469,11 @@ def build_report(source_root, profile_path, username, registry_root, is_offline,
     if not os_info["version_windows"] and not is_offline:
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
-                product = winreg.QueryValueEx(key, "ProductName")[0]
-                display_version = ""
-                for name in ("DisplayVersion", "ReleaseId", "CurrentBuild"):
-                    try:
-                        display_version = str(winreg.QueryValueEx(key, name)[0])
-                        break
-                    except OSError:
-                        continue
-                os_info["version_windows"] = " ".join(filter(None, [product, display_version]))
+                os_info["version_windows"] = _windows_version_from_registry(key)
         except OSError:
             os_info["version_windows"] = platform.platform()
+    if not os_info["sistema_operativo"]:
+        os_info["sistema_operativo"] = os_info["version_windows"]
     if is_offline and not os_info["equipo"]:
         os_info["equipo"] = "No disponible desde el hive offline"
     if is_offline and not os_info["version_windows"]:

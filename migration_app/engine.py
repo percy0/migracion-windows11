@@ -1495,6 +1495,19 @@ class MigrationEngine:
                 "AVISO: no se pudo guardar el documento de diagnóstico: {}".format(exc)
             )
 
+    def generate_report_only(self, report_dir):
+        report_dir = Path(report_dir)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        self.destination = report_dir
+        self.tracer.set_report_dir(report_dir)
+        try:
+            report = self._generate_report(report_dir)
+        except Exception:
+            self._write_diagnostics_safely()
+            raise
+        self._write_diagnostics_safely()
+        return report
+
     def _generate_report(self, report_dir):
         with self.tracer.step(
             "Generación del informe del equipo",
