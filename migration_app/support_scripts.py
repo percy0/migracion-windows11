@@ -571,7 +571,8 @@ function Resolve-DuplicateAction([string]$Source, [string]$Target) {
 function Move-RestoreFile(
   [string]$Source,
   [string]$Target,
-  [switch]$ReplaceExisting
+  [switch]$ReplaceExisting,
+  [switch]$CopyOnly
 ) {
   if (Test-RestoreCancellation) { return }
   $sourcePath = [IO.Path]::GetFullPath($Source)
@@ -651,7 +652,11 @@ function Move-RestoreFile(
         $targetInfo.Attributes = $originalAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
       }
     }
-    Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+    if ($CopyOnly) {
+      Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+    } else {
+      Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
+    }
     $restoredInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
     $restoredInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
     $restoredInfo.Attributes = $sourceInfo.Attributes
@@ -1058,7 +1063,27 @@ function Restore-PstFiles($PackageFiles) {
   }
   $script:CurrentCopyCategory = 'Archivos PST de Outlook'
   $restored = 0
+  $configuredPstFiles = [System.Collections.Generic.List[object]]::new()
+  $configuredPstPaths = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+  )
+  foreach ($item in @($config.archivos_outlook)) {
+    if (-not $item -or -not $item.origen) { continue }
+    $source = Join-Path $root ([string]$item.origen)
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+    if (-not $source.EndsWith('.pst', [StringComparison]::OrdinalIgnoreCase)) { continue }
+    $source = [IO.Path]::GetFullPath($source)
+    if ($configuredPstPaths.Add($source)) {
+      $configuredPstFiles.Add((Get-Item -LiteralPath $source -Force -ErrorAction Stop))
+    }
+  }
+  $allPstFiles = [System.Collections.Generic.List[object]]::new()
+  foreach ($pst in $configuredPstFiles) { $allPstFiles.Add($pst) }
   foreach ($pst in $PackageFiles) {
+    $source = [IO.Path]::GetFullPath($pst.FullName)
+    if ($configuredPstPaths.Add($source)) { $allPstFiles.Add($pst) }
+  }
+  foreach ($pst in $allPstFiles) {
     if (Test-RestoreCancellation) { break }
     try {
       $hash = Get-PstHash $pst.FullName
@@ -1067,7 +1092,7 @@ function Restore-PstFiles($PackageFiles) {
         continue
       }
       $target = Get-UniquePstTarget $outlookTarget $pst $hash
-      Move-RestoreFile $pst.FullName $target -ReplaceExisting
+      Move-RestoreFile $pst.FullName $target -ReplaceExisting -CopyOnly
       if (Test-Path -LiteralPath $target -PathType Leaf) {
         $targetFiles += Get-Item -LiteralPath $target -Force
         $restored++
