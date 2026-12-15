@@ -739,7 +739,12 @@ function Register-RestoredChromiumProfiles(
     }
   }
 }
-function Move-RestoreDirectory([string]$Source, [string]$Target, [string[]]$ExcludedPaths = @()) {
+function Move-RestoreDirectory(
+  [string]$Source,
+  [string]$Target,
+  [string[]]$ExcludedPaths = @(),
+  [switch]$ReplaceExisting
+) {
   if (Test-RestoreCancellation) { return }
   Ensure-RestoreDirectory $Target
   try {
@@ -766,11 +771,11 @@ function Move-RestoreDirectory([string]$Source, [string]$Target, [string[]]$Excl
         }
       }
       if (-not $excluded) {
-        Move-RestoreDirectory $entry.FullName $destination $ExcludedPaths
+        Move-RestoreDirectory $entry.FullName $destination $ExcludedPaths -ReplaceExisting:$ReplaceExisting
       }
     } else {
       try {
-        Move-RestoreFile $entry.FullName $destination
+        Move-RestoreFile $entry.FullName $destination -ReplaceExisting:$ReplaceExisting
       } catch {
         Add-RestoreFailure "No se pudo restaurar el archivo $($entry.FullName) en $destination : $_" $destination
       }
@@ -1456,8 +1461,12 @@ foreach ($item in $config.datos_appdata) {
     if ($item.excluir_directorios) {
       $excludePaths = @($item.excluir_directorios | ForEach-Object { Join-Path $source $_ })
     }
+    $replaceExisting = $false
+    if ($item.reemplazar) {
+      $replaceExisting = [bool]$item.reemplazar
+    }
     try {
-      Move-RestoreDirectory $source $target $excludePaths
+      Move-RestoreDirectory $source $target $excludePaths -ReplaceExisting:$replaceExisting
     } catch {
       Add-RestoreFailure "No se pudo restaurar AppData $source en $target : $_" $target
     }
@@ -1904,6 +1913,8 @@ def create_support_scripts(
                 "origen": str(Path("04_AppData") / profile_name / Path(rel)),
                 "destino_relativo": rel,
             }
+            if rel in {"Roaming\\Thunderbird", "Local\\Thunderbird"}:
+                appdata_item["reemplazar"] = True
             if rel == "Local\\Google":
                 appdata_item["excluir_directorios"] = ["Chrome\\User Data"]
             appdata.append(appdata_item)
@@ -1920,6 +1931,7 @@ def create_support_scripts(
                     Path("05_Outlook_Certificados") / "Datos_Outlook" / Path(rel)
                 ),
                 "destino_relativo": rel,
+                "reemplazar": True,
             })
     for selected in extra_appdata_paths or []:
         relative = PureWindowsPath(str(selected))

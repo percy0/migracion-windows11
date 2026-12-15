@@ -1479,9 +1479,48 @@ class RestoreMaterialsTests(unittest.TestCase):
         })
         self.assertNotIn("secret", "\n".join(documents.values()))
 
+    def test_mail_appdata_config_requests_replacement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            thunderbird = (
+                package / "04_AppData" / "Alice" / "Roaming" / "Thunderbird"
+            )
+            thunderbird.mkdir(parents=True)
+            (thunderbird / "profiles.ini").write_text("[Profile0]", encoding="utf-8")
+            outlook = (
+                package / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook"
+            )
+            outlook.mkdir(parents=True)
+            (outlook / "mapisvc.inf").write_text("data", encoding="utf-8")
+
+            create_support_scripts(
+                package,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+            )
+            config_path = (
+                package / "06_Scripts_Windows11" / "restauracion_config.json"
+            )
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            replacements = {
+                item["destino_relativo"]
+                for item in config["datos_appdata"]
+                if item.get("reemplazar")
+            }
+            self.assertIn(r"Roaming\Thunderbird", replacements)
+            self.assertIn(r"Local\Microsoft\Outlook", replacements)
+
     def test_restore_script_prompts_per_pfx_and_prepares_browser_imports(self):
         self.assertIn("$transferFiles | Where-Object { $_.Extension -ieq '.pfx' }", RESTORE_PS)
         self.assertIn("function Get-RestorePackageFiles([string]$Path)", RESTORE_PS)
+        self.assertIn("function Move-RestoreDirectory(", RESTORE_PS)
+        self.assertIn("-ReplaceExisting:$ReplaceExisting", RESTORE_PS)
+        self.assertIn('$replaceExisting = [bool]$item.reemplazar', RESTORE_PS)
         self.assertIn("$entry.Name -like 'Migracion_*'", RESTORE_PS)
         self.assertIn("Se omite un paquete de migracion anidado", RESTORE_PS)
         self.assertIn("$entry.FullName.Length -gt 240", RESTORE_PS)
