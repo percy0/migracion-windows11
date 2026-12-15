@@ -20,7 +20,11 @@ def _is_default_offline_users_share(name, path):
     )
 
 
-CHROMIUM_PROFILE_FILES = ("Bookmarks", "History", "Favicons", "Web Data", "Preferences")
+CHROMIUM_PROFILE_FILES = (
+    "Bookmarks", "History", "Favicons", "Web Data", "Preferences",
+    "Secure Preferences", "Top Sites", "Shortcuts",
+    "Network Action Predictor",
+)
 PROGRAMS_DIRECTORY_NAME = "02_Programas_No_Microsoft"
 PROGRAM_INVENTORY_NAME = "inventario.json"
 WINGET_INSTALLER_NAME = "instalar_winget_sugerido.ps1"
@@ -335,6 +339,8 @@ def delete_generated_package(package):
 def _is_supported_browser_package_file(browser, relative_path):
     parts = tuple(part.casefold() for part in relative_path.parts)
     if browser in {"Chrome", "Edge", "Brave"}:
+        if len(parts) == 1 and parts[0] == "local state":
+            return True
         return (
             len(parts) == 2
             and parts[-1] in {name.casefold() for name in CHROMIUM_PROFILE_FILES}
@@ -360,44 +366,46 @@ def _file_sha256(path):
 
 
 def _collect_pst_package_items(destination, outlook_data_dir):
-    legacy_dir = destination / "05_Outlook_Certificados" / "Archivos_PST_OST"
-    search_roots = [
-        outlook_data_dir,
-        legacy_dir,
-        destination / "03_Perfil",
-        destination / "05_Outlook_Certificados" / "Datos_Outlook",
-    ]
     entries = []
     used_hashes = set()
     used_names = set()
-    for root in search_roots:
-        if not root.is_dir():
+    excluded_names = {
+        "cache", "cache2", "caches", "offlinecache", "startupcache",
+        "code cache", "gpucache", "shadercache", "shader-cache",
+        "dawncache", "cachestorage", "crashes", "thumbnails",
+        "crashpad", "temp", "tmp", "windows", "windows.old",
+        "system volume information", "$recycle.bin", "migracion_windows",
+    }
+    for item in sorted(destination.rglob("*"), key=lambda path: str(path).casefold()):
+        if (
+            not item.is_file()
+            or item.is_symlink()
+            or item.suffix.casefold() != ".pst"
+        ):
             continue
-        for item in sorted(root.rglob("*"), key=lambda path: str(path).casefold()):
-            if (
-                not item.is_file()
-                or item.is_symlink()
-                or item.suffix.casefold() != ".pst"
-            ):
-                continue
-            digest = _file_sha256(item)
-            if digest in used_hashes:
-                continue
-            used_hashes.add(digest)
-            target_name = item.name
+        relative = item.relative_to(destination)
+        if any(part.casefold().startswith("migracion_") for part in relative.parts):
+            continue
+        if any(part.casefold() in excluded_names for part in relative.parts):
+            continue
+        digest = _file_sha256(item)
+        if digest in used_hashes:
+            continue
+        used_hashes.add(digest)
+        target_name = item.name
+        if target_name.casefold() in used_names:
+            target_name = "{}_{}{}".format(
+                item.stem, digest[:8], item.suffix,
+            )
             if target_name.casefold() in used_names:
                 target_name = "{}_{}{}".format(
-                    item.stem, digest[:8], item.suffix,
+                    item.stem, digest, item.suffix,
                 )
-                if target_name.casefold() in used_names:
-                    target_name = "{}_{}{}".format(
-                        item.stem, digest, item.suffix,
-                    )
-            used_names.add(target_name.casefold())
-            entries.append({
-                "origen": str(item.relative_to(destination)),
-                "destino_relativo": target_name,
-            })
+        used_names.add(target_name.casefold())
+        entries.append({
+            "origen": str(relative),
+            "destino_relativo": target_name,
+        })
     return entries
 
 
@@ -1251,7 +1259,10 @@ if ($browserDataConfigured) {
   Write-Host 'Firefox: se restauran profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; se excluyen logins.json, key4.db y cachés.'
   Write-Host 'Las contraseñas Chromium requieren exportación CSV o sincronización; para Firefox, use Firefox Sync o gestione las claves manualmente.'
 }
-$chromiumProfileFiles = @('Bookmarks', 'History', 'Favicons', 'Web Data', 'Preferences')
+$chromiumProfileFiles = @(
+  'Bookmarks', 'History', 'Favicons', 'Web Data', 'Preferences',
+  'Secure Preferences', 'Top Sites', 'Shortcuts', 'Network Action Predictor'
+)
 $firefoxProfileFiles = @('places.sqlite', 'favicons.sqlite', 'formhistory.sqlite', 'prefs.js')
 $browserAllowedFiles = @{
   Chrome = $chromiumProfileFiles
@@ -1355,7 +1366,7 @@ $restoreBrowserProfilesAction = {
       $markerRelativePath = [string]$item.destino_relativo
       $markerParts = @($markerRelativePath -split '[\\/]')
       $markerTargetName = [IO.Path]::GetFileName($markerRelativePath)
-      $safeMarkerNames = $chromiumProfileFiles + $firefoxProfileFiles + @('profiles.ini')
+      $safeMarkerNames = $chromiumProfileFiles + $firefoxProfileFiles + @('profiles.ini', 'Local State')
       $safeMarker = (
         $safeMarkerNames -contains $markerSourceName -and
         $safeMarkerNames -contains $markerTargetName -and
@@ -1416,13 +1427,17 @@ $restoreBrowserProfilesAction = {
             )
           )
         } else {
-          $allowedPath = (
-            $sourceName -ieq $fileName -and
-            $browserAllowedFiles[$browserName] -contains $fileName -and
-            $relativeParts.Count -eq 2 -and
-            $relativeParts[0] -notin @('.', '..') -and
-            $relativeParts[0] -notmatch '[\\/:*?"<>|]'
-          )
+          if ($fileName -ieq 'Local State' -and $relativeParts.Count -eq 1) {
+            $allowedPath = $sourceName -ieq 'Local State'
+          } else {
+            $allowedPath = (
+              $sourceName -ieq $fileName -and
+              $browserAllowedFiles[$browserName] -contains $fileName -and
+              $relativeParts.Count -eq 2 -and
+              $relativeParts[0] -notin @('.', '..') -and
+              $relativeParts[0] -notmatch '[\\/:*?"<>|]'
+            )
+          }
         }
         if ($allowedPath -and $relativeParts.Count -gt 1) {
           foreach ($part in $relativeParts[0..($relativeParts.Count - 2)]) {

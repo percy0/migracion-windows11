@@ -843,6 +843,25 @@ class OutlookCompatibilityPolicyTests(unittest.TestCase):
         self.assertTrue(all(name.casefold().endswith(".pst") for name in destinations))
         self.assertTrue(any("Archivos_PST_OST" in item["origen"] for item in items))
 
+    def test_pst_in_appdata_outlook_is_collected_even_when_not_in_archive_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            pst = (
+                package / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook" / "buzon.pst"
+            )
+            pst.parent.mkdir(parents=True)
+            pst.write_bytes(b"appdata outlook pst")
+
+            items = _collect_pst_package_items(
+                package,
+                package / "05_Outlook_Certificados" / "Archivos_PST",
+            )
+
+            self.assertEqual(len(items), 1)
+            self.assertIn("Datos_Outlook", items[0]["origen"])
+            self.assertTrue(items[0]["destino_relativo"].casefold().endswith(".pst"))
+
     def test_psts_in_preserved_profile_and_outlook_paths_are_found_without_archive_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)

@@ -639,7 +639,7 @@ class CopyResilienceTests(unittest.TestCase):
                 destination / "05_Outlook_Certificados" / "Archivos_PST"
                 / "buzon.pst"
             )
-            self.assertFalse(archive.exists())
+            self.assertTrue(archive.exists())
             outlook_calls = [
                 call for call in robocopy.call_args_list
                 if Path(call.args[0]) in {profile / "Documents", appdata_outlook}

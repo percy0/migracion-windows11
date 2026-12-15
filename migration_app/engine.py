@@ -3226,6 +3226,14 @@ class MigrationEngine:
             seen_targets = set()
             browser_target = target / "Navegadores" / browser
             if scan_directory(user_data_root):
+                local_state = user_data_root / "Local State"
+                if scan_file(local_state):
+                    self._robocopy(
+                        user_data_root,
+                        browser_target,
+                        files=["Local State"],
+                    )
+                    copied += 1
                 for profile in sorted(
                     scan_children(user_data_root),
                     key=lambda item: item.name.casefold(),
@@ -3745,46 +3753,6 @@ class MigrationEngine:
                 return False
             return stat.S_ISREG(details.st_mode)
 
-        preserved_pst_hashes = set()
-        preserved_pst_roots = [
-            target / "Datos_Outlook" / OUTLOOK_APPDATA_RELATIVE_PATHS[0],
-        ]
-        if self.blocks.get("profile"):
-            preserved_pst_roots.extend(
-                self.destination / "03_Perfil" / self.profile_name / name
-                for name in OUTLOOK_DOCUMENTS_DIRECTORY_NAMES
-            )
-        for preserved_root in preserved_pst_roots:
-            if not preserved_root.is_dir():
-                continue
-            for current, dirs, names in os.walk(
-                _windows_long_path(preserved_root, force=True),
-                onerror=record_walk_error,
-            ):
-                current_path = Path(_strip_windows_long_path(current))
-                dirs[:] = [
-                    name for name in dirs
-                    if is_safe_walk_directory(current_path / name)
-                ]
-                for name in names:
-                    preserved_file = current_path / name
-                    if (
-                        preserved_file.suffix.casefold() != ".pst"
-                        or not is_safe_data_file(preserved_file)
-                    ):
-                        continue
-                    try:
-                        preserved_hash = hashlib.sha256()
-                        with open(
-                            _windows_long_path(preserved_file, force=True), "rb",
-                        ) as stream:
-                            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                                preserved_hash.update(chunk)
-                    except OSError as exc:
-                        walk_issues.append((preserved_file, exc))
-                        continue
-                    preserved_pst_hashes.add(preserved_hash.hexdigest())
-
         for current, dirs, names in os.walk(
             _windows_long_path(pst_scan_root, force=True),
             onerror=record_walk_error,
@@ -3823,11 +3791,6 @@ class MigrationEngine:
                         digest = source_hash.hexdigest()
                     except OSError as exc:
                         walk_issues.append((source, exc))
-                        continue
-                    if digest in preserved_pst_hashes:
-                        if digest not in seen_pst_hashes:
-                            seen_pst_hashes.add(digest)
-                            found += 1
                         continue
                     if digest in seen_pst_hashes:
                         continue
