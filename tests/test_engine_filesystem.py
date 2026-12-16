@@ -662,23 +662,23 @@ class CopyResilienceTests(unittest.TestCase):
                 destination / "05_Outlook_Certificados" / "Datos_Outlook"
                 / "Local" / "Microsoft" / "Outlook"
             )
-            self.assertFalse((copied_documents / "Subcarpeta" / "archivo.pst").exists())
+            self.assertEqual(
+                (copied_documents / "Subcarpeta" / "archivo.pst").read_bytes(),
+                b"pst-docs",
+            )
             self.assertEqual(
                 (copied_documents / "archivo.ost").read_bytes(),
                 b"ost-docs",
             )
-            self.assertFalse((copied_appdata / "buzon.pst").exists())
+            self.assertEqual((copied_appdata / "buzon.pst").read_bytes(), b"pst-appdata")
             self.assertFalse((copied_appdata / "buzon.ost").exists())
             self.assertEqual(
                 (copied_appdata / "RoamCache" / "stream.dat").read_bytes(),
                 b"cache-data",
             )
             archive = destination / "05_Outlook_Certificados" / "Archivos_PST"
-            self.assertEqual((archive / "buzon.pst").read_bytes(), b"pst-appdata")
-            self.assertEqual(
-                (archive / "archivo.pst").read_bytes(),
-                b"pst-docs",
-            )
+            self.assertFalse((archive / "buzon.pst").exists())
+            self.assertFalse((archive / "archivo.pst").exists())
             outlook_calls = [
                 call for call in robocopy.call_args_list
                 if Path(call.args[0]) in {profile / "Documents", appdata_outlook}
@@ -1585,19 +1585,47 @@ class CopyResilienceTests(unittest.TestCase):
             program_files_pst.write_bytes(b"program")
             engine = self._engine(source, profile, root / "output")
 
-            def copy_selected(source_dir, destination, files=None, **_kwargs):
-                Path(destination).mkdir(parents=True, exist_ok=True)
-                for filename in files or []:
-                    shutil.copy2(
-                        Path(source_dir) / filename,
-                        Path(destination) / filename,
+            def copy_selected(
+                source_dir, destination, files=None, exclude_files=None, **_kwargs,
+            ):
+                source_dir = Path(source_dir)
+                selected = (
+                    [source_dir / filename for filename in files]
+                    if files is not None
+                    else [
+                        Path(current) / filename
+                        for current, _, names in os.walk(source_dir)
+                        for filename in names
+                    ]
+                )
+                for source_file in selected:
+                    if (
+                        "*.ost" in (exclude_files or [])
+                        and source_file.suffix.casefold() == ".ost"
+                    ):
+                        continue
+                    destination_file = (
+                        Path(destination) / source_file.relative_to(source_dir)
                     )
+                    destination_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source_file, destination_file)
 
             with (
                 patch.object(engine, "_export_outlook_registry_profiles"),
                 patch.object(engine, "_robocopy", side_effect=copy_selected) as robocopy,
             ):
                 engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            pst_output = root / "output" / "05_Outlook_Certificados" / "Archivos_PST"
+            copied_known_appdata_pst = (
+                root / "output" / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook" / "mailbox.pst"
+            )
+            self.assertEqual(copied_known_appdata_pst.read_bytes(), b"mailbox")
+            self.assertEqual(
+                (pst_output / "mailbox.pst").read_bytes(),
+                b"outside profile",
+            )
 
         pst_calls = [
             call for call in robocopy.call_args_list
@@ -1612,14 +1640,13 @@ class CopyResilienceTests(unittest.TestCase):
             copied_sources,
             {
                 documents / "archive.pst",
-                appdata_pst,
                 microsoft_appdata_pst,
                 roaming_pst,
                 outside_profile_pst,
                 program_files_pst,
             },
         )
-        pst_output = root / "output" / "05_Outlook_Certificados" / "Archivos_PST"
+        self.assertNotIn(appdata_pst, copied_sources)
         self.assertTrue(all(
             call.args[1] == pst_output or pst_output in call.args[1].parents
             for call in pst_calls

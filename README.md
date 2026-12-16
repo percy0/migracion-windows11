@@ -156,9 +156,10 @@ de navegador ya tratados y algunos nombres conocidos de archivos de credenciales
 las elegidas se restauran en la ruta equivalente del perfil de destino. Los
 ajustes de Outlook y las firmas se guardan en
 `05_Outlook_Certificados\Datos_Outlook` y vuelven a sus rutas equivalentes de
-AppData; no se duplican en `04_AppData`. Al activar el bloque Outlook, los PST
-se consolidan una sola vez en `05_Outlook_Certificados\Archivos_PST`, incluidos
-los encontrados en AppData.
+AppData; no se duplican en `04_AppData`. Al activar Outlook, los PST de
+`AppData\Local\Microsoft\Outlook` se conservan ahí; los de Documentos se
+conservan en `03_Perfil` si también se activa ese bloque. Los PST de otras
+rutas de AppData se guardan en `Archivos_PST`.
 No se siguen junctions ni enlaces. No es posible reconocer todos los formatos
 privados de terceros: algunos datos copiados aún podrían contener credenciales o
 tokens, así que revisa el paquete antes de compartirlo.
@@ -201,17 +202,18 @@ Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
 manualmente. Al activar el bloque Outlook, los `.pst` se buscan recursivamente
 solo en el volumen de origen seleccionado, incluidos Documentos, AppData,
-Program Files y otras carpetas. Se excluyen
-Windows, carpetas de caché y paquetes de migración; los archivos inaccesibles
-pueden generar avisos. Los duplicados idénticos se consolidan por contenido y
-los PST distintos se conservan, incluso si comparten nombre. En el paquete,
-cada PST queda una sola vez en `05_Outlook_Certificados\Archivos_PST`; las
-carpetas originales de perfil y Outlook no incluyen copias adicionales. En el
-destino se consolidan sin subcarpetas en la carpeta de Outlook dentro de
-Documentos. Se reutiliza `Outlook Files` o `Archivos de Outlook` si ya existe;
-si no, se crea una sola `Archivos de Outlook`. La restauración no confunde un
-PST que ya esté en AppData con uno instalado en la carpeta de Outlook. Los
-`.ost` son cachés de correo y Outlook debe reconstruirlos al iniciar sesión.
+Program Files y otras carpetas. Se excluyen Windows, carpetas de caché y
+paquetes de migración; los archivos inaccesibles pueden generar avisos. Los PST
+de `AppData\Local\Microsoft\Outlook` y, si está activado el bloque Perfil, los
+de Documentos se conservan en sus ubicaciones relativas del paquete. Los PST
+idénticos que ya están en esas ubicaciones no se copian además a
+`Archivos_PST`; los demás PST se guardan ahí. Los PST distintos se conservan,
+incluso si comparten nombre. En el destino, el script consolida los PST de
+todas esas ubicaciones en una carpeta plana de Outlook en Documentos. Reutiliza
+`Outlook Files` o `Archivos de Outlook` si ya existe; si no, crea
+`Archivos de Outlook`. Un PST ya presente en AppData no impide que se restaure
+el PST del paquete en esa carpeta. Los `.ost` son cachés y Outlook debe
+reconstruirlos al iniciar sesión.
 Las firmas clásicas de Outlook se restauran en `%APPDATA%\Microsoft\Signatures`
 (o `Firmas`).
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta

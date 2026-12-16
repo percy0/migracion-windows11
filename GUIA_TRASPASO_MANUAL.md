@@ -209,13 +209,17 @@ ajustes ligados al usuario y al equipo. La aplicación separa los elementos de
 Outlook en `05_Outlook_Certificados`: los ajustes de
 `AppData\Local\Microsoft\Outlook` y las firmas de
 `AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
-`Datos_Outlook`. Al seleccionar el bloque Outlook, todos los PST, incluidos
-los encontrados en AppData, se consolidan una sola vez en `Archivos_PST`; no
-se duplican en las rutas originales dentro del paquete.
+`Datos_Outlook`. Al seleccionar el bloque Outlook, los PST de
+`AppData\Local\Microsoft\Outlook` se conservan en esa ruta del paquete. Los
+PST de Documentos se conservan en `03_Perfil` si se selecciona también ese
+bloque. Los PST de otras rutas, incluidas otras carpetas de AppData, se guardan
+en `Archivos_PST`.
 La búsqueda de PST recorre el volumen de origen seleccionado, no solo el perfil
 activo: incluye Documentos, AppData, Program Files y otras carpetas, y omite
-Windows, cachés y paquetes de migración. Los PST idénticos se deduplican;
-si dos PST distintos tienen el mismo nombre, se conservan con nombres únicos.
+Windows, cachés y paquetes de migración. Los PST idénticos ya preservados en las
+rutas conocidas no se vuelven a copiar en `Archivos_PST`; los demás duplicados
+se deduplican por contenido.
+Si dos PST distintos tienen el mismo nombre, se conservan con nombres únicos.
 Los directorios inaccesibles pueden producir avisos.
 No se crea una copia vacía de Outlook en `04_AppData`. En el PC nuevo hay que
 volver a iniciar sesión; las contraseñas no se transfieren.
