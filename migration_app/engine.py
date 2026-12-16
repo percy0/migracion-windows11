@@ -48,6 +48,7 @@ ROOT_EXCLUDES = {
     "archivos de programa", "archivos de programa (x86)", "windows.old",
     "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "dumpstack.log.tmp",
 }
+PACKAGE_EXCLUDED_FILES = frozenset({"outlook.exe"})
 OUTLOOK_PST_EXCLUDED_DIRS = {
     "windows", "windows.old", "$recycle.bin",
     "system volume information", "recovery", "perflogs", "config.msi",
@@ -1835,7 +1836,10 @@ class MigrationEngine:
                 record_unreadable(path, exc)
                 return 0
             if path_is_file:
-                if is_locked_system_file(path):
+                if (
+                    is_locked_system_file(path)
+                    or path.name.casefold() in PACKAGE_EXCLUDED_FILES
+                ):
                     return 0
                 candidates = [path]
             elif path_is_dir:
@@ -1854,7 +1858,8 @@ class MigrationEngine:
                     candidates.extend(
                         Path(current) / name for name in names
                         if (
-                            not is_locked_system_file(Path(current) / name)
+                            name.casefold() not in PACKAGE_EXCLUDED_FILES
+                            and not is_locked_system_file(Path(current) / name)
                             and (
                                 not top_level_files_only
                                 or _path_key(current) == _path_key(path)
@@ -1868,7 +1873,10 @@ class MigrationEngine:
                 try:
                     if _path_key(item) in excluded:
                         continue
-                    if is_locked_system_file(item):
+                    if (
+                        is_locked_system_file(item)
+                        or item.name.casefold() in PACKAGE_EXCLUDED_FILES
+                    ):
                         continue
                     if scan_is_reparse_point(item) is not False:
                         continue
@@ -1897,6 +1905,7 @@ class MigrationEngine:
                     continue
                 if (
                     not is_locked_system_file(item)
+                    and item.name.casefold() not in PACKAGE_EXCLUDED_FILES
                     and item.name.casefold() not in ROOT_EXCLUDES
                 ):
                     total += tree_size(
@@ -2539,6 +2548,7 @@ class MigrationEngine:
             "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/MT:8", "/NP", "/NFL", "/NDL",
         ])
         excluded_files = list(LOCKED_SYSTEM_FILE_PATTERNS)
+        excluded_files.extend(sorted(PACKAGE_EXCLUDED_FILES))
         if not include_outlook_files:
             excluded_files.extend(["*.pst", "*.ost"])
         excluded_files.extend(exclude_files or [])
@@ -2789,6 +2799,9 @@ class MigrationEngine:
             if self.cancel_event and self.cancel_event.is_set():
                 break
             try:
+                if item.name.casefold() in PACKAGE_EXCLUDED_FILES:
+                    self.log("Omitido archivo excluido del paquete: " + str(item))
+                    continue
                 if item.name.casefold() in {
                     "program files", "program files (x86)",
                     "archivos de programa", "archivos de programa (x86)",
@@ -2938,6 +2951,9 @@ class MigrationEngine:
                     self.log("Omitido punto de reanálisis: " + str(item))
                     continue
                 lower = item.name.casefold()
+                if lower in PACKAGE_EXCLUDED_FILES:
+                    self.log("Omitido archivo excluido del paquete: " + str(item))
+                    continue
                 if is_locked_system_file(item) or lower in PROFILE_STANDARD:
                     continue
                 if lower.startswith("migracion_") and stat.S_ISDIR(details.st_mode):
@@ -3655,6 +3671,30 @@ class MigrationEngine:
         else:
             export_from_hive("HKCU")
 
+    def _outlook_pst_scan_roots(self):
+        roots = [self.source_root]
+        if os.name != "nt":
+            return roots
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetLogicalDrives.restype = ctypes.c_uint
+            get_drive_type = kernel32.GetDriveTypeW
+            get_drive_type.argtypes = [ctypes.c_wchar_p]
+            get_drive_type.restype = ctypes.c_uint
+            bitmask = kernel32.GetLogicalDrives()
+            source_drive = self.source_root.drive.casefold()
+            for index in range(26):
+                if not bitmask & (1 << index):
+                    continue
+                drive_root = Path("{}:\\".format(chr(ord("A") + index)))
+                if drive_root.drive.casefold() == source_drive:
+                    continue
+                if get_drive_type(str(drive_root)) in (2, 3) and drive_root.is_dir():
+                    roots.append(drive_root)
+        except (AttributeError, OSError):
+            return roots
+        return roots
+
     def _copy_outlook(self, report):
         target = self.destination / "05_Outlook_Certificados"
         registry_dir = target / "Perfiles_Registro"
@@ -3679,11 +3719,13 @@ class MigrationEngine:
                     source,
                     target / "Datos_Outlook" / relative,
                     include_outlook_files=relative == Path("Local/Microsoft/Outlook"),
+                    exclude_files=["*.ost"] if relative == Path("Local/Microsoft/Outlook") else None,
                 )
 
         outlook_files = target / "Archivos_PST"
         excluded = OUTLOOK_PST_EXCLUDED_DIRS
         pst_scan_root = self.source_root
+        pst_scan_roots = self._outlook_pst_scan_roots()
         excluded_paths = {
             _path_key(self.source_root / relative)
             for relative in OUTLOOK_PST_EXCLUDED_RELATIVE_PATHS
@@ -3753,10 +3795,14 @@ class MigrationEngine:
                 return False
             return stat.S_ISREG(details.st_mode)
 
-        for current, dirs, names in os.walk(
-            _windows_long_path(pst_scan_root, force=True),
-            onerror=record_walk_error,
-        ):
+        def iter_pst_walk_roots():
+            for scan_root in pst_scan_roots:
+                yield from os.walk(
+                    _windows_long_path(scan_root, force=True),
+                    onerror=record_walk_error,
+                )
+
+        for current, dirs, names in iter_pst_walk_roots():
             if self.cancel_event and self.cancel_event.is_set():
                 break
             current_path = Path(_strip_windows_long_path(current))
@@ -3777,6 +3823,8 @@ class MigrationEngine:
                     kept_dirs.append(directory)
             dirs[:] = kept_dirs
             for name in names:
+                if name.casefold() in PACKAGE_EXCLUDED_FILES:
+                    continue
                 if name.casefold().endswith(".pst"):
                     source = current_path / name
                     if self._path_inside_destination(source):

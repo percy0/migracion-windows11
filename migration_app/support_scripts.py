@@ -163,6 +163,8 @@ def inspect_transfer_materials(package_root, progress_callback=None):
             kept_directories.append(name)
         directories[:] = kept_directories
         for filename in filenames:
+            if filename.casefold() == "outlook.exe":
+                continue
             path = current_path / filename
             if len(str(path)) > TRANSFER_SCAN_PATH_LIMIT:
                 skipped_long += 1
@@ -458,6 +460,22 @@ function Get-OpenBrowserProcesses {
     Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue
   )
 }
+function Close-OutlookBeforeRestore {
+  $processes = @(Get-Process -Name outlook -ErrorAction SilentlyContinue)
+  if ($processes.Count -eq 0) { return }
+  foreach ($process in $processes) {
+    try { [void]$process.CloseMainWindow() } catch {}
+  }
+  Start-Sleep -Milliseconds 500
+  $processes = @(Get-Process -Name outlook -ErrorAction SilentlyContinue)
+  if ($processes.Count -gt 0) {
+    foreach ($process in $processes) {
+      try { Stop-Process -Id $process.Id -Force -ErrorAction Stop } catch {
+        Add-RestoreWarning "No se pudo cerrar Outlook (PID $($process.Id)): $_"
+      }
+    }
+  }
+}
 $activeProfile = [IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
 try {
   $TargetProfile = [IO.Path]::GetFullPath($TargetProfile).TrimEnd('\')
@@ -579,8 +597,7 @@ function Resolve-DuplicateAction([string]$Source, [string]$Target) {
 function Move-RestoreFile(
   [string]$Source,
   [string]$Target,
-  [switch]$ReplaceExisting,
-  [switch]$CopyOnly
+  [switch]$ReplaceExisting
 ) {
   if (Test-RestoreCancellation) { return }
   $sourcePath = [IO.Path]::GetFullPath($Source)
@@ -660,11 +677,7 @@ function Move-RestoreFile(
         $targetInfo.Attributes = $originalAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
       }
     }
-    if ($CopyOnly) {
-      Copy-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
-    } else {
-      Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
-    }
+    Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
     $restoredInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
     $restoredInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
     $restoredInfo.Attributes = $sourceInfo.Attributes
@@ -719,6 +732,39 @@ function Register-RestoredChromiumProfiles(
     ) {
       continue
     }
+    if ($null -eq $profileInfo.PSObject.Properties[$profileDirectory]) {
+      $profileInfo | Add-Member -MemberType NoteProperty -Name $profileDirectory -Value (
+        [pscustomobject]@{
+          name = $profileDirectory
+          is_using_default_name = $true
+          is_using_default_avatar = $true
+          avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
+        }
+      )
+      $addedProfile = $true
+    } else {
+      $existingProfile = $profileInfo.PSObject.Properties[$profileDirectory].Value
+      $profileFolder = Join-Path $UserDataRoot $profileDirectory
+      if (
+        (Test-Path -LiteralPath $profileFolder -PathType Container) -and
+        $null -ne $existingProfile
+      ) {
+        if ($null -eq $existingProfile.PSObject.Properties['name']) {
+          $existingProfile | Add-Member -MemberType NoteProperty -Name name -Value $profileDirectory
+          $addedProfile = $true
+        }
+      }
+    }
+  }
+  $actualProfiles = @(
+    Get-ChildItem -LiteralPath $UserDataRoot -Directory -Force -ErrorAction SilentlyContinue |
+      Where-Object {
+        $_.Name -ieq 'Default' -or
+        $_.Name -match '^Profile \d+$'
+      } |
+      Select-Object -ExpandProperty Name
+  )
+  foreach ($profileDirectory in $actualProfiles) {
     if ($null -eq $profileInfo.PSObject.Properties[$profileDirectory]) {
       $profileInfo | Add-Member -MemberType NoteProperty -Name $profileDirectory -Value (
         [pscustomobject]@{
@@ -794,6 +840,16 @@ function Move-RestoreDirectory(
       }
     }
   }
+  try {
+    $remaining = @(Get-ChildItem -LiteralPath $Source -Force -ErrorAction Stop)
+    if ($remaining.Count -eq 0) {
+      Remove-Item -LiteralPath $Source -Force -ErrorAction Stop
+    }
+  } catch {
+    if ($_.CategoryInfo.Category -ne 'ObjectNotFound') {
+      Add-RestoreWarning "No se pudo retirar una carpeta vacía del paquete $Source : $_"
+    }
+  }
 }
 $targetIsCurrent = $TargetProfile -ieq $activeProfile
 $env:USERPROFILE = $TargetProfile
@@ -853,6 +909,7 @@ try {
   if (-not $NoPause) { Read-Host 'Pulse Intro para cerrar' }
   exit 1
 }
+Close-OutlookBeforeRestore
 function Get-RestorePackageFiles([string]$Path) {
   $pending = [System.Collections.Generic.Stack[string]]::new()
   $excludedTopLevelDirectories = @(
@@ -1057,6 +1114,7 @@ function Get-UniquePstTarget([string]$Directory, $SourceInfo, [string]$Hash) {
 }
 function Restore-PstFiles($PackageFiles) {
   $script:PstHashCache = @{}
+  $script:PstTargetMap = @{}
   $targetFiles = @(Get-TargetPstFiles $TargetProfile $root)
   $documentsPath = Get-ProfileKnownFolder 'Documents'
   $outlookFolderCandidates = @(
@@ -1100,9 +1158,10 @@ function Restore-PstFiles($PackageFiles) {
         continue
       }
       $target = Get-UniquePstTarget $outlookTarget $pst $hash
-      Move-RestoreFile $pst.FullName $target -ReplaceExisting -CopyOnly
+      Move-RestoreFile $pst.FullName $target -ReplaceExisting
       if (Test-Path -LiteralPath $target -PathType Leaf) {
         $targetFiles += Get-Item -LiteralPath $target -Force
+        $script:PstTargetMap[$pst.Name.ToLowerInvariant()] = [IO.Path]::GetFullPath($target)
         $restored++
       }
     } catch {
@@ -1275,6 +1334,56 @@ $browserCacheDirectories = @(
   'ShaderCache', 'Shader-Cache', 'Code Cache', 'GPUCache', 'GrShaderCache',
   'DawnCache', 'Crashpad', 'CacheStorage'
 )
+function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
+  $iniPath = Join-Path $FirefoxRoot 'profiles.ini'
+  if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { return }
+  try {
+    $lines = [IO.File]::ReadAllLines($iniPath)
+  } catch {
+    Add-RestoreWarning "No se pudo leer profiles.ini de Firefox: $_"
+    return
+  }
+  $availableProfiles = @(
+    Get-ChildItem -LiteralPath $FirefoxRoot -Directory -Recurse -Force -ErrorAction SilentlyContinue |
+      Where-Object {
+        (Test-Path -LiteralPath (Join-Path $_.FullName 'places.sqlite') -PathType Leaf)
+      }
+  )
+  $updated = $false
+  $currentSection = $null
+  for ($index = 0; $index -lt $lines.Count; $index++) {
+    $line = $lines[$index]
+    if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+      $currentSection = $Matches[1]
+      continue
+    }
+    if ($line -notmatch '^(\s*Path\s*=\s*)(.*)$') { continue }
+    $prefix = $Matches[1]
+    $profilePath = $Matches[2].Trim()
+    $candidate = $null
+    if ([IO.Path]::IsPathRooted($profilePath)) {
+      $candidate = [IO.Path]::GetFullPath($profilePath)
+    } else {
+      $candidate = [IO.Path]::GetFullPath((Join-Path $FirefoxRoot $profilePath))
+    }
+    if (Test-Path -LiteralPath $candidate -PathType Container) { continue }
+    $leaf = [IO.Path]::GetFileName($profilePath.TrimEnd('\','/'))
+    $match = @($availableProfiles | Where-Object { $_.Name -ieq $leaf } | Select-Object -First 1)
+    if ($match.Count -eq 0 -and $availableProfiles.Count -gt 0) {
+      $match = @($availableProfiles | Select-Object -First 1)
+    }
+    if ($match.Count -gt 0) {
+      $relative = [IO.Path]::GetRelativePath($FirefoxRoot, $match[0].FullName)
+      $lines[$index] = $prefix + $relative
+      $availableProfiles = @($availableProfiles | Where-Object { $_.FullName -ine $match[0].FullName })
+      $updated = $true
+    }
+  }
+  if ($updated) {
+    [IO.File]::WriteAllLines($iniPath, $lines, [Text.UTF8Encoding]::new($false))
+    Add-RestoreApplied "Rutas de perfiles Firefox actualizadas en $iniPath."
+  }
+}
 $restoreBrowserProfilesAction = {
   $restoredBrowserTargets = [System.Collections.Generic.HashSet[string]]::new(
     [System.StringComparer]::OrdinalIgnoreCase
@@ -1480,6 +1589,8 @@ $restoreBrowserProfilesAction = {
             "No se pudieron registrar los perfiles de $browserName en su lista de perfiles: $_"
           ) (Join-Path $targetRoot 'Local State')
         }
+      } elseif ($browserName -eq 'Firefox') {
+        Update-FirefoxProfilesIni $targetRoot
       }
     }
   }
@@ -1633,7 +1744,8 @@ foreach ($reg in $config.registros_outlook) {
       $needsProfileNormalization = $config.usuario_origen -and
         -not ($sourceProfileRoots | Where-Object { $_ -ieq $TargetProfile })
       $needsRegistryRedirect = $targetRegistryRoot -ne 'HKEY_CURRENT_USER'
-      if ($needsProfileNormalization -or $needsRegistryRedirect) {
+      $needsPstRedirect = $script:PstTargetMap.Count -gt 0
+      if ($needsProfileNormalization -or $needsRegistryRedirect -or $needsPstRedirect) {
         $bytes = [System.IO.File]::ReadAllBytes($path)
         $offset = 0
         if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
@@ -1678,6 +1790,27 @@ foreach ($reg in $config.registros_outlook) {
         }
         if ($needsRegistryRedirect) {
           $content = $content.Replace('HKEY_CURRENT_USER', $targetRegistryRoot)
+        }
+        if ($needsPstRedirect) {
+          foreach ($pstName in $script:PstTargetMap.Keys) {
+            $targetPst = [string]$script:PstTargetMap[$pstName]
+            $targetPstEscaped = $targetPst.Replace('\', '\\')
+            $displayName = [IO.Path]::GetFileName($targetPst)
+            $escapedDisplayName = $displayName.Replace('\', '\\')
+            $sourceName = $pstName
+            $content = [regex]::Replace(
+              $content,
+              '(?i)' + [regex]::Escape($sourceName),
+              $targetPst,
+              [Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+            $content = [regex]::Replace(
+              $content,
+              '(?i)' + [regex]::Escape($sourceName.Replace('\', '\\')),
+              $targetPstEscaped,
+              [Text.RegularExpressions.RegexOptions]::IgnoreCase
+            )
+          }
         }
         $normalizedPath = Join-Path ([System.IO.Path]::GetTempPath()) (
           "migration-outlook-" + [guid]::NewGuid().ToString("N") + ".reg"
@@ -1757,6 +1890,26 @@ if ($pfxPaths.Count -gt 0 -and -not (Test-RestoreCancellation)) {
 if (-not (Test-RestoreCancellation)) {
   & $restoreBrowserProfilesAction
 }
+function Report-PackageRemainingItems([string]$PackageRoot) {
+  if (-not (Test-Path -LiteralPath $PackageRoot -PathType Container)) { return }
+  $remainingFiles = @(
+    Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -Force -ErrorAction SilentlyContinue
+  )
+  $remainingDirs = @(
+    Get-ChildItem -LiteralPath $PackageRoot -Recurse -Directory -Force -ErrorAction SilentlyContinue
+  )
+  if ($remainingFiles.Count -eq 0 -and $remainingDirs.Count -eq 0) {
+    Write-Host "PAQUETE_RESTANTE: vacío"
+  } else {
+    $topRemaining = @(
+      Get-ChildItem -LiteralPath $PackageRoot -Force -ErrorAction SilentlyContinue |
+        Select-Object -First 20 -ExpandProperty FullName
+    )
+    Write-Host ("PAQUETE_RESTANTE: {0} archivo(s), {1} carpeta(s). Conservados: {2}" -f
+      $remainingFiles.Count, $remainingDirs.Count, ($topRemaining -join '; '))
+  }
+}
+Report-PackageRemainingItems $root
 foreach ($category in $script:CopyCounts.Keys) {
   $categoryCount = [int]$script:CopyCounts[$category]
   if ($categoryCount -gt 0) {

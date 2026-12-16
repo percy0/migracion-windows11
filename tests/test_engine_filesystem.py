@@ -336,9 +336,37 @@ class OfflineInventoryPermissionTests(unittest.TestCase):
 
 class CopyResilienceTests(unittest.TestCase):
     def _engine(self, source, profile, destination, log=None):
-        return MigrationEngine(
+        engine = MigrationEngine(
             source, profile, "Alice", destination, True, {},
             "", log or (lambda _message: None),
+        )
+        engine._outlook_pst_scan_roots = Mock(return_value=[Path(source)])
+        return engine
+
+    def test_outlook_pst_scan_roots_enumerate_local_drives_only(self):
+        source_root = Path("D:\\Users\\Alice")
+        engine = self._engine(source_root, source_root, Path("D:\\package"))
+        get_logical_drives = Mock(return_value=(1 << 2) | (1 << 3) | (1 << 4) | (1 << 5))
+        get_drive_type = Mock(side_effect={
+            "C:\\": 3,
+            "D:\\": 3,
+            "E:\\": 2,
+            "F:\\": 4,
+        }.get)
+        kernel32 = SimpleNamespace(
+            GetLogicalDrives=get_logical_drives,
+            GetDriveTypeW=get_drive_type,
+        )
+        with (
+            patch.object(ctypes, "windll", SimpleNamespace(kernel32=kernel32), create=True),
+            patch.object(Path, "is_dir", return_value=True),
+        ):
+            roots = MigrationEngine._outlook_pst_scan_roots(engine)
+
+        self.assertEqual([path.drive for path in roots], ["D:", "C:", "E:"])
+        self.assertEqual(
+            [call.args[0] for call in get_drive_type.call_args_list],
+            ["C:\\", "E:\\", "F:\\"],
         )
 
     @staticmethod
@@ -375,6 +403,10 @@ class CopyResilienceTests(unittest.TestCase):
             profile.mkdir(parents=True)
             (old_package / "large.bin").write_bytes(b"old-package")
             (source / "keep.txt").write_bytes(b"keep")
+            (source / "OUTLOOK.EXE").write_bytes(b"marker")
+            nested = source / "extra"
+            nested.mkdir()
+            (nested / "OUTLOOK.EXE").write_bytes(b"nested marker")
             destination = Path(temporary) / "output"
             engine = self._engine(source, profile, destination)
             engine.blocks = {"root": True}
@@ -386,6 +418,10 @@ class CopyResilienceTests(unittest.TestCase):
             self.assertEqual(copied, len(b"keep"))
             self.assertTrue(all(
                 "migracion_anterior" not in str(call)
+                for call in robocopy.call_args_list
+            ))
+            self.assertTrue(all(
+                "OUTLOOK.EXE" not in call.kwargs.get("files", [])
                 for call in robocopy.call_args_list
             ))
 
@@ -812,6 +848,7 @@ class CopyResilienceTests(unittest.TestCase):
         xf_position = command.index("/XF")
         self.assertIn("*.pst", command[xf_position + 1:])
         self.assertIn("*.ost", command[xf_position + 1:])
+        self.assertIn("outlook.exe", command[xf_position + 1:])
         self.assertFalse(command[1].startswith("\\\\?\\"))
         self.assertFalse(command[2].startswith("\\\\?\\"))
         self.assertFalse(engine.failures)

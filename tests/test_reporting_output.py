@@ -1453,6 +1453,28 @@ class RestoreMaterialsTests(unittest.TestCase):
             for warning in materials["avisos"]
         ))
 
+    def test_transfer_material_scan_skips_outlook_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary)
+            (package / "OUTLOOK.EXE").write_bytes(b"not migration data")
+            is_file = Path.is_file
+            checked_outlook_files = []
+
+            def track_is_file(path):
+                if path.name.casefold() == "outlook.exe":
+                    checked_outlook_files.append(path)
+                return is_file(path)
+
+            with patch(
+                "migration_app.support_scripts.Path.is_file",
+                track_is_file,
+            ):
+                materials = inspect_transfer_materials(package)
+
+        self.assertEqual(checked_outlook_files, [])
+        self.assertEqual(materials["documentos"], [])
+        self.assertEqual(materials["importaciones_navegador"], [])
+
     def test_transfer_materials_are_previewed_and_browser_imports_are_mapped(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary)
@@ -1549,10 +1571,13 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertIn("PFX pendiente de importación manual", RESTORE_PS)
         self.assertIn("Moviendo archivo: $Source -> $Target", RESTORE_PS)
         self.assertIn("Move-Item -LiteralPath $Source -Destination $Target", RESTORE_PS)
-        self.assertIn("Copy-Item -LiteralPath $Source -Destination $Target", RESTORE_PS)
+        self.assertNotIn("-CopyOnly", RESTORE_PS)
+        self.assertIn("Close-OutlookBeforeRestore", RESTORE_PS)
+        self.assertIn("Update-FirefoxProfilesIni", RESTORE_PS)
+        self.assertIn("PAQUETE_RESTANTE:", RESTORE_PS)
         self.assertIn("$configuredPstPaths = [System.Collections.Generic.HashSet[string]]", RESTORE_PS)
         self.assertIn("foreach ($item in @($config.archivos_outlook))", RESTORE_PS)
-        self.assertIn("Move-RestoreFile $pst.FullName $target -ReplaceExisting -CopyOnly", RESTORE_PS)
+        self.assertIn("Move-RestoreFile $pst.FullName $target -ReplaceExisting", RESTORE_PS)
         self.assertIn("Restaurado correctamente [$script:CurrentCopyCategory]", RESTORE_PS)
         self.assertIn("function Register-RestoredChromiumProfiles", RESTORE_PS)
         self.assertIn("info_cache", RESTORE_PS)

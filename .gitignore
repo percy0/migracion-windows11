@@ -1,4 +1,4 @@
-@"
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -6,13 +6,44 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.pyre/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Virtual environments
 .venv/
 venv/
 ENV/
 env/
-build/
-dist/
+
+# Build and packaging
+/build/
+/dist/
 *.manifest
+
+# Test output and temporary files
+test-results/
+pytest-report.xml
+junit*.xml
+*.tmp
+*.temp
+*.log
+*.bak
+*.swp
+*~
+
+# PowerShell editor/backup artifacts (keep .ps1/.psm1 source files)
+*.ps1~
+*.psm1~
+*.psd1~
+
+# Local application and migration data
+/OUTLOOK.EXE
 Migracion_*/
 00_Informe_Equipo/
 06_Scripts_Windows11/
@@ -23,15 +54,7 @@ Transacciones/
 *.reg
 .env
 .env.*
-*.log
-*.tmp
-*.bak
 Thumbs.db
 desktop.ini
 .vscode/
 .idea/
-"@ | Set-Content -Path "Y:\traspasos\.gitignore" -Encoding UTF8
-
-git rm -r --cached migration_app/__pycache__
-git add .gitignore
-git commit -m "Añadir .gitignore y excluir __pycache__"
