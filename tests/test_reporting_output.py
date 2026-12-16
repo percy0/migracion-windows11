@@ -1373,36 +1373,27 @@ $LASTEXITCODE = 0""",
                 captured_registry.count("Windows Registry Editor Version 5.00"),
                 2,
             )
-            self.assertIn(
-                str(target_appdata_outlook / "mailbox.pst").replace("\\", "\\\\"),
-                captured_registry,
+            appdata_registry_prefix = (
+                target_profile.name + "\\"
+                + str(target_appdata_outlook.relative_to(target_profile))
+                + "\\"
             )
-            self.assertEqual(
-                captured_registry.count(
-                    str(target_appdata_outlook / "mailbox.pst").replace(
-                        "\\", "\\\\",
-                    ),
-                ),
-                2,
+            profile_registry_pst = (
+                target_profile.name + "\\"
+                + str(target_profile_pst.relative_to(target_profile))
             )
-            self.assertEqual(
-                captured_registry.count(
-                    str(target_appdata_outlook / "mailbox.ost").replace(
-                        "\\", "\\\\",
-                    ),
-                ),
-                2,
-            )
-            self.assertIn(
-                str(target_profile_pst).replace("\\", "\\\\"),
-                captured_registry,
-            )
-            self.assertEqual(
-                captured_registry.count(
-                    str(target_profile_pst).replace("\\", "\\\\"),
-                ),
-                2,
-            )
+            for expected_reference in (
+                appdata_registry_prefix + "mailbox.pst",
+                appdata_registry_prefix + "mailbox.ost",
+                profile_registry_pst,
+            ):
+                with self.subTest(reference=expected_reference):
+                    self.assertEqual(
+                        captured_registry.count(
+                            expected_reference.replace("\\", "\\\\"),
+                        ),
+                        2,
+                    )
             self.assertNotIn(
                 r"C:\\Users\\Alice\\Documents\\Archivos de Outlook\\mailbox.pst",
                 captured_registry,
