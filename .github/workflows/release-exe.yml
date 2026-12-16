@@ -31,31 +31,6 @@ jobs:
           pip install -r requirements.txt
           pip install flet-cli==1.1.4 pyinstaller
 
-      - name: Inspect runner path policy
-        shell: pwsh
-        run: |
-          @'
-          import os
-          import tempfile
-          from pathlib import Path
-          from migration_app.transactions import _is_within
-
-          with tempfile.TemporaryDirectory() as temporary:
-              profile = Path(temporary).resolve()
-              target = profile / "Documents" / "new.txt"
-              target.parent.mkdir()
-              system_drive = Path(os.environ.get("SystemDrive", "C:") + "\\").resolve()
-              resolved_target = target.resolve()
-              print("SystemDrive:", repr(os.environ.get("SystemDrive")))
-              print("Profile:", repr(str(profile)))
-              print("Target:", repr(str(resolved_target)))
-              print("System root:", repr(str(system_drive)))
-              print("Common profile:", repr(os.path.commonpath((str(resolved_target), str(profile)))))
-              print("Common system:", repr(os.path.commonpath((str(resolved_target), str(system_drive)))))
-              print("Allowed under profile:", _is_within(resolved_target, profile))
-              print("Allowed under system:", _is_within(resolved_target, system_drive))
-          '@ | python -
-
       - name: Run tests
         run: python -m unittest discover
 

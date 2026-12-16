@@ -131,6 +131,17 @@ def _file_hash(path):
     return digest.hexdigest()
 
 
+def _same_path(path, root):
+    if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(root)):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        return os.path.samefile(path, root)
+    except OSError:
+        return False
+
+
 def _is_within(path, root):
     try:
         if os.path.commonpath((str(path), str(root))).casefold() == str(root).casefold():
@@ -142,11 +153,8 @@ def _is_within(path, root):
     current = Path(path)
     root = Path(root)
     while True:
-        try:
-            if os.path.samefile(current, root):
-                return True
-        except OSError:
-            pass
+        if _same_path(current, root):
+            return True
         parent = current.parent
         if parent == current:
             return False
@@ -178,7 +186,7 @@ def _allowed_target(path, profile):
             return False
         if attributes & 0x400 or (info is not None and stat.S_ISLNK(info.st_mode)):
             return False
-        if os.path.normcase(str(current)) == os.path.normcase(str(root)):
+        if _same_path(current, root):
             return True
         if not _is_within(current, root) or current.parent == current:
             return False

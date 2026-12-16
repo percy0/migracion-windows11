@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from migration_app.transactions import (
     TRANSACTION_ROOT,
+    _allowed_target,
     _is_within,
     _replace_from_backup,
     count_journal_entries,
@@ -79,6 +81,26 @@ class RevertTransactionTests(unittest.TestCase):
             return_value=str(self.profile),
         ):
             self.assertTrue(_is_within(candidate, root))
+
+    @unittest.skipUnless(
+        os.name == "nt",
+        "La comparaciÃ³n de rutas cortas es especÃ­fica de Windows.",
+    )
+    def test_allowed_target_accepts_a_short_path_alias_of_profile(self):
+        get_short_path = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+        get_short_path.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        get_short_path.restype = ctypes.c_uint32
+        short_path = ctypes.create_unicode_buffer(32768)
+        length = get_short_path(str(self.profile), short_path, len(short_path))
+        if not length:
+            self.skipTest("Windows no proporcionÃ³ una ruta corta para el perfil.")
+
+        alias = Path(short_path.value)
+        profile = self.profile.resolve()
+        if os.path.normcase(str(alias)) == os.path.normcase(str(profile)):
+            self.skipTest("El perfil no tiene alias de ruta corta en esta unidad.")
+
+        self.assertTrue(_allowed_target(alias / "Documents" / "new.txt", profile))
 
     def test_journal_entry_count_does_not_decode_full_json_lines(self):
         journal = self.transaction / "large-journal.jsonl"
