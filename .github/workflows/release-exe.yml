@@ -7,11 +7,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag de release (ej. v0.1.0)"
-        required: true
-        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -36,6 +31,9 @@ jobs:
           pip install -r requirements.txt
           pip install flet-cli==1.1.4 pyinstaller
 
+      - name: Run tests
+        run: python -m unittest discover
+
       - name: Build EXE with Flet pack
         run: |
           flet pack main.py --name MigracionWindows11
@@ -52,12 +50,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist\MigracionWindows11.exe
-
-      - name: Create or update Release and upload EXE (on push or manual dispatch)
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || 'latest' }}
-          name: ${{ inputs.tag || format('Build {0} ({1})', github.run_number, github.sha) }}
-          files: dist\MigracionWindows11.exe
-          make_latest: false

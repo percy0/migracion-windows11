@@ -36,6 +36,7 @@ junit*.xml
 *.bak
 *.swp
 *~
+/diagnostico_ultima_vez/
 
 # PowerShell editor/backup artifacts (keep .ps1/.psm1 source files)
 *.ps1~

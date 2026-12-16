@@ -40,6 +40,20 @@ Las carpetas internas de Defender y los paquetes de migración previos se
 excluyen intencionadamente de la búsqueda de PST. Las rutas se pasan a
 Robocopy sin el prefijo `\\?\`, que Robocopy interpreta como una ruta de red.
 
+## Descargar desde GitHub
+
+Cada subida a `main` y cada ejecución manual de la acción genera el artefacto
+`MigracionWindows11-exe`. Descárgalo desde la ejecución correcta en
+[Actions](https://github.com/percy0/migracion-windows11/actions/workflows/release-exe.yml),
+abre **Artifacts** y extrae `MigracionWindows11.exe` del ZIP. El artefacto de
+Actions caduca a los 90 días.
+
+Para una versión publicada, descarga `MigracionWindows11.exe` desde
+[Releases](https://github.com/percy0/migracion-windows11/releases). La acción
+adjunta el ejecutable a la release publicada. No se incluyen los directorios
+locales `build` o `dist` del repositorio: GitHub Actions los genera a partir del
+código y publica el ejecutable resultante.
+
 ## Métodos de trabajo
 
 ### Docking (disco antiguo en este PC)
