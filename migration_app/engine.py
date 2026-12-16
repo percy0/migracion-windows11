@@ -1058,6 +1058,12 @@ def _path_key(path):
 def unlock_profile_folder(profile_path, log, tracer=None):
     """Concede lectura administrativa solo al perfil offline y carpetas de usuario conocidas."""
     profile_path = Path(profile_path)
+    if not is_admin():
+        log(
+            "AVISO: no se cambiarán permisos del perfil sin elevación; se continuará "
+            "con las rutas accesibles."
+        )
+        return False
     if (
         profile_path.parent.name.casefold() not in {"users", "usuarios"}
         or is_locked_system_file(profile_path)
@@ -1580,18 +1586,11 @@ class MigrationEngine:
             operation="is_admin",
         ):
             admin = is_admin()
-        if not admin:
-            error = MigrationError(
-                "La aplicación debe ejecutarse como administrador para acceder a perfiles, "
-                "hives del Registro y permisos NTFS."
+        if self.offline and not admin:
+            self.log(
+                "AVISO: la extracción continuará sin privilegios elevados; las rutas "
+                "protegidas y el Registro offline podrían quedar incompletos."
             )
-            self.tracer.record_issue(
-                "error",
-                str(error),
-                step="Comprobación de privilegios",
-                operation="is_admin",
-            )
-            raise error
         source_token = self.tracer.begin_step(
             "Comprobación de unidad de origen",
             operation="stat",
@@ -2973,8 +2972,22 @@ class MigrationEngine:
                         target / item.name,
                         exclude_dirs=excluded_migration_dirs,
                         include_outlook_files=include_outlook_files,
+                        exclude_files=(
+                            ["*.pst"]
+                            if include_outlook_files and self.blocks.get("outlook")
+                            else None
+                        ),
                     )
                 elif stat.S_ISREG(details.st_mode):
+                    if (
+                        item.suffix.casefold() == ".pst"
+                        and self.blocks.get("outlook")
+                    ):
+                        self.log(
+                            "PST reservado para la carpeta única de Outlook: "
+                            + str(item)
+                        )
+                        continue
                     self._robocopy(
                         item.parent,
                         target,
@@ -3672,28 +3685,7 @@ class MigrationEngine:
             export_from_hive("HKCU")
 
     def _outlook_pst_scan_roots(self):
-        roots = [self.source_root]
-        if os.name != "nt":
-            return roots
-        try:
-            kernel32 = ctypes.windll.kernel32
-            kernel32.GetLogicalDrives.restype = ctypes.c_uint
-            get_drive_type = kernel32.GetDriveTypeW
-            get_drive_type.argtypes = [ctypes.c_wchar_p]
-            get_drive_type.restype = ctypes.c_uint
-            bitmask = kernel32.GetLogicalDrives()
-            source_drive = self.source_root.drive.casefold()
-            for index in range(26):
-                if not bitmask & (1 << index):
-                    continue
-                drive_root = Path("{}:\\".format(chr(ord("A") + index)))
-                if drive_root.drive.casefold() == source_drive:
-                    continue
-                if get_drive_type(str(drive_root)) in (2, 3) and drive_root.is_dir():
-                    roots.append(drive_root)
-        except (AttributeError, OSError):
-            return roots
-        return roots
+        return [self.source_root]
 
     def _copy_outlook(self, report):
         target = self.destination / "05_Outlook_Certificados"
@@ -3719,7 +3711,11 @@ class MigrationEngine:
                     source,
                     target / "Datos_Outlook" / relative,
                     include_outlook_files=relative == Path("Local/Microsoft/Outlook"),
-                    exclude_files=["*.ost"] if relative == Path("Local/Microsoft/Outlook") else None,
+                    exclude_files=(
+                        ["*.pst", "*.ost"]
+                        if relative == Path("Local/Microsoft/Outlook")
+                        else None
+                    ),
                 )
 
         outlook_files = target / "Archivos_PST"
@@ -3939,9 +3935,9 @@ class MigrationEngine:
                     found += 1
                     selected_for_copy += 1
         self.log(
-            "Archivos PST recopilados para importación: {}. Los PST/OST de las "
-            "rutas conocidas de Outlook también se conservan en su ubicación "
-            "relativa dentro del paquete.".format(found)
+            "Archivos PST recopilados para importación: {}. Cada PST se conserva "
+            "una sola vez en Archivos_PST; los demás datos de Outlook se guardan "
+            "en Datos_Outlook.".format(found)
         )
         trace_token = self.tracer.begin_step(
             "Resultado de archivos PST de Outlook",
@@ -3952,8 +3948,8 @@ class MigrationEngine:
             trace_token,
             detail=(
                 "Archivos PST seleccionados para copia mediante Robocopy: {}. "
-                "Los archivos de datos de las rutas conocidas se conservan "
-                "también en su estructura original."
+                "Se consolidan en Archivos_PST sin duplicarlos en las rutas "
+                "originales."
             ).format(selected_for_copy),
         )
         self.log(

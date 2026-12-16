@@ -597,9 +597,17 @@ function Resolve-DuplicateAction([string]$Source, [string]$Target) {
 function Move-RestoreFile(
   [string]$Source,
   [string]$Target,
-  [switch]$ReplaceExisting
+  [switch]$ReplaceExisting,
+  [switch]$OutlookPst
 ) {
   if (Test-RestoreCancellation) { return }
+  if (
+    -not $OutlookPst -and
+    [IO.Path]::GetExtension($Source) -ieq '.pst'
+  ) {
+    Write-Host "PST omitido de su ruta original; se consolida en la carpeta de Outlook: $Source"
+    return
+  }
   $sourcePath = [IO.Path]::GetFullPath($Source)
   $Target = [IO.Path]::GetFullPath($Target)
   if ($sourcePath -ieq $Target) {
@@ -992,7 +1000,7 @@ if ($script:PackageScanSkippedLong -gt 0) {
     "Se omitieron $script:PackageScanSkippedLong ruta(s) de mas de 240 caracteres durante el analisis."
   )
 }
-function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
+function Get-TargetPstFiles([string]$OutlookPath, [string]$PackageRoot) {
   $pending = [System.Collections.Generic.Stack[string]]::new()
   $results = [System.Collections.Generic.List[object]]::new()
   $packagePath = [IO.Path]::GetFullPath($PackageRoot).TrimEnd('\')
@@ -1005,7 +1013,7 @@ function Get-TargetPstFiles([string]$ProfilePath, [string]$PackageRoot) {
     'Temporary Internet Files', 'Transactions', 'Transaction', 'Transacciones',
     'Transacción', 'MigracionWindows11'
   )
-  $pending.Push($ProfilePath)
+  $pending.Push($OutlookPath)
   while ($pending.Count -gt 0) {
     $current = $pending.Pop()
     try {
@@ -1115,7 +1123,6 @@ function Get-UniquePstTarget([string]$Directory, $SourceInfo, [string]$Hash) {
 function Restore-PstFiles($PackageFiles) {
   $script:PstHashCache = @{}
   $script:PstTargetMap = @{}
-  $targetFiles = @(Get-TargetPstFiles $TargetProfile $root)
   $documentsPath = Get-ProfileKnownFolder 'Documents'
   $outlookFolderCandidates = @(
     (Join-Path $documentsPath 'Outlook Files'),
@@ -1126,6 +1133,10 @@ function Restore-PstFiles($PackageFiles) {
     Select-Object -First 1
   if (-not $outlookTarget) {
     $outlookTarget = Join-Path $documentsPath 'Archivos de Outlook'
+  }
+  $targetFiles = @()
+  if (Test-Path -LiteralPath $outlookTarget -PathType Container) {
+    $targetFiles = @(Get-TargetPstFiles $outlookTarget $root)
   }
   $script:CurrentCopyCategory = 'Archivos PST de Outlook'
   $restored = 0
@@ -1154,11 +1165,11 @@ function Restore-PstFiles($PackageFiles) {
     try {
       $hash = Get-PstHash $pst.FullName
       if (Test-PstAlreadyOnTarget $pst $hash $targetFiles) {
-        Write-Host "PST omitido (ya existe en el perfil de destino): $($pst.Name)"
+        Write-Host "PST omitido (ya existe en la carpeta Outlook de destino): $($pst.Name)"
         continue
       }
       $target = Get-UniquePstTarget $outlookTarget $pst $hash
-      Move-RestoreFile $pst.FullName $target -ReplaceExisting
+      Move-RestoreFile $pst.FullName $target -ReplaceExisting -OutlookPst
       if (Test-Path -LiteralPath $target -PathType Leaf) {
         $targetFiles += Get-Item -LiteralPath $target -Force
         $script:PstTargetMap[$pst.Name.ToLowerInvariant()] = [IO.Path]::GetFullPath($target)

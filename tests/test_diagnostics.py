@@ -401,7 +401,8 @@ class StepTracerTests(unittest.TestCase):
             self.assertTrue(tracer.diagnostic_path.exists())
             document = tracer.diagnostic_path.read_text(encoding="utf-8")
 
-        self.assertIn("Comprobación de privilegios", document)
+        self.assertIn("sin privilegios elevados", document)
+        self.assertIn("Comprobación de unidad de origen", document)
         self.assertIn("Fallos detectados:", document)
         self.assertGreaterEqual(document.count("ERROR"), 1)
 

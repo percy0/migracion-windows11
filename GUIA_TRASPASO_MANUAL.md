@@ -209,12 +209,9 @@ ajustes ligados al usuario y al equipo. La aplicación separa los elementos de
 Outlook en `05_Outlook_Certificados`: los ajustes de
 `AppData\Local\Microsoft\Outlook` y las firmas de
 `AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
-`Datos_Outlook`. Los PST de las carpetas conocidas de Outlook se conservan en
-su ubicación relativa original, sin duplicarlos en `Archivos_PST`; los PST que
-no se copien mediante otro bloque quedan bajo `Archivos_PST`.
-Los archivos `.pst` y `.ost` de `Documents`/`Documentos` y de
-`AppData\Local\Microsoft\Outlook` también se copian conservando su ruta dentro
-del perfil o de `Datos_Outlook`, para que esas carpetas no queden vacías.
+`Datos_Outlook`. Al seleccionar el bloque Outlook, todos los PST, incluidos
+los encontrados en AppData, se consolidan una sola vez en `Archivos_PST`; no
+se duplican en las rutas originales dentro del paquete.
 La búsqueda de PST recorre el volumen de origen seleccionado, no solo el perfil
 activo: incluye Documentos, AppData, Program Files y otras carpetas, y omite
 Windows, cachés y paquetes de migración. Los PST idénticos se deduplican;
@@ -248,11 +245,9 @@ cuenta en el destino y deja que Outlook lo reconstruya.
 3. Para incorporar su contenido al buzón, usa **Archivo > Abrir y exportar >
    Importar o exportar > Importar de otro programa o archivo > Archivo de
    datos de Outlook (.pst)**. Elige cómo tratar los duplicados.
-4. Si el PST está en el paquete generado por la aplicación, busca `*.pst`
-   dentro del paquete: puede estar bajo `03_Perfil` o
-   `05_Outlook_Certificados\Datos_Outlook`; los PST de otras rutas pueden
-   estar bajo `05_Outlook_Certificados\Archivos_PST`. La restauración consolida
-   los PST en una carpeta plana dentro de Documentos, reutilizando
+4. Si el PST está en el paquete generado por la aplicación, busca `*.pst` en
+   `05_Outlook_Certificados\Archivos_PST`. La restauración consolida los PST
+   en una carpeta plana dentro de Documentos, reutilizando
    `Outlook Files` o `Archivos de Outlook` si ya existe; si Outlook pide
    localizarlo, selecciónalo desde
    **Configuración de la cuenta > Archivos de datos**.

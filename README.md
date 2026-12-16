@@ -8,8 +8,11 @@ siempre antes de empezar cualquier copia.
 
 - Windows 10/11 para ejecutar la interfaz Flet; PowerShell, `reg.exe` y Robocopy.
 - Python 3.10 o posterior para desarrollar/ejecutar desde código.
-- Para leer `NTUSER.DAT` de un Windows conectado, se recomienda ejecutar como
-  administrador. El disco fuente debe estar desbloqueado y accesible.
+- La aplicación no necesita elevación para iniciar. En Docking, ejecutar como
+  administrador puede permitir leer algunos perfiles protegidos. Sin elevación
+  se continúa con las rutas accesibles y se indican los datos omitidos; si el
+  perfil no se puede ni seleccionar, inicia la aplicación manualmente como
+  administrador.
 
 ## Ejecutar
 
@@ -29,13 +32,12 @@ flet pack main.py --name MigracionWindows11
 ```
 
 El ejecutable se genera en `dist\MigracionWindows11.exe`.
-En Windows, la aplicación solicita elevación UAC y no inicia la interfaz si se
-cancela o falla, para evitar una copia incompleta. Robocopy usa `/ZB` con
-permisos de administrador para recurrir al modo de copia de seguridad cuando
-sea necesario. Esto permite leer datos protegidos por permisos NTFS accesibles
-al administrador, pero no anula bloqueos de Defender, archivos en uso ni
-cifrado. Las carpetas internas de Defender y los paquetes de migración previos
-se excluyen intencionadamente de la búsqueda de PST. Las rutas se pasan a
+La aplicación no solicita elevación al arrancar. Si se ejecuta como
+administrador, Robocopy puede recurrir al modo de copia de seguridad cuando
+sea necesario; esto no anula bloqueos de Defender, archivos en uso ni cifrado.
+Sin elevación, se continúa con las rutas accesibles y se registran las omitidas.
+Las carpetas internas de Defender y los paquetes de migración previos se
+excluyen intencionadamente de la búsqueda de PST. Las rutas se pasan a
 Robocopy sin el prefijo `\\?\`, que Robocopy interpreta como una ruta de red.
 
 ## Métodos de trabajo
@@ -154,7 +156,9 @@ de navegador ya tratados y algunos nombres conocidos de archivos de credenciales
 las elegidas se restauran en la ruta equivalente del perfil de destino. Los
 ajustes de Outlook y las firmas se guardan en
 `05_Outlook_Certificados\Datos_Outlook` y vuelven a sus rutas equivalentes de
-AppData; no se duplican en `04_AppData`.
+AppData; no se duplican en `04_AppData`. Al activar el bloque Outlook, los PST
+se consolidan una sola vez en `05_Outlook_Certificados\Archivos_PST`, incluidos
+los encontrados en AppData.
 No se siguen junctions ni enlaces. No es posible reconocer todos los formatos
 privados de terceros: algunos datos copiados aún podrían contener credenciales o
 tokens, así que revisa el paquete antes de compartirlo.
@@ -195,21 +199,19 @@ archivos `.reg`; si Outlook solicita reubicar un `.pst` almacenado en formato
 binario, reasígnalo en **Archivos de datos** sin rehacer el perfil.
 Si el origen es Office 2007 (Registro 12.0), no se importa automáticamente el
 perfil `.reg` heredado: confirma la compatibilidad antes de configurarlo
-manualmente. Los `.pst` se buscan recursivamente en todo el volumen de origen
-seleccionado, incluidos Documentos, AppData, Program Files y otras carpetas. Se excluyen
-Windows, carpetas de caché y paquetes de migración; los archivos
-inaccesibles pueden generar avisos. Los duplicados idénticos se consolidan por
-contenido y los PST distintos se conservan, incluso si comparten nombre. En el
+manualmente. Al activar el bloque Outlook, los `.pst` se buscan recursivamente
+solo en el volumen de origen seleccionado, incluidos Documentos, AppData,
+Program Files y otras carpetas. Se excluyen
+Windows, carpetas de caché y paquetes de migración; los archivos inaccesibles
+pueden generar avisos. Los duplicados idénticos se consolidan por contenido y
+los PST distintos se conservan, incluso si comparten nombre. En el paquete,
+cada PST queda una sola vez en `05_Outlook_Certificados\Archivos_PST`; las
+carpetas originales de perfil y Outlook no incluyen copias adicionales. En el
 destino se consolidan sin subcarpetas en la carpeta de Outlook dentro de
 Documentos. Se reutiliza `Outlook Files` o `Archivos de Outlook` si ya existe;
-si no, se crea una sola `Archivos de Outlook`. Además, los `.pst` y `.ost` de
-las carpetas conocidas `Documents`/`Documentos` y
-`AppData\Local\Microsoft\Outlook` se conservan dentro del paquete con su ruta
-relativa original y no se vuelven a copiar a `Archivos_PST`. Los PST hallados
-fuera de esas carpetas se guardan allí si no los incluye otro bloque. La
-restauración busca los PST en ambas ubicaciones. Los `.ost` son solo una copia
-de respaldo: no se importan en el equipo nuevo, donde Outlook debe
-reconstruirlos al iniciar sesión.
+si no, se crea una sola `Archivos de Outlook`. La restauración no confunde un
+PST que ya esté en AppData con uno instalado en la carpeta de Outlook. Los
+`.ost` son cachés de correo y Outlook debe reconstruirlos al iniciar sesión.
 Las firmas clásicas de Outlook se restauran en `%APPDATA%\Microsoft\Signatures`
 (o `Firmas`).
 Los archivos de marcadores `.html` y contraseñas `.csv` con el nombre o la ruta

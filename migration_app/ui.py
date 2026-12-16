@@ -29,7 +29,6 @@ from .engine import (
     has_windows_profile,
     is_admin,
     list_profiles,
-    relaunch_as_admin,
     _strip_windows_long_path,
     _windows_long_path,
     valid_profile_path,
@@ -4052,31 +4051,6 @@ def run():
     os.environ["TRASPASO_TRACE_PATH"] = str(tracer.trace_path)
     _run_tracer = tracer
     try:
-        with tracer.step("Comprobación de permisos de arranque", operation="is_admin"):
-            is_windows = platform.system() == "Windows"
-            admin = is_admin() if is_windows else None
-        if is_windows and not admin:
-            with tracer.step(
-                "Solicitud de elevación UAC",
-                operation="relaunch_as_admin",
-            ):
-                elevated = relaunch_as_admin()
-            if elevated:
-                tracer.record(
-                    "Cierre del proceso original tras relanzamiento",
-                    "ok",
-                    operation="relaunch_as_admin",
-                )
-                return
-            tracer.record_issue(
-                "error",
-                "No se pudo iniciar con privilegios de administrador; UAC pudo cancelarse "
-                "o fallar la elevación. La aplicación no continuará para evitar una copia "
-                "incompleta.",
-                step="Solicitud de elevación UAC",
-                operation="relaunch_as_admin",
-            )
-            return
         with tracer.step("Inicio de la interfaz Flet", operation="ft.run"):
             ft.run(
                 main,

@@ -151,6 +151,7 @@ class LockedSystemFileTests(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, {"USERNAME": "current-user"}),
+                patch("migration_app.engine.is_admin", return_value=True),
                 patch("migration_app.engine.subprocess.run", side_effect=successful_command),
             ):
                 self.assertTrue(unlock_profile_folder(profile, lambda _message: None))
@@ -200,6 +201,7 @@ class LockedSystemFileTests(unittest.TestCase):
             with (
                 patch("migration_app.engine.os.lstat", side_effect=deny_documents_lstat),
                 patch.object(Path, "stat", deny_documents_stat),
+                patch("migration_app.engine.is_admin", return_value=True),
                 patch("migration_app.engine.subprocess.run", side_effect=successful_command),
             ):
                 self.assertTrue(unlock_profile_folder(profile, log_messages.append))
@@ -212,6 +214,20 @@ class LockedSystemFileTests(unittest.TestCase):
                 str(documents) in command
                 for command in commands
             ))
+
+    def test_unlock_does_not_run_permission_commands_without_elevation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "D" / "Users" / "Alice"
+            profile.mkdir(parents=True)
+            log_messages = []
+            with (
+                patch("migration_app.engine.is_admin", return_value=False),
+                patch("migration_app.engine.subprocess.run") as run,
+            ):
+                self.assertFalse(unlock_profile_folder(profile, log_messages.append))
+
+            run.assert_not_called()
+            self.assertTrue(any("sin elevación" in message for message in log_messages))
 
 
 class OfflineHiveCleanupTests(unittest.TestCase):
@@ -343,31 +359,10 @@ class CopyResilienceTests(unittest.TestCase):
         engine._outlook_pst_scan_roots = Mock(return_value=[Path(source)])
         return engine
 
-    def test_outlook_pst_scan_roots_enumerate_local_drives_only(self):
+    def test_outlook_pst_scan_roots_only_include_selected_source_volume(self):
         source_root = Path("D:\\Users\\Alice")
         engine = self._engine(source_root, source_root, Path("D:\\package"))
-        get_logical_drives = Mock(return_value=(1 << 2) | (1 << 3) | (1 << 4) | (1 << 5))
-        get_drive_type = Mock(side_effect={
-            "C:\\": 3,
-            "D:\\": 3,
-            "E:\\": 2,
-            "F:\\": 4,
-        }.get)
-        kernel32 = SimpleNamespace(
-            GetLogicalDrives=get_logical_drives,
-            GetDriveTypeW=get_drive_type,
-        )
-        with (
-            patch.object(ctypes, "windll", SimpleNamespace(kernel32=kernel32), create=True),
-            patch.object(Path, "is_dir", return_value=True),
-        ):
-            roots = MigrationEngine._outlook_pst_scan_roots(engine)
-
-        self.assertEqual([path.drive for path in roots], ["D:", "C:", "E:"])
-        self.assertEqual(
-            [call.args[0] for call in get_drive_type.call_args_list],
-            ["C:\\", "E:\\", "F:\\"],
-        )
+        self.assertEqual(MigrationEngine._outlook_pst_scan_roots(engine), [source_root])
 
     @staticmethod
     @contextmanager
@@ -619,7 +614,7 @@ class CopyResilienceTests(unittest.TestCase):
 
             def copy_selected(
                 source_dir, target_dir, files=None, include_outlook_files=False,
-                **_kwargs,
+                exclude_files=None, **_kwargs,
             ):
                 source_dir, target_dir = Path(source_dir), Path(target_dir)
                 selected = (
@@ -632,6 +627,16 @@ class CopyResilienceTests(unittest.TestCase):
                     ]
                 )
                 for item in selected:
+                    if (
+                        "*.pst" in (exclude_files or [])
+                        and item.suffix.casefold() == ".pst"
+                    ):
+                        continue
+                    if (
+                        "*.ost" in (exclude_files or [])
+                        and item.suffix.casefold() == ".ost"
+                    ):
+                        continue
                     if (
                         item.suffix.casefold() in {".pst", ".ost"}
                         and not include_outlook_files
@@ -657,25 +662,23 @@ class CopyResilienceTests(unittest.TestCase):
                 destination / "05_Outlook_Certificados" / "Datos_Outlook"
                 / "Local" / "Microsoft" / "Outlook"
             )
-            self.assertEqual(
-                (copied_documents / "Subcarpeta" / "archivo.pst").read_bytes(),
-                b"pst-docs",
-            )
+            self.assertFalse((copied_documents / "Subcarpeta" / "archivo.pst").exists())
             self.assertEqual(
                 (copied_documents / "archivo.ost").read_bytes(),
                 b"ost-docs",
             )
-            self.assertEqual((copied_appdata / "buzon.pst").read_bytes(), b"pst-appdata")
-            self.assertEqual((copied_appdata / "buzon.ost").read_bytes(), b"ost-appdata")
+            self.assertFalse((copied_appdata / "buzon.pst").exists())
+            self.assertFalse((copied_appdata / "buzon.ost").exists())
             self.assertEqual(
                 (copied_appdata / "RoamCache" / "stream.dat").read_bytes(),
                 b"cache-data",
             )
-            archive = (
-                destination / "05_Outlook_Certificados" / "Archivos_PST"
-                / "buzon.pst"
+            archive = destination / "05_Outlook_Certificados" / "Archivos_PST"
+            self.assertEqual((archive / "buzon.pst").read_bytes(), b"pst-appdata")
+            self.assertEqual(
+                (archive / "archivo.pst").read_bytes(),
+                b"pst-docs",
             )
-            self.assertTrue(archive.exists())
             outlook_calls = [
                 call for call in robocopy.call_args_list
                 if Path(call.args[0]) in {profile / "Documents", appdata_outlook}

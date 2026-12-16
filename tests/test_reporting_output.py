@@ -1067,7 +1067,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             RESTORE_PS.index("$restoreBrowserProfilesAction = {"),
         )
 
-    def test_restore_copies_multiple_browser_profiles_and_is_idempotent_for_psts(self):
+    def test_restore_copies_browser_profiles_and_consolidates_appdata_psts(self):
         powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
         if not powershell:
             self.skipTest("PowerShell no está disponible para probar el script generado.")
@@ -1164,6 +1164,11 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             target_documents.mkdir(parents=True)
             target_outlook = target_documents / "Outlook Files"
             target_outlook.mkdir()
+            existing_appdata_pst = (
+                target_profile / "AppData" / "Roaming" / "Vendor" / "inbox.pst"
+            )
+            existing_appdata_pst.parent.mkdir(parents=True)
+            existing_appdata_pst.write_bytes(b"appdata mailbox")
             (target_documents / "old-mail").mkdir()
             (target_documents / "old-mail" / "existing.pst").write_bytes(
                 b"unrelated existing",
@@ -1281,6 +1286,10 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                     b"program files mailbox",
                     b"profile mailbox",
                 },
+            )
+            self.assertEqual(
+                (target_outlook / "inbox.pst").read_bytes(),
+                b"appdata mailbox",
             )
             self.assertFalse((profile_pst_directory / "profile-mailbox.pst").exists())
             self.assertTrue(any(
