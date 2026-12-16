@@ -671,7 +671,10 @@ class CopyResilienceTests(unittest.TestCase):
                 b"ost-docs",
             )
             self.assertEqual((copied_appdata / "buzon.pst").read_bytes(), b"pst-appdata")
-            self.assertFalse((copied_appdata / "buzon.ost").exists())
+            self.assertEqual(
+                (copied_appdata / "buzon.ost").read_bytes(),
+                b"ost-appdata",
+            )
             self.assertEqual(
                 (copied_appdata / "RoamCache" / "stream.dat").read_bytes(),
                 b"cache-data",
@@ -688,6 +691,60 @@ class CopyResilienceTests(unittest.TestCase):
                 call.kwargs.get("include_outlook_files")
                 for call in outlook_calls
             ))
+
+    @unittest.skipUnless(os.name == "nt", "Robocopy solo está disponible en Windows.")
+    def test_real_robocopy_preserves_known_pst_paths_and_collects_other_locations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "D"
+            profile = source / "Users" / "Alice"
+            documents_pst = (
+                profile / "Documents" / "Outlook Files" / "documents.pst"
+            )
+            appdata_pst = (
+                profile / "AppData" / "Local" / "Microsoft" / "Outlook"
+                / "mailbox.pst"
+            )
+            other_pst = source / "Archives" / "mailbox.pst"
+            for path, content in (
+                (documents_pst, b"documents pst"),
+                (appdata_pst, b"appdata pst"),
+                (other_pst, b"other pst"),
+            ):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            destination = root / "package"
+            engine = self._engine(source, profile, destination)
+            engine.blocks = {"profile": True, "outlook": True}
+
+            with patch.object(engine, "_export_outlook_registry_profiles"):
+                engine._copy_profile()
+                engine._copy_outlook({"perfiles_correo": {"outlook": []}})
+
+            self.assertEqual(
+                (
+                    destination / "03_Perfil" / "Alice" / "Documents"
+                    / "Outlook Files" / "documents.pst"
+                ).read_bytes(),
+                b"documents pst",
+            )
+            self.assertEqual(
+                (
+                    destination / "05_Outlook_Certificados" / "Datos_Outlook"
+                    / "Local" / "Microsoft" / "Outlook" / "mailbox.pst"
+                ).read_bytes(),
+                b"appdata pst",
+            )
+            self.assertEqual(
+                (
+                    destination / "05_Outlook_Certificados" / "Archivos_PST"
+                    / "mailbox.pst"
+                ).read_bytes(),
+                b"other pst",
+            )
+            self.assertTrue(documents_pst.is_file())
+            self.assertTrue(appdata_pst.is_file())
+            self.assertTrue(other_pst.is_file())
 
     def test_robocopy_terminates_and_drains_output_on_cancel(self):
         with tempfile.TemporaryDirectory() as temporary:

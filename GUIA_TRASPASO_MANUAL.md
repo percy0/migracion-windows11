@@ -205,15 +205,18 @@ conversaciones.
 ## 6. Perfil y archivos de Outlook
 
 Un perfil de Outlook no es una copia portátil de la cuenta: contiene rutas y
-ajustes ligados al usuario y al equipo. La aplicación separa los elementos de
-Outlook en `05_Outlook_Certificados`: los ajustes de
+ajustes ligados al usuario y al equipo. La aplicación exporta su configuración
+del Registro a `05_Outlook_Certificados\Perfiles_Registro` e intenta importarla
+en el usuario de destino cuando la versión de Office es compatible; las
+contraseñas y el inicio de sesión no se transfieren. La aplicación separa los
+elementos de Outlook: los ajustes de
 `AppData\Local\Microsoft\Outlook` y las firmas de
 `AppData\Roaming\Microsoft\Signatures` (o `Firmas`) quedan bajo
 `Datos_Outlook`. Al seleccionar el bloque Outlook, los PST de
-`AppData\Local\Microsoft\Outlook` se conservan en esa ruta del paquete. Los
-PST de Documentos se conservan en `03_Perfil` si se selecciona también ese
-bloque. Los PST de otras rutas, incluidas otras carpetas de AppData, se guardan
-en `Archivos_PST`.
+`AppData\Local\Microsoft\Outlook` se conservan en esa ruta del paquete. Los PST
+del perfil se guardan en `03_Perfil` si se selecciona también ese bloque. Los
+PST de otras rutas, incluidas otras carpetas de AppData, se guardan en
+`Archivos_PST`.
 La búsqueda de PST recorre el volumen de origen seleccionado, no solo el perfil
 activo: incluye Documentos, AppData, Program Files y otras carpetas, y omite
 Windows, cachés y paquetes de migración. Los PST idénticos ya preservados en las
@@ -236,25 +239,43 @@ volver a iniciar sesión; las contraseñas no se transfieren.
 6. Comprueba que el archivo existe y tiene un tamaño razonable antes de
    desconectar el medio.
 
-Un `.ost` es normalmente una caché sincronizada y no sirve como sustituto del
-inicio de sesión ni como archivo PST portátil. Se conserva en el paquete como
-respaldo, pero no se importa en Documentos ni se abre manualmente: configura la
-cuenta en el destino y deja que Outlook lo reconstruya.
+Un `.ost` es una caché sincronizada y no sustituye al inicio de sesión ni es un
+archivo PST portátil. Se incluye junto con los datos de
+`AppData\Local\Microsoft\Outlook` y se restaura en
+`%LOCALAPPDATA%\Microsoft\Outlook`, junto con el perfil. Al abrir Outlook,
+vuelve a autenticarte; si Outlook no puede reutilizar esa caché, la reconstruirá
+desde el servidor. La contraseña y los tokens de inicio de sesión no se migran.
 
-### Importar o abrir el PST en el PC de destino
+### Abrir Outlook en el PC de destino
 
-1. Configura primero la cuenta en Outlook y confirma que sincroniza.
-2. Para consultar el PST sin mezclarlo con el buzón, usa **Archivo > Abrir y
+1. Después de restaurar los datos, abre Outlook clásico y prueba el perfil
+   restaurado. Cuando lo solicite, inicia sesión con la contraseña y completa
+   la verificación adicional que use tu cuenta. Espera a que Outlook conecte y
+   sincronice el buzón.
+2. Para consultar un PST sin mezclarlo con el buzón, usa **Archivo > Abrir y
    exportar > Abrir archivo de datos de Outlook**.
 3. Para incorporar su contenido al buzón, usa **Archivo > Abrir y exportar >
    Importar o exportar > Importar de otro programa o archivo > Archivo de
    datos de Outlook (.pst)**. Elige cómo tratar los duplicados.
-4. Si el PST está en el paquete generado por la aplicación, busca `*.pst` en
-   `05_Outlook_Certificados\Archivos_PST`. La restauración consolida los PST
-   en una carpeta plana dentro de Documentos, reutilizando
-   `Outlook Files` o `Archivos de Outlook` si ya existe; si Outlook pide
-   localizarlo, selecciónalo desde
+4. La restauración mueve los PST del paquete, no deja otra copia:
+   - Los de `Datos_Outlook\Local\Microsoft\Outlook` vuelven a
+     `%LOCALAPPDATA%\Microsoft\Outlook`.
+   - Los de `03_Perfil` y `04_AppData` vuelven a su ruta relativa en el perfil
+     del usuario de destino.
+   - Los de `Archivos_PST` u otras rutas sin correspondencia conocida van a
+     `Outlook Files` o `Archivos de Outlook` dentro de Documentos. Si ya hay
+     un PST idéntico en el destino, se conserva ese archivo y se retira la copia
+     redundante del paquete.
+   Si Outlook pide localizar un archivo, selecciónalo desde
    **Configuración de la cuenta > Archivos de datos**.
+
+   Tras una importación correcta, los PST movidos ya no permanecen en el
+   paquete. Si necesitas conservarlo para otro PC, guarda una copia aparte
+   antes de restaurar. Cuando el paquete y el destino están en unidades
+   distintas, Windows transfiere el archivo y elimina el origen al terminar.
+   El perfil importado se remapea a las rutas de PST restauradas; si Outlook no
+   reconoce el perfil por una diferencia de versión, crea uno nuevo y abre los
+   PST desde la carpeta indicada arriba.
 
 Si el perfil restaurado no abre, crea uno nuevo desde **Panel de control >
 Correo (Microsoft Outlook) > Mostrar perfiles > Agregar**, configura la cuenta
@@ -275,12 +296,10 @@ opciones de PST; usa Outlook clásico o consulta al administrador.
   alertas > Opciones > Exportar reglas**. En el destino usa **Importar reglas**
   desde ese mismo menú y revisa que las reglas apuntan al buzón correcto.
 
-Los ajustes de Outlook clásico, las firmas y los PST quedan agrupados en
-`05_Outlook_Certificados`. Si Outlook no reconoce los ajustes restaurados,
-configura una cuenta/perfil nuevo y vuelve a iniciar sesión; no hagas una
-segunda copia manual en otras carpetas del paquete.
-Los archivos `.ost` no se incluyen ni se restauran: Outlook los reconstruye
-como caché al configurar y sincronizar la cuenta en el destino.
+Los ajustes de Outlook clásico, las firmas, los PST y el OST de Outlook quedan
+agrupados en `05_Outlook_Certificados`. Si Outlook no reconoce los ajustes
+restaurados, configura una cuenta/perfil nuevo y vuelve a iniciar sesión; no
+hagas una segunda copia manual en otras carpetas del paquete.
 
 ## 7. Configuración de red del PC
 

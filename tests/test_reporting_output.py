@@ -920,6 +920,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                     "recursos_compartidos": [],
                 },
                 "Alice",
+                source_profile_path=r"C:\Users\Alice",
             )
             scripts_dir = destination / "06_Scripts_Windows11"
             config = json.loads(
@@ -1067,7 +1068,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             RESTORE_PS.index("$restoreBrowserProfilesAction = {"),
         )
 
-    def test_restore_copies_browser_profiles_and_consolidates_appdata_psts(self):
+    def test_restore_moves_psts_to_known_paths_and_cleans_identical_package_copies(self):
         powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
         if not powershell:
             self.skipTest("PowerShell no está disponible para probar el script generado.")
@@ -1131,6 +1132,17 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             appdata_psts = package / "04_AppData" / "Alice" / "Roaming" / "Vendor"
             appdata_psts.mkdir(parents=True)
             (appdata_psts / "inbox.pst").write_bytes(b"appdata mailbox")
+            outlook_appdata_psts = (
+                package / "05_Outlook_Certificados" / "Datos_Outlook"
+                / "Local" / "Microsoft" / "Outlook"
+            )
+            outlook_appdata_psts.mkdir(parents=True)
+            (outlook_appdata_psts / "mailbox.pst").write_bytes(
+                b"local outlook mailbox",
+            )
+            (outlook_appdata_psts / "mailbox.ost").write_bytes(
+                b"local outlook cache",
+            )
             program_psts = package / "Program Files" / "Vendor" / "Outlook"
             program_psts.mkdir(parents=True)
             (program_psts / "legacy.pst").write_bytes(b"program files mailbox")
@@ -1139,8 +1151,22 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 package / "03_Perfil" / "Alice" / "Documents" / "Archivos de Outlook"
             )
             profile_pst_directory.mkdir(parents=True)
-            (profile_pst_directory / "profile-mailbox.pst").write_bytes(
+            (profile_pst_directory / "mailbox.pst").write_bytes(
                 b"profile mailbox",
+            )
+            registry_directory = (
+                package / "05_Outlook_Certificados" / "Perfiles_Registro"
+            )
+            registry_directory.mkdir(parents=True)
+            (registry_directory / "Outlook_16.reg").write_text(
+                r"""Windows Registry Editor Version 5.00
+
+[HKEY_CURRENT_USER\Software\Microsoft\Office\16.0\Outlook\Profiles\Outlook]
+"AppDataMailbox"="C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Outlook\\mailbox.pst"
+"AppDataCache"="C:\\Users\\Alice\\AppData\\Local\\Microsoft\\Outlook\\mailbox.ost"
+"DocumentsMailbox"="C:\\Users\\Alice\\Documents\\Archivos de Outlook\\mailbox.pst"
+""",
+                encoding="utf-8",
             )
 
             create_support_scripts(
@@ -1160,6 +1186,7 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 "origen": "03_Perfil\\Alice\\Documents",
                 "destino": "%USERPROFILE%\\Documents",
             }]
+            config["perfil_origen"] = r"C:\Users\Alice"
             target_documents = target_profile / "Documentos"
             target_documents.mkdir(parents=True)
             target_outlook = target_documents / "Outlook Files"
@@ -1193,9 +1220,25 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            restore_script = RESTORE_PS.replace(
-                "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
-                "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
+            registry_capture = Path(temporary) / "registry-import-capture.reg"
+            restore_script = (
+                RESTORE_PS.replace(
+                    "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
+                    "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
+                )
+                .replace(
+                    "$targetIsCurrent = $TargetProfile -ieq $activeProfile",
+                    "$targetIsCurrent = $true",
+                )
+                .replace(
+                    "& reg.exe import $importPath",
+                    """[System.IO.File]::AppendAllText(
+  $env:RESTORE_TEST_IMPORT_CAPTURE,
+  [System.IO.File]::ReadAllText($importPath) + [Environment]::NewLine,
+  [System.Text.UTF8Encoding]::new($false)
+)
+$LASTEXITCODE = 0""",
+                )
             )
             restore_path = scripts / "Restaurar_Windows11.ps1"
             restore_path.write_text(restore_script, encoding="utf-8-sig")
@@ -1209,9 +1252,15 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 "-PackageRoot", str(package), "-NonInteractive", "-NoPause",
                 "-ConflictMode", "SkipAll",
             ]
+            restore_environment = os.environ.copy()
+            restore_environment["RESTORE_TEST_IMPORT_CAPTURE"] = str(registry_capture)
             for _run in range(2):
                 result = subprocess.run(
-                    command, capture_output=True, text=True, timeout=90,
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                    env=restore_environment,
                 )
                 self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
             self.assertTrue(
@@ -1272,29 +1321,92 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 "Chrome:Profile 1:Bookmarks"
             )
             pst_files = sorted(target_outlook.glob("*.pst"))
+            target_appdata_outlook = (
+                target_profile / "AppData" / "Local" / "Microsoft" / "Outlook"
+            )
+            target_profile_pst = (
+                target_documents / "Archivos de Outlook" / "mailbox.pst"
+            )
             for path, content in expected_browser_contents.items():
                 with self.subTest(path=path):
                     self.assertEqual(path.read_text(encoding="utf-8"), content)
-            self.assertEqual(len(pst_files), 6)
+            self.assertEqual(len(pst_files), 4)
             self.assertEqual(
                 {path.read_bytes() for path in pst_files},
                 {
                     b"archive one",
                     b"archive two",
                     b"mailbox",
-                    b"appdata mailbox",
                     b"program files mailbox",
-                    b"profile mailbox",
                 },
             )
             self.assertEqual(
-                (target_outlook / "inbox.pst").read_bytes(),
+                (target_appdata_outlook / "mailbox.pst").read_bytes(),
+                b"local outlook mailbox",
+            )
+            self.assertEqual(
+                (target_appdata_outlook / "mailbox.ost").read_bytes(),
+                b"local outlook cache",
+            )
+            self.assertEqual(
+                target_profile_pst.read_bytes(),
+                b"profile mailbox",
+            )
+            self.assertEqual(
+                existing_appdata_pst.read_bytes(),
                 b"appdata mailbox",
             )
-            self.assertFalse((profile_pst_directory / "profile-mailbox.pst").exists())
+            self.assertFalse((appdata_psts / "inbox.pst").exists())
+            self.assertFalse((outlook_appdata_psts / "mailbox.pst").exists())
+            self.assertFalse((outlook_appdata_psts / "mailbox.ost").exists())
+            self.assertFalse((profile_pst_directory / "mailbox.pst").exists())
+            self.assertFalse((legacy_psts / "archive.pst").exists())
+            self.assertFalse((nonstandard_psts / "archive.pst").exists())
+            self.assertFalse((nonstandard_psts / "mailbox.pst").exists())
+            self.assertFalse((identical_psts / "archive.pst").exists())
+            self.assertFalse((program_psts / "legacy.pst").exists())
             self.assertTrue(any(
                 path.name.startswith("archive_") for path in pst_files
             ), [path.name for path in pst_files])
+            captured_registry = registry_capture.read_text(encoding="utf-8")
+            self.assertEqual(
+                captured_registry.count("Windows Registry Editor Version 5.00"),
+                2,
+            )
+            self.assertIn(
+                str(target_appdata_outlook / "mailbox.pst").replace("\\", "\\\\"),
+                captured_registry,
+            )
+            self.assertEqual(
+                captured_registry.count(
+                    str(target_appdata_outlook / "mailbox.pst").replace(
+                        "\\", "\\\\",
+                    ),
+                ),
+                2,
+            )
+            self.assertEqual(
+                captured_registry.count(
+                    str(target_appdata_outlook / "mailbox.ost").replace(
+                        "\\", "\\\\",
+                    ),
+                ),
+                2,
+            )
+            self.assertIn(
+                str(target_profile_pst).replace("\\", "\\\\"),
+                captured_registry,
+            )
+            self.assertEqual(
+                captured_registry.count(
+                    str(target_profile_pst).replace("\\", "\\\\"),
+                ),
+                2,
+            )
+            self.assertNotIn(
+                r"C:\\Users\\Alice\\Documents\\Archivos de Outlook\\mailbox.pst",
+                captured_registry,
+            )
 
 
 class RestoreMaterialsTests(unittest.TestCase):

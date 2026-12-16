@@ -407,6 +407,7 @@ def _collect_pst_package_items(destination, outlook_data_dir):
         entries.append({
             "origen": str(relative),
             "destino_relativo": target_name,
+            "sha256": digest,
         })
     return entries
 
@@ -620,7 +621,7 @@ function Move-RestoreFile(
     -not $OutlookPst -and
     [IO.Path]::GetExtension($Source) -ieq '.pst'
   ) {
-    Write-Host "PST omitido de su ruta original; se consolida en la carpeta de Outlook: $Source"
+    Write-Host "PST omitido del movimiento general; se restaurará con su ruta de Outlook: $Source"
     return
   }
   $sourcePath = [IO.Path]::GetFullPath($Source)
@@ -1103,15 +1104,15 @@ function Get-PstHash([string]$Path) {
   }
   return $script:PstHashCache[$Path]
 }
-function Test-PstAlreadyOnTarget($SourceInfo, [string]$SourceHash, $TargetFiles) {
+function Get-IdenticalPstTarget($SourceInfo, [string]$SourceHash, $TargetFiles) {
   $sourcePath = [IO.Path]::GetFullPath($SourceInfo.FullName)
   foreach ($targetFile in $TargetFiles) {
     $targetPath = [IO.Path]::GetFullPath($targetFile.FullName)
-    if ($sourcePath -ieq $targetPath) { return $true }
+    if ($sourcePath -ieq $targetPath) { return $targetPath }
     if ($SourceInfo.Length -ne $targetFile.Length) { continue }
-    if ((Get-PstHash $targetPath) -eq $SourceHash) { return $true }
+    if ((Get-PstHash $targetPath) -eq $SourceHash) { return $targetPath }
   }
-  return $false
+  return $null
 }
 function Get-UniquePstTarget([string]$Directory, $SourceInfo, [string]$Hash) {
   $candidate = Join-Path $Directory $SourceInfo.Name
@@ -1131,9 +1132,164 @@ function Get-UniquePstTarget([string]$Directory, $SourceInfo, [string]$Hash) {
   }
   return $candidate
 }
+function Get-PstTargetPath($SourceInfo, [string]$DefaultDirectory) {
+  $packagePrefix = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+  $sourcePath = [IO.Path]::GetFullPath($SourceInfo.FullName)
+  if (-not $sourcePath.StartsWith(
+    $packagePrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    return Join-Path $DefaultDirectory $SourceInfo.Name
+  }
+  $relative = $sourcePath.Substring($packagePrefix.Length).Replace('/', '\')
+  $outlookDataPrefix = '05_Outlook_Certificados\Datos_Outlook\'
+  if ($relative.StartsWith(
+    $outlookDataPrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    $appDataRelative = $relative.Substring($outlookDataPrefix.Length)
+    $scopeEnd = $appDataRelative.IndexOf('\')
+    if ($scopeEnd -gt 0) {
+      $scope = $appDataRelative.Substring(0, $scopeEnd)
+      $suffix = $appDataRelative.Substring($scopeEnd).TrimStart('\')
+      $base = $null
+      if ($scope -ieq 'Local') { $base = $env:LOCALAPPDATA }
+      elseif ($scope -ieq 'Roaming') { $base = $env:APPDATA }
+      elseif ($scope -ieq 'LocalLow') {
+        $base = Join-Path $TargetProfile 'AppData\LocalLow'
+      }
+      if ($base -and $suffix) { return Join-Path $base $suffix }
+    }
+  }
+  $profilePrefix = '03_Perfil\' + [string]$config.usuario_origen + '\'
+  if ($config.usuario_origen -and $relative.StartsWith(
+    $profilePrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    $profileRelative = $relative.Substring($profilePrefix.Length)
+    return Resolve-ProfileDestination (Join-Path $TargetProfile $profileRelative)
+  }
+  $appDataPrefix = '04_AppData\' + [string]$config.usuario_origen + '\'
+  if ($config.usuario_origen -and $relative.StartsWith(
+    $appDataPrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    $appDataRelative = $relative.Substring($appDataPrefix.Length)
+    $extraPrefix = 'AppData_Adicional\'
+    if ($appDataRelative.StartsWith(
+      $extraPrefix, [StringComparison]::OrdinalIgnoreCase
+    )) {
+      $appDataRelative = $appDataRelative.Substring($extraPrefix.Length)
+    }
+    $scopeEnd = $appDataRelative.IndexOf('\')
+    if ($scopeEnd -gt 0) {
+      $scope = $appDataRelative.Substring(0, $scopeEnd)
+      $suffix = $appDataRelative.Substring($scopeEnd).TrimStart('\')
+      $base = $null
+      if ($scope -ieq 'Local') { $base = $env:LOCALAPPDATA }
+      elseif ($scope -ieq 'Roaming') { $base = $env:APPDATA }
+      elseif ($scope -ieq 'LocalLow') {
+        $base = Join-Path $TargetProfile 'AppData\LocalLow'
+      }
+      if ($base -and $suffix) { return Join-Path $base $suffix }
+    }
+  }
+  return Join-Path $DefaultDirectory $SourceInfo.Name
+}
+function Get-PstOriginalSourcePath($SourceInfo) {
+  if (-not $config.perfil_origen) { return $null }
+  $packagePrefix = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+  $sourcePath = [IO.Path]::GetFullPath($SourceInfo.FullName)
+  if (-not $sourcePath.StartsWith(
+    $packagePrefix, [StringComparison]::OrdinalIgnoreCase
+  )) { return $null }
+  $relative = $sourcePath.Substring($packagePrefix.Length).Replace('/', '\')
+  $profilePrefix = '03_Perfil\' + [string]$config.usuario_origen + '\'
+  if ($config.usuario_origen -and $relative.StartsWith(
+    $profilePrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    $profileRelative = $relative.Substring($profilePrefix.Length)
+    return Join-Path ([string]$config.perfil_origen) $profileRelative
+  }
+  $outlookDataPrefix = '05_Outlook_Certificados\Datos_Outlook\'
+  if ($relative.StartsWith(
+    $outlookDataPrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    return Join-Path ([string]$config.perfil_origen) (
+      'AppData\' + $relative.Substring($outlookDataPrefix.Length)
+    )
+  }
+  $appDataPrefix = '04_AppData\' + [string]$config.usuario_origen + '\'
+  if ($config.usuario_origen -and $relative.StartsWith(
+    $appDataPrefix, [StringComparison]::OrdinalIgnoreCase
+  )) {
+    $appDataRelative = $relative.Substring($appDataPrefix.Length)
+    $extraPrefix = 'AppData_Adicional\'
+    if ($appDataRelative.StartsWith(
+      $extraPrefix, [StringComparison]::OrdinalIgnoreCase
+    )) {
+      $appDataRelative = $appDataRelative.Substring($extraPrefix.Length)
+    }
+    if ($appDataRelative -match '^(?i:Local|Roaming|LocalLow)\\') {
+      return Join-Path ([string]$config.perfil_origen) (
+        'AppData\' + $appDataRelative
+      )
+    }
+  }
+  return $null
+}
+function Register-PstTarget(
+  $SourceInfo,
+  [string]$Target,
+  [string]$RequestedTarget
+) {
+  $targetPath = [IO.Path]::GetFullPath($Target)
+  $nameKey = $SourceInfo.Name.ToLowerInvariant()
+  $script:PstTargetMap[$nameKey] = $targetPath
+  $originalPath = Get-PstOriginalSourcePath $SourceInfo
+  if ($originalPath) {
+    $sourceKey = [IO.Path]::GetFullPath($originalPath).ToLowerInvariant()
+    $script:PstSourceTargetMap[$sourceKey] = $targetPath
+    $normalizedKey = [IO.Path]::GetFullPath($RequestedTarget).ToLowerInvariant()
+    $script:PstSourceTargetMap[$normalizedKey] = $targetPath
+    $script:PstSourceMappedNames[$nameKey] = $true
+  }
+}
+function Update-PstSourcePaths([string]$Content) {
+  $patterns = [System.Collections.Generic.List[string]]::new()
+  $replacementByGroup = @{}
+  $index = 0
+  foreach ($sourcePstPath in $script:PstSourceTargetMap.Keys) {
+    $targetPst = [string]$script:PstSourceTargetMap[$sourcePstPath]
+    $normalGroup = 'PstPath' + $index
+    $patterns.Add(
+      '(?<' + $normalGroup + '>' + [regex]::Escape($sourcePstPath) + ')'
+    )
+    $replacementByGroup[$normalGroup] = $targetPst
+    $index++
+    $escapedGroup = 'PstPath' + $index
+    $patterns.Add(
+      '(?<' + $escapedGroup + '>' +
+      [regex]::Escape($sourcePstPath.Replace('\', '\\')) + ')'
+    )
+    $replacementByGroup[$escapedGroup] = $targetPst.Replace('\', '\\')
+    $index++
+  }
+  if ($patterns.Count -eq 0) { return $Content }
+  $pattern = '(?i)' + ($patterns -join '|')
+  $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+    param($match)
+    foreach ($groupName in $replacementByGroup.Keys) {
+      if ($match.Groups[$groupName].Success) {
+        return [string]$replacementByGroup[$groupName]
+      }
+    }
+    return $match.Value
+  }.GetNewClosure()
+  return [regex]::Replace($Content, $pattern, $evaluator)
+}
 function Restore-PstFiles($PackageFiles) {
   $script:PstHashCache = @{}
   $script:PstTargetMap = @{}
+  $script:PstSourceTargetMap = @{}
+  $script:PstSourceMappedNames = @{}
+  $script:PstRestoredByHash = @{}
   $documentsPath = Get-ProfileKnownFolder 'Documents'
   $outlookFolderCandidates = @(
     (Join-Path $documentsPath 'Outlook Files'),
@@ -1145,12 +1301,9 @@ function Restore-PstFiles($PackageFiles) {
   if (-not $outlookTarget) {
     $outlookTarget = Join-Path $documentsPath 'Archivos de Outlook'
   }
-  $targetFiles = @()
-  if (Test-Path -LiteralPath $outlookTarget -PathType Container) {
-    $targetFiles = @(Get-TargetPstFiles $outlookTarget $root)
-  }
   $script:CurrentCopyCategory = 'Archivos PST de Outlook'
   $restored = 0
+  $deduplicated = 0
   $configuredPstFiles = [System.Collections.Generic.List[object]]::new()
   $configuredPstPaths = [System.Collections.Generic.HashSet[string]]::new(
     [System.StringComparer]::OrdinalIgnoreCase
@@ -1158,8 +1311,48 @@ function Restore-PstFiles($PackageFiles) {
   foreach ($item in @($config.archivos_outlook)) {
     if (-not $item -or -not $item.origen) { continue }
     $source = Join-Path $root ([string]$item.origen)
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
-    if (-not $source.EndsWith('.pst', [StringComparison]::OrdinalIgnoreCase)) { continue }
+    if (-not $source.EndsWith('.pst', [StringComparison]::OrdinalIgnoreCase)) {
+      continue
+    }
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+      $expectedHash = [string]$item.sha256
+      if ($expectedHash -notmatch '^[A-Fa-f0-9]{64}$') { continue }
+      $sourceInfo = [pscustomobject]@{
+        FullName = [IO.Path]::GetFullPath($source)
+        Name = [IO.Path]::GetFileName($source)
+        BaseName = [IO.Path]::GetFileNameWithoutExtension($source)
+        Extension = [IO.Path]::GetExtension($source)
+        Length = 0
+      }
+      $requestedTarget = Get-PstTargetPath $sourceInfo $outlookTarget
+      $targetDirectory = Split-Path -Parent $requestedTarget
+      $existingPstTarget = $null
+      if (Test-Path -LiteralPath $requestedTarget -PathType Leaf) {
+        if ((Get-PstHash $requestedTarget) -eq $expectedHash) {
+          $existingPstTarget = $requestedTarget
+        }
+      }
+      if (-not $existingPstTarget -and
+          (Test-Path -LiteralPath $targetDirectory -PathType Container)) {
+        foreach ($targetFile in @(Get-TargetPstFiles $targetDirectory $root)) {
+          if ((Get-PstHash $targetFile.FullName) -eq $expectedHash) {
+            $existingPstTarget = $targetFile.FullName
+            break
+          }
+        }
+      }
+      if ($existingPstTarget) {
+        Register-PstTarget $sourceInfo $existingPstTarget $requestedTarget
+        $script:PstRestoredByHash[$expectedHash.ToLowerInvariant()] = (
+          [IO.Path]::GetFullPath($existingPstTarget)
+        )
+      } else {
+        Add-RestoreWarning (
+          "El PST del paquete ya no está y no se encontró su copia restaurada: $source"
+        )
+      }
+      continue
+    }
     $source = [IO.Path]::GetFullPath($source)
     if ($configuredPstPaths.Add($source)) {
       $configuredPstFiles.Add((Get-Item -LiteralPath $source -Force -ErrorAction Stop))
@@ -1173,31 +1366,54 @@ function Restore-PstFiles($PackageFiles) {
   }
   foreach ($pst in $allPstFiles) {
     if (Test-RestoreCancellation) { break }
+    $targetDirectory = $outlookTarget
     try {
       $hash = Get-PstHash $pst.FullName
-      if (Test-PstAlreadyOnTarget $pst $hash $targetFiles) {
-        Write-Host "PST omitido (ya existe en la carpeta Outlook de destino): $($pst.Name)"
+      $requestedTarget = Get-PstTargetPath $pst $outlookTarget
+      $targetDirectory = Split-Path -Parent $requestedTarget
+      $targetFiles = @()
+      if (Test-Path -LiteralPath $targetDirectory -PathType Container) {
+        $targetFiles = @(Get-TargetPstFiles $targetDirectory $root)
+      }
+      $identicalTarget = Get-IdenticalPstTarget $pst $hash $targetFiles
+      if (-not $identicalTarget -and $script:PstRestoredByHash.ContainsKey($hash)) {
+        $identicalTarget = [string]$script:PstRestoredByHash[$hash]
+      }
+      if ($identicalTarget) {
+        if ([IO.Path]::GetFullPath($pst.FullName) -ine $identicalTarget) {
+          Remove-Item -LiteralPath $pst.FullName -Force -ErrorAction Stop
+          Write-Host "PST idéntico ya existente; se retiró la copia del paquete: $($pst.FullName)"
+          $deduplicated++
+        }
+        Register-PstTarget $pst $identicalTarget $requestedTarget
+        $script:PstRestoredByHash[$hash] = $identicalTarget
         continue
       }
-      $target = Get-UniquePstTarget $outlookTarget $pst $hash
+      $target = Get-UniquePstTarget $targetDirectory $pst $hash
       Move-RestoreFile $pst.FullName $target -ReplaceExisting -OutlookPst
       if (Test-Path -LiteralPath $target -PathType Leaf) {
-        $targetFiles += Get-Item -LiteralPath $target -Force
-        $script:PstTargetMap[$pst.Name.ToLowerInvariant()] = [IO.Path]::GetFullPath($target)
+        Register-PstTarget $pst $target $requestedTarget
+        $script:PstRestoredByHash[$hash] = [IO.Path]::GetFullPath($target)
         $restored++
       }
     } catch {
-      Add-RestoreFailure "No se pudo consolidar el PST $($pst.FullName): $_" $outlookTarget
+      Add-RestoreFailure "No se pudo restaurar el PST $($pst.FullName): $_" $targetDirectory
     }
   }
   if ($restored -gt 0) {
-    Add-RestoreApplied "$restored archivo(s) PST consolidados en $outlookTarget."
+    Add-RestoreApplied "$restored archivo(s) PST movidos del paquete a sus carpetas de destino."
+  }
+  if ($deduplicated -gt 0) {
+    Add-RestoreApplied (
+      "$deduplicated copia(s) duplicada(s) del paquete se retiraron porque ya existía " +
+      "el mismo PST en el destino."
+    )
   }
   Write-Host "Los archivos OST no se copian a Documentos porque son cachés de correo."
 }
 $packagePstFiles = @(Get-PackagePstFiles $root $transferFiles)
 Restore-PstFiles $packagePstFiles
-Write-Host "Los PST quedan consolidados en una única carpeta de Outlook dentro de Documentos; si Outlook solicita reubicar un archivo, reasígnelo en Archivos de datos."
+Write-Host "Los PST se mueven desde el paquete a su ruta de origen conocida; los de rutas desconocidas se guardan en la carpeta Outlook de Documentos."
 foreach ($file in $transferFiles) {
   $kind = $null
   if ($file.Extension -ieq '.html' -and $file.Name -match '(?i)(bookmark|marcador|favorit)') {
@@ -1785,6 +2001,9 @@ foreach ($reg in $config.registros_outlook) {
           $encoding = [System.Text.UTF8Encoding]::new($false, $true)
         }
         $content = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+        if ($needsPstRedirect) {
+          $content = Update-PstSourcePaths $content
+        }
         if ($needsProfileNormalization) {
           $targetProfilePath = $TargetProfile
           $targetEscaped = $targetProfilePath.Replace('\', '\\')
@@ -1810,15 +2029,17 @@ foreach ($reg in $config.registros_outlook) {
             )
           }
         }
+        if ($needsPstRedirect) {
+          $content = Update-PstSourcePaths $content
+        }
         if ($needsRegistryRedirect) {
           $content = $content.Replace('HKEY_CURRENT_USER', $targetRegistryRoot)
         }
         if ($needsPstRedirect) {
           foreach ($pstName in $script:PstTargetMap.Keys) {
+            if ($script:PstSourceMappedNames.ContainsKey($pstName)) { continue }
             $targetPst = [string]$script:PstTargetMap[$pstName]
             $targetPstEscaped = $targetPst.Replace('\', '\\')
-            $displayName = [IO.Path]::GetFileName($targetPst)
-            $escapedDisplayName = $displayName.Replace('\', '\\')
             $sourceName = $pstName
             $content = [regex]::Replace(
               $content,

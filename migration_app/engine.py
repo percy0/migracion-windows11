@@ -3697,11 +3697,6 @@ class MigrationEngine:
                     source,
                     target / "Datos_Outlook" / relative,
                     include_outlook_files=relative == Path("Local/Microsoft/Outlook"),
-                    exclude_files=(
-                        ["*.ost"]
-                        if relative == Path("Local/Microsoft/Outlook")
-                        else None
-                    ),
                 )
 
         outlook_files = target / "Archivos_PST"
