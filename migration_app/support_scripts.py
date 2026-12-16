@@ -572,6 +572,21 @@ function Get-RestoreCopyName([string]$Path) {
   }
   return $candidate
 }
+function Get-RestoreFileHash([string]$Path) {
+  $algorithm = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      return [BitConverter]::ToString(
+        $algorithm.ComputeHash($stream)
+      ).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $algorithm.Dispose()
+  }
+}
 function Resolve-DuplicateAction([string]$Source, [string]$Target) {
   switch ($script:ConflictMode) {
     'SkipAll'      { return 'O' }
@@ -619,7 +634,7 @@ function Move-RestoreFile(
   }
   try {
     $sourceInfo = Get-Item -LiteralPath $Source -ErrorAction Stop
-    $sourceHash = (Get-FileHash -LiteralPath $Source -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    $sourceHash = Get-RestoreFileHash $Source
   } catch {
     if ($_.CategoryInfo.Category -eq 'ObjectNotFound') {
       Write-Host "Omitido (el archivo ya no existe en el paquete): $Source"
@@ -634,9 +649,7 @@ function Move-RestoreFile(
     if (($existingTarget.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "Se rechazó un archivo de destino que es un punto de reanálisis: $Target"
     }
-    $targetHash = (
-      Get-FileHash -LiteralPath $Target -Algorithm SHA256 -ErrorAction Stop
-    ).Hash.ToLowerInvariant()
+    $targetHash = Get-RestoreFileHash $Target
     if ($sourceHash -eq $targetHash) {
       Write-Host "Omitido (el archivo ya es idéntico): $Target"
       return
@@ -1086,9 +1099,7 @@ function Get-PackagePstFiles([string]$PackageRoot, $PackageFiles) {
 }
 function Get-PstHash([string]$Path) {
   if (-not $script:PstHashCache.ContainsKey($Path)) {
-    $script:PstHashCache[$Path] = (
-      Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop
-    ).Hash.ToLowerInvariant()
+    $script:PstHashCache[$Path] = Get-RestoreFileHash $Path
   }
   return $script:PstHashCache[$Path]
 }

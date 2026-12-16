@@ -133,9 +133,24 @@ def _file_hash(path):
 
 def _is_within(path, root):
     try:
-        return os.path.commonpath((str(path), str(root))).casefold() == str(root).casefold()
+        if os.path.commonpath((str(path), str(root))).casefold() == str(root).casefold():
+            return True
     except ValueError:
+        pass
+    if os.name != "nt":
         return False
+    current = Path(path)
+    root = Path(root)
+    while True:
+        try:
+            if os.path.samefile(current, root):
+                return True
+        except OSError:
+            pass
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
 
 
 def _allowed_target(path, profile):

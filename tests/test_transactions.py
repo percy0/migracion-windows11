@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 from migration_app.transactions import (
     TRANSACTION_ROOT,
+    _is_within,
     _replace_from_backup,
     count_journal_entries,
     delete_all_transactions,
@@ -63,6 +65,20 @@ class RevertTransactionTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    @unittest.skipUnless(
+        os.name == "nt",
+        "La comparación de rutas cortas es específica de Windows.",
+    )
+    def test_is_within_accepts_a_path_when_canonical_prefixes_differ(self):
+        root = self.target_directory
+        candidate = root / "new-folder" / "new.txt"
+
+        with patch(
+            "migration_app.transactions.os.path.commonpath",
+            return_value=str(self.profile),
+        ):
+            self.assertTrue(_is_within(candidate, root))
 
     def test_journal_entry_count_does_not_decode_full_json_lines(self):
         journal = self.transaction / "large-journal.jsonl"
