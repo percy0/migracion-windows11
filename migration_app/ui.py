@@ -4061,10 +4061,13 @@ def run():
                 "La aplicación no continuará porque la extracción podría omitir archivos protegidos.",
                 step="Inicio de la aplicación",
             )
-            sys.stderr.write(
-                "La aplicación requiere permisos de administrador. "
-                "Acepta el aviso UAC o ejecuta la aplicación como administrador.\n"
-            )
+            try:
+                sys.stderr.write(
+                    "La aplicación requiere permisos de administrador. "
+                    "Acepta el aviso UAC o ejecuta la aplicación como administrador.\n"
+                )
+            except (AttributeError, OSError, ValueError):
+                pass
             return
         with tracer.step("Inicio de la interfaz Flet", operation="ft.run"):
             ft.run(
@@ -4084,7 +4087,10 @@ def run():
         try:
             tracer.finalize()
         except OSError as exc:
-            sys.stderr.write("No se pudo guardar el diagnóstico: {}\n".format(exc))
+            try:
+                sys.stderr.write("No se pudo guardar el diagnóstico: {}\n".format(exc))
+            except (AttributeError, OSError, ValueError):
+                pass
         _run_tracer = None
         if previous_trace_flag is None:
             os.environ.pop("TRASPASO_TRACE", None)

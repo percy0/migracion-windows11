@@ -60,6 +60,20 @@ class StepTracerTests(unittest.TestCase):
         self.assertIn("D:\\Users\\Alice\\Documents", document)
         self.assertEqual(len(terminal.getvalue().splitlines()), len(events))
 
+    def test_trace_does_not_crash_when_stdout_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tracer = self._tracer(temporary, trace_enabled=True)
+            with patch("migration_app.engine.sys.stdout", None):
+                tracer.record("Prueba", "ok")
+
+            events = [
+                json.loads(line)
+                for line in tracer.trace_path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(events[0]["step"], "Prueba")
+        self.assertEqual(events[0]["status"], "ok")
+
     def test_deleting_diagnostics_prevents_recreation_during_this_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "MigracionWindows11" / "Diagnosticos"

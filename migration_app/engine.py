@@ -374,7 +374,7 @@ class StepTracer:
             try:
                 sys.stdout.write(serialized)
                 sys.stdout.flush()
-            except (OSError, ValueError) as exc:
+            except (AttributeError, OSError, ValueError) as exc:
                 self._output_errors.append(
                     "No se pudo mostrar el evento de traza en stdout: {}".format(exc)
                 )
@@ -835,7 +835,7 @@ class StepTracer:
                 try:
                     sys.stderr.write(self._output_errors[-1] + "\n")
                     sys.stderr.flush()
-                except (OSError, ValueError):
+                except (AttributeError, OSError, ValueError):
                     pass
                 raise OSError(self._output_errors[-1]) from fallback_error
         return self.diagnostic_path
