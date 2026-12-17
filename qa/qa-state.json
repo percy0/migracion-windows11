@@ -1,4 +1,65 @@
 {
   "version": 1,
-  "issues": []
+  "issues": [
+    {
+      "id": "chromium-system-profile",
+      "title": "System Profile se copiaba y aparecía en Chrome/Brave",
+      "status": "fixed",
+      "severity": "high",
+      "evidence": "tests/test_reporting_output.py: el paquete de prueba incluye System Profile y el script generado debe omitirlo.",
+      "first_seen": "2026-12-17T18:35:00+01:00",
+      "last_seen": "2026-12-17T18:35:00+01:00",
+      "fixed_at": "2026-12-17T18:35:00+01:00",
+      "verification": "py -3 -m unittest tests.test_reporting_output.BrowserProfilePolicyTests.test_restore_moves_psts_to_known_paths_and_cleans_identical_package_copies -v",
+      "fingerprint": "support_scripts:chromium-profile-directory:System Profile"
+    },
+    {
+      "id": "firefox-stale-profile-path",
+      "title": "Firefox conservaba una ruta profiles.ini que apuntaba a una carpeta vacía",
+      "status": "fixed",
+      "severity": "high",
+      "evidence": "tests/test_reporting_output.py: el destino contiene una carpeta antigua sin places.sqlite y debe reengancharse al perfil restaurado.",
+      "first_seen": "2026-12-17T18:35:00+01:00",
+      "last_seen": "2026-12-17T18:35:00+01:00",
+      "fixed_at": "2026-12-17T18:35:00+01:00",
+      "verification": "py -3 -m unittest tests.test_reporting_output.BrowserProfilePolicyTests.test_restore_moves_psts_to_known_paths_and_cleans_identical_package_copies -v",
+      "fingerprint": "support_scripts:Update-FirefoxProfilesIni:stale-profile-directory"
+    },
+    {
+      "id": "thunderbird-running-during-restore",
+      "title": "Thunderbird podía quedar abierto mientras se restauraba su perfil",
+      "status": "fixed",
+      "severity": "high",
+      "evidence": "RESTORE_PS detecta datos AppData de Thunderbird e incluye thunderbird en el cierre cooperativo.",
+      "first_seen": "2026-12-17T18:35:00+01:00",
+      "last_seen": "2026-12-17T18:35:00+01:00",
+      "fixed_at": "2026-12-17T18:35:00+01:00",
+      "verification": "py -3 -m unittest tests.test_reporting_output.BrowserProfilePolicyTests.test_support_package_and_restore_script_exclude_cross_pc_secrets -v",
+      "fingerprint": "support_scripts:Get-OpenBrowserProcesses:thunderbird"
+    },
+    {
+      "id": "outlook-pst-restore",
+      "title": "Outlook no encontraba los PST restaurados",
+      "status": "not_reproducible",
+      "severity": "high",
+      "evidence": "La prueba de restauración actual mueve PST a Documentos y AppData y normaliza el registro.",
+      "first_seen": "2026-12-17T18:35:00+01:00",
+      "last_seen": "2026-12-17T18:35:00+01:00",
+      "fixed_at": null,
+      "verification": "py -3 -m unittest tests.test_reporting_output.BrowserProfilePolicyTests.test_restore_moves_psts_to_known_paths_and_cleans_identical_package_copies -v",
+      "fingerprint": "support_scripts:Restore-PstFiles:outlook-profile"
+    },
+    {
+      "id": "ui-stuck-after-restore",
+      "title": "La interfaz podía quedar bloqueada tras finalizar una restauración con errores",
+      "status": "not_reproducible",
+      "severity": "medium",
+      "evidence": "Las pruebas actuales cubren finalización, errores previos a controles y cierre de lector PowerShell.",
+      "first_seen": "2026-12-17T18:35:00+01:00",
+      "last_seen": "2026-12-17T18:35:00+01:00",
+      "fixed_at": null,
+      "verification": "py -3 -m unittest tests.test_ui.UiLifecycleGuardTests.test_finish_and_error_paths_work_before_controls_are_attached tests.test_ui.RetrySummaryTests.test_restore_worker_joins_output_reader_with_timeout -v",
+      "fingerprint": "ui:restore-worker:completion"
+    }
+  ]
 }

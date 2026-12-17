@@ -345,6 +345,10 @@ def _is_supported_browser_package_file(browser, relative_path):
             return True
         return (
             len(parts) == 2
+            and (
+                parts[0] == "default"
+                or re.fullmatch(r"profile \d+", parts[0]) is not None
+            )
             and parts[-1] in {name.casefold() for name in CHROMIUM_PROFILE_FILES}
             and not any(part in CHROMIUM_CACHE_DIRECTORIES for part in parts[:-1])
         )
@@ -458,7 +462,7 @@ function Add-RestorePending([string]$Message) {
 }
 function Get-OpenBrowserProcesses {
   @(
-    Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue
+    Get-Process -Name chrome, msedge, brave, firefox, thunderbird -ErrorAction SilentlyContinue
   )
 }
 function Close-OutlookBeforeRestore {
@@ -1573,6 +1577,11 @@ if ($config.navegadores) {
   $browserEntries = @($config.navegadores.PSObject.Properties)
 }
 $browserDataConfigured = $browserMarkers.Count -gt 0 -or $browserEntries.Count -gt 0
+$thunderbirdDataConfigured = (
+  @($config.datos_appdata | Where-Object {
+    [string]$_.destino_relativo -match '(?i)(^|[\\/])Thunderbird([\\/]|$)'
+  }).Count -gt 0
+)
 if ($browserDataConfigured) {
   Write-Host 'Chrome, Edge y Brave: se restauran marcadores, historial, favicons, Web Data y Preferences; se excluyen Login Data (-wal/-journal), Cookies y cachés.'
   Write-Host 'Firefox: se restauran profiles.ini, places.sqlite, favicons.sqlite, formhistory.sqlite y prefs.js; se excluyen logins.json, key4.db y cachés.'
@@ -1638,7 +1647,12 @@ function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
     } else {
       $candidate = [IO.Path]::GetFullPath((Join-Path $FirefoxRoot $profilePath))
     }
-    if (Test-Path -LiteralPath $candidate -PathType Container) { continue }
+    if (
+      (Test-Path -LiteralPath $candidate -PathType Container) -and
+      (Test-Path -LiteralPath (Join-Path $candidate 'places.sqlite') -PathType Leaf)
+    ) {
+      continue
+    }
     $leaf = [IO.Path]::GetFileName($profilePath.TrimEnd('\','/'))
     $match = @($availableProfiles | Where-Object { $_.Name -ieq $leaf } | Select-Object -First 1)
     if ($match.Count -eq 0 -and $availableProfiles.Count -gt 0) {
@@ -1687,7 +1701,7 @@ $restoreBrowserProfilesAction = {
     [System.StringComparer]::OrdinalIgnoreCase
   )
   $restoreBrowserProfiles = -not $script:Cancelled
-  if ($browserDataConfigured -and $restoreBrowserProfiles) {
+  if (($browserDataConfigured -or $thunderbirdDataConfigured) -and $restoreBrowserProfiles) {
     $browserProcesses = @(Get-OpenBrowserProcesses)
     foreach ($process in $browserProcesses) {
       if ($process.MainWindowHandle -eq 0) { continue }
@@ -1841,6 +1855,10 @@ $restoreBrowserProfilesAction = {
               $sourceName -ieq $fileName -and
               $browserAllowedFiles[$browserName] -contains $fileName -and
               $relativeParts.Count -eq 2 -and
+              (
+                $relativeParts[0] -ieq 'Default' -or
+                $relativeParts[0] -match '^Profile \d+$'
+              ) -and
               $relativeParts[0] -notin @('.', '..') -and
               $relativeParts[0] -notmatch '[\\/:*?"<>|]'
             )

@@ -999,7 +999,8 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             scripts = package / "06_Scripts_Windows11"
             restore_script = (
                 RESTORE_PS.replace(
-                    "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
+                    "Get-Process -Name chrome, msedge, brave, firefox, thunderbird "
+                    "-ErrorAction SilentlyContinue",
                     "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
                 )
                 .replace(
@@ -1081,6 +1082,12 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                         cache_file = profile / "Cache" / "Bookmarks"
                         cache_file.parent.mkdir()
                         cache_file.write_text("cache", encoding="utf-8")
+                system_profile = browser_root / browser / "System Profile"
+                system_profile.mkdir(parents=True)
+                (system_profile / "Bookmarks").write_text(
+                    "system profile",
+                    encoding="utf-8",
+                )
 
             firefox_root = browser_root / "Firefox"
             profile = firefox_root / "Profiles" / "abc.default-release"
@@ -1147,8 +1154,19 @@ class BrowserProfilePolicyTests(unittest.TestCase):
         self.assertIn("CloseMainWindow()", RESTORE_PS)
         self.assertIn("Stop-Process -Id $process.Id -Force", RESTORE_PS)
         self.assertIn("Import-PfxCertificate", RESTORE_PS)
+        self.assertIn(
+            "Get-Process -Name chrome, msedge, brave, firefox, thunderbird",
+            RESTORE_PS,
+        )
+        self.assertIn("$thunderbirdDataConfigured", RESTORE_PS)
+        self.assertIn(
+            "$relativeParts[0] -match '^Profile \\d+$'",
+            RESTORE_PS,
+        )
         self.assertLess(
-            RESTORE_PS.index("Get-Process -Name chrome, msedge, brave, firefox"),
+            RESTORE_PS.index(
+                "Get-Process -Name chrome, msedge, brave, firefox, thunderbird",
+            ),
             RESTORE_PS.index("$restoreBrowserProfilesAction = {"),
         )
 
@@ -1183,6 +1201,12 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                         content = "{}:{}:{}".format(browser, profile_name, filename)
                         (profile / filename).write_text(content, encoding="utf-8")
                         browser_contents[(browser, profile_name, filename)] = content
+            system_profile = browser_root / "Chrome" / "System Profile"
+            system_profile.mkdir(parents=True)
+            (system_profile / "Bookmarks").write_text(
+                "Chrome:System Profile:Bookmarks",
+                encoding="utf-8",
+            )
 
             firefox_root = browser_root / "Firefox"
             firefox_root.mkdir(parents=True)
@@ -1270,6 +1294,11 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 "origen": "03_Perfil\\Alice\\Documents",
                 "destino": "%USERPROFILE%\\Documents",
             }]
+            config["navegadores"]["Chrome"]["archivos"].append({
+                "origen": "04_AppData\\Alice\\Navegadores\\Chrome"
+                "\\System Profile\\Bookmarks",
+                "destino_relativo": "System Profile\\Bookmarks",
+            })
             config["perfil_origen"] = r"C:\Users\Alice"
             target_documents = target_profile / "Documentos"
             target_documents.mkdir(parents=True)
@@ -1303,11 +1332,23 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 }),
                 encoding="utf-8",
             )
+            target_firefox_root = (
+                target_profile / "AppData" / "Roaming" / "Mozilla" / "Firefox"
+            )
+            stale_firefox_profile = (
+                target_firefox_root / "Profiles" / "old.default-release"
+            )
+            stale_firefox_profile.mkdir(parents=True)
+            (target_firefox_root / "profiles.ini").write_text(
+                "[Profile0]\nPath=Profiles/old.default-release\n",
+                encoding="utf-8",
+            )
 
             registry_capture = Path(temporary) / "registry-import-capture.reg"
             restore_script = (
                 RESTORE_PS.replace(
-                    "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
+                    "Get-Process -Name chrome, msedge, brave, firefox, thunderbird "
+                    "-ErrorAction SilentlyContinue",
                     "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
                 )
                 .replace(
@@ -1372,8 +1413,19 @@ $LASTEXITCODE = 0""",
                 "Default",
             )
             self.assertEqual(chrome_local_state["preserved_setting"], "keep")
+            firefox_profiles_ini = (
+                target_firefox_root / "profiles.ini"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("old.default-release", firefox_profiles_ini)
+            self.assertIn("Path=Profiles", firefox_profiles_ini)
             self.assertFalse(
                 (browser_root / "Chrome" / "Profile 1" / "Bookmarks").exists(),
+            )
+            self.assertFalse(
+                (
+                    target_profile / "AppData" / "Local" / "Google" / "Chrome"
+                    / "User Data" / "System Profile" / "Bookmarks"
+                ).exists(),
             )
             expected_browser_contents = {}
             browser_target_roots = {
