@@ -958,6 +958,90 @@ class BrowserProfilePolicyTests(unittest.TestCase):
 
 
 class BrowserProfilePolicyTests(unittest.TestCase):
+    def test_restore_registers_chromium_profiles_without_existing_local_state(self):
+        powershell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not powershell:
+            self.skipTest("PowerShell no está disponible para probar el script generado.")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = Path(temporary) / "package"
+            target_profile = Path(temporary) / "target-profile"
+            target_profile.mkdir()
+            browser_root = package / "04_AppData" / "Alice" / "Navegadores"
+            chrome_root = browser_root / "Chrome"
+            chrome_root.mkdir(parents=True)
+            (chrome_root / "Local State").write_text(
+                json.dumps({
+                    "profile": {
+                        "info_cache": {
+                            "Default": {"name": None},
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            default_profile = chrome_root / "Default"
+            default_profile.mkdir()
+            (default_profile / "Bookmarks").write_text(
+                "Chrome:Default:Bookmarks",
+                encoding="utf-8",
+            )
+
+            create_support_scripts(
+                package,
+                {
+                    "programas_no_microsoft": [],
+                    "red": {"unidades_mapeadas": []},
+                    "recursos_compartidos": [],
+                },
+                "Alice",
+            )
+            scripts = package / "06_Scripts_Windows11"
+            restore_script = (
+                RESTORE_PS.replace(
+                    "Get-Process -Name chrome, msedge, brave, firefox -ErrorAction SilentlyContinue",
+                    "Get-Process -Name __no_browser_process__ -ErrorAction SilentlyContinue",
+                )
+                .replace(
+                    "$targetIsCurrent = $TargetProfile -ieq $activeProfile",
+                    "$targetIsCurrent = $true",
+                )
+            )
+            (scripts / "Restaurar_Windows11.ps1").write_text(
+                restore_script,
+                encoding="utf-8-sig",
+            )
+
+            result = subprocess.run(
+                [
+                    powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(scripts / "Restaurar_Windows11.ps1"),
+                    "-TargetProfile", str(target_profile),
+                    "-PackageRoot", str(package),
+                    "-NonInteractive", "-NoPause",
+                    "-ConflictMode", "SkipAll",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+
+            local_state = (
+                target_profile / "AppData" / "Local" / "Google" / "Chrome"
+                / "User Data" / "Local State"
+            )
+            self.assertTrue(
+                local_state.is_file(),
+                result.stdout + result.stderr,
+            )
+            state = json.loads(local_state.read_text(encoding="utf-8"))
+
+        self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+        self.assertEqual(
+            state["profile"]["info_cache"]["Default"]["name"],
+            "Default",
+        )
+
     def test_report_notes_do_not_claim_firefox_credentials_are_copied(self):
         notes = " ".join((PASSWORD_NOTE, *NO_AUTOMATIZADO_ALTERNATIVAS))
 

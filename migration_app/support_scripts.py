@@ -718,14 +718,21 @@ function Move-RestoreFile(
 }
 function Register-RestoredChromiumProfiles(
   [string]$UserDataRoot,
-  [string[]]$ProfileDirectories
+  [string[]]$ProfileDirectories,
+  [switch]$LocalStateWasRestored
 ) {
   if (-not $ProfileDirectories -or $ProfileDirectories.Count -eq 0) { return }
   $localStatePath = Join-Path $UserDataRoot 'Local State'
-  if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
-    $state = Get-Content -LiteralPath $localStatePath -Raw -Encoding UTF8 -ErrorAction Stop |
-      ConvertFrom-Json -ErrorAction Stop
-  } else {
+  try {
+    if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
+      $state = [IO.File]::ReadAllText($localStatePath) |
+        ConvertFrom-Json -ErrorAction Stop
+    } else {
+      $state = [pscustomobject]@{}
+    }
+  } catch {
+    $errorCode = $_.Exception.HResult -band 0xFFFF
+    if ($errorCode -notin @(2, 3)) { throw }
     $state = [pscustomobject]@{}
   }
   if ($null -eq $state -or $state -isnot [pscustomobject]) {
@@ -771,8 +778,11 @@ function Register-RestoredChromiumProfiles(
         (Test-Path -LiteralPath $profileFolder -PathType Container) -and
         $null -ne $existingProfile
       ) {
-        if ($null -eq $existingProfile.PSObject.Properties['name']) {
-          $existingProfile | Add-Member -MemberType NoteProperty -Name name -Value $profileDirectory
+        if (
+          $null -eq $existingProfile.PSObject.Properties['name'] -or
+          $null -eq $existingProfile.name
+        ) {
+          $existingProfile | Add-Member -Force -MemberType NoteProperty -Name name -Value $profileDirectory
           $addedProfile = $true
         }
       }
@@ -808,7 +818,19 @@ function Register-RestoredChromiumProfiles(
       $json,
       [Text.UTF8Encoding]::new($false)
     )
-    Move-RestoreFile $temporaryPath $localStatePath -ReplaceExisting
+    if ($LocalStateWasRestored) {
+      $localStateInfo = Get-Item -LiteralPath $localStatePath -Force -ErrorAction Stop
+      $localStateAttributes = $localStateInfo.Attributes
+      if ($localStateAttributes -band [IO.FileAttributes]::ReadOnly) {
+        $localStateInfo.Attributes = (
+          $localStateAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+        )
+      }
+      Remove-Item -LiteralPath $localStatePath -Force -ErrorAction Stop
+      [IO.File]::Move($temporaryPath, $localStatePath)
+    } else {
+      Move-RestoreFile $temporaryPath $localStatePath -ReplaceExisting
+    }
     Add-RestoreApplied "Perfiles Chromium registrados en la lista de perfiles: $localStatePath"
   } finally {
     if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
@@ -1845,7 +1867,8 @@ $restoreBrowserProfilesAction = {
               Move-RestoreFile $source $target -ReplaceExisting
               if (
                 $browserName -in @('Chrome', 'Edge', 'Brave') -and
-                (Test-Path -LiteralPath $target -PathType Leaf)
+                (Test-Path -LiteralPath $target -PathType Leaf) -and
+                $relativeParts.Count -eq 2
               ) {
                 [void]$restoredChromiumProfiles.Add($relativeParts[0])
               }
@@ -1859,7 +1882,10 @@ $restoreBrowserProfilesAction = {
       }
       if ($browserName -in @('Chrome', 'Edge', 'Brave') -and $restoredChromiumProfiles.Count -gt 0) {
         try {
-          Register-RestoredChromiumProfiles $targetRoot @($restoredChromiumProfiles)
+          $localStateKey = [IO.Path]::GetFullPath((Join-Path $targetRoot 'Local State'))
+          Register-RestoredChromiumProfiles `
+            $targetRoot @($restoredChromiumProfiles) `
+            -LocalStateWasRestored:$restoredBrowserTargets.Contains($localStateKey)
         } catch {
           Add-RestoreFailure (
             "No se pudieron registrar los perfiles de $browserName en su lista de perfiles: $_"
