@@ -29,6 +29,7 @@ from .engine import (
     has_windows_profile,
     is_admin,
     list_profiles,
+    relaunch_as_admin,
     _strip_windows_long_path,
     _windows_long_path,
     valid_profile_path,
@@ -4051,6 +4052,20 @@ def run():
     os.environ["TRASPASO_TRACE_PATH"] = str(tracer.trace_path)
     _run_tracer = tracer
     try:
+        if platform.system() == "Windows" and not is_admin():
+            if relaunch_as_admin():
+                return
+            tracer.record_issue(
+                "error",
+                "No se pudo obtener permisos de administrador. "
+                "La aplicación no continuará porque la extracción podría omitir archivos protegidos.",
+                step="Inicio de la aplicación",
+            )
+            sys.stderr.write(
+                "La aplicación requiere permisos de administrador. "
+                "Acepta el aviso UAC o ejecuta la aplicación como administrador.\n"
+            )
+            return
         with tracer.step("Inicio de la interfaz Flet", operation="ft.run"):
             ft.run(
                 main,

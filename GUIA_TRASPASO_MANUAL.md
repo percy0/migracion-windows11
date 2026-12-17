@@ -7,11 +7,14 @@ automáticamente deben extraerse con la aplicación.
 ## Antes de empezar
 
 1. Trabaja en el PC de origen con la cuenta de Windows que utiliza esos datos.
-2. Prepara una memoria USB cifrada o una ubicación privada con permisos
+2. Al abrir la aplicación en Windows, acepta el aviso UAC de administrador.
+   La aplicación no inicia la extracción sin esos permisos porque podrían omitirse
+   archivos protegidos del perfil, NTUSER.DAT o el Registro de Outlook.
+3. Prepara una memoria USB cifrada o una ubicación privada con permisos
    restringidos. No envíes contraseñas, CSV ni archivos PFX por correo.
-3. Anota nombres de usuario, direcciones de correo, rutas e identificadores,
+4. Anota nombres de usuario, direcciones de correo, rutas e identificadores,
    pero no escribas contraseñas en documentos, capturas, informes o trazas.
-4. Comprueba los archivos exportados antes de desconectar la memoria. Al acabar
+5. Comprueba los archivos exportados antes de desconectar la memoria. Al acabar
    la importación, elimina de forma segura las copias temporales que contengan
    secretos.
 

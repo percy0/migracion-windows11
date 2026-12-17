@@ -225,30 +225,62 @@ class StandaloneReportTests(unittest.TestCase):
 
 
 class StartupElevationTests(unittest.TestCase):
-    def test_windows_starts_flet_without_requesting_elevation(self):
+    def test_windows_relaunches_as_admin_before_starting_flet(self):
         tracer = _mock_step_tracer()
         with (
             patch("migration_app.ui.platform.system", return_value="Windows"),
-            patch("migration_app.ui.is_admin") as is_admin,
+            patch("migration_app.ui.is_admin", return_value=False),
+            patch("migration_app.ui.relaunch_as_admin", return_value=True) as relaunch,
             patch("migration_app.ui.ft.run") as flet_run,
             patch("migration_app.ui.StepTracer", return_value=tracer),
         ):
             run()
 
-        is_admin.assert_not_called()
+        relaunch.assert_called_once_with()
+        flet_run.assert_not_called()
+
+    def test_windows_already_elevated_starts_flet_without_relaunching(self):
+        tracer = _mock_step_tracer()
+        with (
+            patch("migration_app.ui.platform.system", return_value="Windows"),
+            patch("migration_app.ui.is_admin", return_value=True),
+            patch("migration_app.ui.relaunch_as_admin") as relaunch,
+            patch("migration_app.ui.ft.run") as flet_run,
+            patch("migration_app.ui.StepTracer", return_value=tracer),
+        ):
+            run()
+
+        relaunch.assert_not_called()
         flet_run.assert_called_once()
+
+    def test_windows_does_not_start_flet_if_elevation_fails(self):
+        tracer = _mock_step_tracer()
+        with (
+            patch("migration_app.ui.platform.system", return_value="Windows"),
+            patch("migration_app.ui.is_admin", return_value=False),
+            patch("migration_app.ui.relaunch_as_admin", return_value=False),
+            patch("migration_app.ui.ft.run") as flet_run,
+            patch("migration_app.ui.StepTracer", return_value=tracer),
+            patch("migration_app.ui.sys.stderr"),
+        ):
+            run()
+
+        flet_run.assert_not_called()
+        tracer.record_issue.assert_called_once()
 
     def test_non_windows_starts_flet_without_elevation_checks(self):
         tracer = _mock_step_tracer()
         with (
             patch("migration_app.ui.platform.system", return_value="Linux"),
             patch("migration_app.ui.is_admin") as is_admin,
+            patch("migration_app.ui.relaunch_as_admin") as relaunch,
             patch("migration_app.ui.ft.run") as flet_run,
             patch("migration_app.ui.StepTracer", return_value=tracer),
         ):
             run()
 
         is_admin.assert_not_called()
+        relaunch.assert_not_called()
         flet_run.assert_called_once()
 
 
