@@ -1103,11 +1103,11 @@ class BrowserProfilePolicyTests(unittest.TestCase):
             firefox_root = browser_root / "Firefox"
             firefox_root.mkdir(parents=True)
             (firefox_root / "profiles.ini").write_text(
-                "[Profile0]\nPath=Profiles/alpha.default-release\n",
+                "[Profile0]\nPath=Profiles/old.default-release\n",
                 encoding="utf-8",
             )
             browser_contents[("Firefox", "", "profiles.ini")] = (
-                "[Profile0]\nPath=Profiles/alpha.default-release\n"
+                "[Profile0]\nPath=Profiles/old.default-release\n"
             )
             for profile_name in ("alpha.default-release", "beta.default"):
                 profile = firefox_root / "Profiles" / profile_name
@@ -1311,7 +1311,7 @@ $LASTEXITCODE = 0""",
                 target_profile / "AppData" / "Roaming" / "Mozilla" / "Firefox"
             )
             expected_browser_contents[firefox_target_root / "profiles.ini"] = (
-                browser_contents[("Firefox", "", "profiles.ini")]
+                "[Profile0]\nPath=Profiles\\alpha.default-release\n"
             )
             for profile_name in ("alpha.default-release", "beta.default"):
                 expected_browser_contents[
@@ -1686,6 +1686,12 @@ class RestoreMaterialsTests(unittest.TestCase):
         self.assertNotIn("-CopyOnly", RESTORE_PS)
         self.assertIn("Close-OutlookBeforeRestore", RESTORE_PS)
         self.assertIn("Update-FirefoxProfilesIni", RESTORE_PS)
+        self.assertIn("function Get-RelativePathCompatible", RESTORE_PS)
+        self.assertIn(
+            "Get-RelativePathCompatible $FirefoxRoot $match[0].FullName",
+            RESTORE_PS,
+        )
+        self.assertNotIn("[IO.Path]::GetRelativePath", RESTORE_PS)
         self.assertIn("PAQUETE_RESTANTE:", RESTORE_PS)
         self.assertIn("$configuredPstPaths = [System.Collections.Generic.HashSet[string]]", RESTORE_PS)
         self.assertIn("foreach ($item in @($config.archivos_outlook))", RESTORE_PS)

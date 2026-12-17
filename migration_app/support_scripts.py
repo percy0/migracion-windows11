@@ -1572,6 +1572,18 @@ $browserCacheDirectories = @(
   'ShaderCache', 'Shader-Cache', 'Code Cache', 'GPUCache', 'GrShaderCache',
   'DawnCache', 'Crashpad', 'CacheStorage'
 )
+function Get-RelativePathCompatible([string]$BasePath, [string]$TargetPath) {
+  $base = [IO.Path]::GetFullPath($BasePath).TrimEnd('\','/')
+  $target = [IO.Path]::GetFullPath($TargetPath)
+  $baseUri = [Uri]::new($base + '\')
+  $targetUri = [Uri]::new($target)
+  if ($baseUri.Scheme -ine $targetUri.Scheme) {
+    throw "Las rutas no pertenecen al mismo esquema: $BasePath -> $TargetPath"
+  }
+  return [Uri]::UnescapeDataString(
+    $baseUri.MakeRelativeUri($targetUri).ToString()
+  ).Replace('/', '\')
+}
 function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
   $iniPath = Join-Path $FirefoxRoot 'profiles.ini'
   if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { return }
@@ -1611,15 +1623,41 @@ function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
       $match = @($availableProfiles | Select-Object -First 1)
     }
     if ($match.Count -gt 0) {
-      $relative = [IO.Path]::GetRelativePath($FirefoxRoot, $match[0].FullName)
+      $relative = Get-RelativePathCompatible $FirefoxRoot $match[0].FullName
       $lines[$index] = $prefix + $relative
       $availableProfiles = @($availableProfiles | Where-Object { $_.FullName -ine $match[0].FullName })
       $updated = $true
     }
   }
   if ($updated) {
-    [IO.File]::WriteAllLines($iniPath, $lines, [Text.UTF8Encoding]::new($false))
-    Add-RestoreApplied "Rutas de perfiles Firefox actualizadas en $iniPath."
+    $temporaryPath = Join-Path $FirefoxRoot (
+      '.profiles.ini.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    )
+    try {
+      [IO.File]::WriteAllLines(
+        $temporaryPath,
+        $lines,
+        [Text.UTF8Encoding]::new($false)
+      )
+      if (Test-Path -LiteralPath $iniPath -PathType Leaf) {
+        $existingInfo = Get-Item -LiteralPath $iniPath -Force -ErrorAction Stop
+        if ($existingInfo.Attributes -band [IO.FileAttributes]::ReadOnly) {
+          $existingInfo.Attributes = (
+            $existingInfo.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)
+          )
+        }
+      }
+      Move-Item -LiteralPath $temporaryPath -Destination $iniPath -Force -ErrorAction Stop
+      Add-RestoreApplied "Rutas de perfiles Firefox actualizadas en $iniPath."
+    } finally {
+      if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+        try {
+          Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+        } catch {
+          Add-RestoreWarning "No se pudo quitar el temporal de profiles.ini $temporaryPath : $_"
+        }
+      }
+    }
   }
 }
 $restoreBrowserProfilesAction = {
