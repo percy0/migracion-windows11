@@ -704,7 +704,23 @@ function Move-RestoreFile(
       }
     }
     Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
-    $restoredInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
+    $restoredInfo = $null
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+      try {
+        $restoredInfo = Get-Item -LiteralPath $Target -ErrorAction Stop
+        break
+      } catch {
+        if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw }
+      }
+      if ($attempt -lt 19) { Start-Sleep -Milliseconds 250 }
+    }
+    if ($null -eq $restoredInfo) {
+      throw "No se encontró el archivo restaurado tras moverlo: $Target"
+    }
+    $restoredHash = Get-RestoreFileHash $Target
+    if ($sourceHash -ne $restoredHash) {
+      throw "El archivo restaurado no coincide con el archivo de origen: $Target"
+    }
     $restoredInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
     $restoredInfo.Attributes = $sourceInfo.Attributes
     $script:CopiedFileCount++
@@ -727,23 +743,26 @@ function Register-RestoredChromiumProfiles(
 ) {
   if (-not $ProfileDirectories -or $ProfileDirectories.Count -eq 0) { return }
   $localStatePath = Join-Path $UserDataRoot 'Local State'
-  try {
-    if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
+  $state = $null
+  if (Test-Path -LiteralPath $localStatePath -PathType Leaf) {
+    try {
       $state = [IO.File]::ReadAllText($localStatePath) |
         ConvertFrom-Json -ErrorAction Stop
-    } else {
-      $state = [pscustomobject]@{}
+    } catch {
+      Add-RestoreWarning (
+        "Local State no es JSON válido; se recreará con los perfiles restaurados: " +
+        "$localStatePath"
+      )
     }
-  } catch {
-    $errorCode = $_.Exception.HResult -band 0xFFFF
-    if ($errorCode -notin @(2, 3)) { throw }
-    $state = [pscustomobject]@{}
   }
   if ($null -eq $state -or $state -isnot [pscustomobject]) {
-    throw "El archivo Local State no contiene un objeto JSON válido: $localStatePath"
+    $state = [pscustomobject]@{}
   }
   if ($null -eq $state.PSObject.Properties['profile'] -or $null -eq $state.profile) {
     $state | Add-Member -Force -MemberType NoteProperty -Name profile -Value ([pscustomobject]@{})
+  }
+  if ($state.profile -isnot [pscustomobject]) {
+    $state.profile = [pscustomobject]@{}
   }
   $profileState = $state.profile
   if (
@@ -752,10 +771,20 @@ function Register-RestoredChromiumProfiles(
   ) {
     $profileState | Add-Member -Force -MemberType NoteProperty -Name info_cache -Value ([pscustomobject]@{})
   }
-  $profileInfo = $profileState.info_cache
-  if ($null -eq $profileInfo -or $profileInfo -isnot [pscustomobject]) {
+  if ($profileState.info_cache -isnot [pscustomobject]) {
+    $profileState.info_cache = [pscustomobject]@{}
+  }
+  $currentProfileInfo = $profileState.info_cache
+  if ($null -eq $currentProfileInfo -or $currentProfileInfo -isnot [pscustomobject]) {
     throw "La metadata de perfiles de Chrome no tiene un formato reconocido: $localStatePath"
   }
+  $profileInfo = [System.Collections.Generic.Dictionary[string, object]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+  )
+  foreach ($profileProperty in $currentProfileInfo.PSObject.Properties) {
+    $profileInfo[$profileProperty.Name] = $profileProperty.Value
+  }
+  $profileState.info_cache = $profileInfo
   $addedProfile = $false
   foreach ($profileDirectory in $ProfileDirectories) {
     if (
@@ -765,18 +794,16 @@ function Register-RestoredChromiumProfiles(
     ) {
       continue
     }
-    if ($null -eq $profileInfo.PSObject.Properties[$profileDirectory]) {
-      $profileInfo | Add-Member -MemberType NoteProperty -Name $profileDirectory -Value (
-        [pscustomobject]@{
-          name = $profileDirectory
-          is_using_default_name = $true
-          is_using_default_avatar = $true
-          avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
-        }
-      )
+    if (-not $profileInfo.ContainsKey($profileDirectory)) {
+      $profileInfo[$profileDirectory] = [pscustomobject]@{
+        name = $profileDirectory
+        is_using_default_name = $true
+        is_using_default_avatar = $true
+        avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
+      }
       $addedProfile = $true
     } else {
-      $existingProfile = $profileInfo.PSObject.Properties[$profileDirectory].Value
+      $existingProfile = $profileInfo[$profileDirectory]
       $profileFolder = Join-Path $UserDataRoot $profileDirectory
       if (
         (Test-Path -LiteralPath $profileFolder -PathType Container) -and
@@ -801,15 +828,13 @@ function Register-RestoredChromiumProfiles(
       Select-Object -ExpandProperty Name
   )
   foreach ($profileDirectory in $actualProfiles) {
-    if ($null -eq $profileInfo.PSObject.Properties[$profileDirectory]) {
-      $profileInfo | Add-Member -MemberType NoteProperty -Name $profileDirectory -Value (
-        [pscustomobject]@{
-          name = $profileDirectory
-          is_using_default_name = $true
-          is_using_default_avatar = $true
-          avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
-        }
-      )
+    if (-not $profileInfo.ContainsKey($profileDirectory)) {
+      $profileInfo[$profileDirectory] = [pscustomobject]@{
+        name = $profileDirectory
+        is_using_default_name = $true
+        is_using_default_avatar = $true
+        avatar_icon = 'chrome://theme/IDR_PROFILE_AVATAR_0'
+      }
       $addedProfile = $true
     }
   }
