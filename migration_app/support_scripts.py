@@ -618,7 +618,8 @@ function Move-RestoreFile(
   [string]$Source,
   [string]$Target,
   [switch]$ReplaceExisting,
-  [switch]$OutlookPst
+  [switch]$OutlookPst,
+  [switch]$BrowserProfile
 ) {
   if (Test-RestoreCancellation) { return }
   if (
@@ -702,6 +703,7 @@ function Move-RestoreFile(
       if ($originalAttributes -band [IO.FileAttributes]::ReadOnly) {
         $targetInfo.Attributes = $originalAttributes -band (-bnot [IO.FileAttributes]::ReadOnly)
       }
+      Remove-Item -LiteralPath $Target -Force -ErrorAction Stop
     }
     Move-Item -LiteralPath $Source -Destination $Target -Force -ErrorAction Stop
     $restoredInfo = $null
@@ -722,7 +724,15 @@ function Move-RestoreFile(
       throw "El archivo restaurado no coincide con el archivo de origen: $Target"
     }
     $restoredInfo.LastWriteTimeUtc = $sourceInfo.LastWriteTimeUtc
-    $restoredInfo.Attributes = $sourceInfo.Attributes
+    if (
+      $BrowserProfile -or
+      $OutlookPst -or
+      [IO.Path]::GetExtension($Target) -ieq '.ost'
+    ) {
+      $restoredInfo.Attributes = [IO.FileAttributes]::Archive
+    } else {
+      $restoredInfo.Attributes = $sourceInfo.Attributes
+    }
     $script:CopiedFileCount++
     if (-not $script:CopyCounts.ContainsKey($script:CurrentCopyCategory)) {
       $script:CopyCounts[$script:CurrentCopyCategory] = 0
@@ -758,7 +768,10 @@ function Register-RestoredChromiumProfiles(
   if ($null -eq $state -or $state -isnot [pscustomobject]) {
     $state = [pscustomobject]@{}
   }
-  if ($null -eq $state.PSObject.Properties['profile'] -or $null -eq $state.profile) {
+  if (
+    $null -eq $state.PSObject.Properties['profile'] -or
+    $null -eq $state.profile
+  ) {
     $state | Add-Member -Force -MemberType NoteProperty -Name profile -Value ([pscustomobject]@{})
   }
   if ($state.profile -isnot [pscustomobject]) {
@@ -813,7 +826,11 @@ function Register-RestoredChromiumProfiles(
           $null -eq $existingProfile.PSObject.Properties['name'] -or
           $null -eq $existingProfile.name
         ) {
-          $existingProfile | Add-Member -Force -MemberType NoteProperty -Name name -Value $profileDirectory
+          if ($null -eq $existingProfile.PSObject.Properties['name']) {
+            $existingProfile | Add-Member -MemberType NoteProperty -Name name -Value $profileDirectory
+          } else {
+            $existingProfile.name = $profileDirectory
+          }
           $addedProfile = $true
         }
       }
@@ -1640,7 +1657,35 @@ function Get-RelativePathCompatible([string]$BasePath, [string]$TargetPath) {
     $baseUri.MakeRelativeUri($targetUri).ToString()
   ).Replace('/', '\')
 }
-function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
+function Test-FirefoxProfilesIniHasValidProfile([string]$FirefoxRoot) {
+  $iniPath = Join-Path $FirefoxRoot 'profiles.ini'
+  if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { return $false }
+  try {
+    $lines = [IO.File]::ReadAllLines($iniPath)
+  } catch {
+    return $false
+  }
+  foreach ($line in $lines) {
+    if ($line -notmatch '^(\s*Path\s*=\s*)(.*)$') { continue }
+    $profilePath = $Matches[2].Trim()
+    if ([IO.Path]::IsPathRooted($profilePath)) {
+      $candidate = [IO.Path]::GetFullPath($profilePath)
+    } else {
+      $candidate = [IO.Path]::GetFullPath((Join-Path $FirefoxRoot $profilePath))
+    }
+    if (
+      (Test-Path -LiteralPath $candidate -PathType Container) -and
+      (Test-Path -LiteralPath (Join-Path $candidate 'places.sqlite') -PathType Leaf)
+    ) {
+      return $true
+    }
+  }
+  return $false
+}
+function Update-FirefoxProfilesIni(
+  [string]$FirefoxRoot,
+  [string[]]$RestoredProfileDirectories = @()
+) {
   $iniPath = Join-Path $FirefoxRoot 'profiles.ini'
   if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { return }
   try {
@@ -1655,6 +1700,23 @@ function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
         (Test-Path -LiteralPath (Join-Path $_.FullName 'places.sqlite') -PathType Leaf)
       }
   )
+  $restoredProfilePaths = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+  )
+  if ($RestoredProfileDirectories.Count -gt 0) {
+    foreach ($profileDirectory in $RestoredProfileDirectories) {
+      if ($profileDirectory) {
+        [void]$restoredProfilePaths.Add(
+          [IO.Path]::GetFullPath($profileDirectory)
+        )
+      }
+    }
+    $availableProfiles = @(
+      $availableProfiles | Where-Object {
+        $restoredProfilePaths.Contains([IO.Path]::GetFullPath($_.FullName))
+      }
+    )
+  }
   $updated = $false
   $currentSection = $null
   for ($index = 0; $index -lt $lines.Count; $index++) {
@@ -1674,7 +1736,11 @@ function Update-FirefoxProfilesIni([string]$FirefoxRoot) {
     }
     if (
       (Test-Path -LiteralPath $candidate -PathType Container) -and
-      (Test-Path -LiteralPath (Join-Path $candidate 'places.sqlite') -PathType Leaf)
+      (Test-Path -LiteralPath (Join-Path $candidate 'places.sqlite') -PathType Leaf) -and
+      (
+        $restoredProfilePaths.Count -eq 0 -or
+        $restoredProfilePaths.Contains([IO.Path]::GetFullPath($candidate))
+      )
     ) {
       continue
     }
@@ -1837,7 +1903,7 @@ $restoreBrowserProfilesAction = {
         try {
           $targetKey = [System.IO.Path]::GetFullPath($target)
           if ($restoredBrowserTargets.Add($targetKey)) {
-            Move-RestoreFile $source $target -ReplaceExisting
+            Move-RestoreFile $source $target -ReplaceExisting -BrowserProfile
           }
         } catch {
           Add-RestoreFailure "No se pudo restaurar el marcador $source en $target : $_" $target
@@ -1856,6 +1922,9 @@ $restoreBrowserProfilesAction = {
       $base = if ($browser.base -eq 'Roaming') { $env:APPDATA } else { $env:LOCALAPPDATA }
       $targetRoot = Join-Path $base $browser.destino_raiz
       $restoredChromiumProfiles = [System.Collections.Generic.HashSet[string]]::new(
+        [System.StringComparer]::OrdinalIgnoreCase
+      )
+      $restoredFirefoxProfiles = [System.Collections.Generic.HashSet[string]]::new(
         [System.StringComparer]::OrdinalIgnoreCase
       )
       foreach ($item in $browser.archivos) {
@@ -1905,6 +1974,13 @@ $restoreBrowserProfilesAction = {
         if (Test-Path -LiteralPath $source -PathType Leaf) {
           $target = Join-Path $targetRoot $item.destino_relativo
           try {
+            if (
+              $browserName -eq 'Firefox' -and
+              $fileName -ieq 'profiles.ini' -and
+              (Test-FirefoxProfilesIniHasValidProfile $targetRoot)
+            ) {
+              continue
+            }
             $targetKey = [System.IO.Path]::GetFullPath($target)
             if ($restoredBrowserTargets.Add($targetKey)) {
               Move-RestoreFile $source $target -ReplaceExisting
@@ -1914,6 +1990,15 @@ $restoreBrowserProfilesAction = {
                 $relativeParts.Count -eq 2
               ) {
                 [void]$restoredChromiumProfiles.Add($relativeParts[0])
+              }
+              if (
+                $browserName -eq 'Firefox' -and
+                (Test-Path -LiteralPath $target -PathType Leaf) -and
+                $relativeParts.Count -ge 2
+              ) {
+                [void]$restoredFirefoxProfiles.Add(
+                  [IO.Path]::GetFullPath((Split-Path -Parent $target))
+                )
               }
             }
           } catch {
@@ -1935,7 +2020,11 @@ $restoreBrowserProfilesAction = {
           ) (Join-Path $targetRoot 'Local State')
         }
       } elseif ($browserName -eq 'Firefox') {
-        Update-FirefoxProfilesIni $targetRoot
+        Update-FirefoxProfilesIni `
+          -FirefoxRoot $targetRoot `
+          -RestoredProfileDirectories @(
+            $restoredFirefoxProfiles | ForEach-Object { $_ }
+          )
       }
     }
   }

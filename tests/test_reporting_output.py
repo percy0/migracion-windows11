@@ -1339,6 +1339,10 @@ class BrowserProfilePolicyTests(unittest.TestCase):
                 target_firefox_root / "Profiles" / "old.default-release"
             )
             stale_firefox_profile.mkdir(parents=True)
+            (stale_firefox_profile / "places.sqlite").write_text(
+                "stale Firefox profile",
+                encoding="utf-8",
+            )
             (target_firefox_root / "profiles.ini").write_text(
                 "[Profile0]\nPath=Profiles/old.default-release\n",
                 encoding="utf-8",

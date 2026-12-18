@@ -45,3 +45,25 @@ class SupportScriptFixTests(unittest.TestCase):
             "$sourceHash -ne $restoredHash",
             RESTORE_PS,
         )
+        self.assertIn(
+            "Remove-Item -LiteralPath $Target -Force -ErrorAction Stop",
+            RESTORE_PS,
+        )
+
+    def test_restore_script_normalizes_browser_and_outlook_attributes(self):
+        self.assertIn(
+            "[switch]$BrowserProfile",
+            RESTORE_PS,
+        )
+        self.assertIn(
+            "$BrowserProfile -or",
+            RESTORE_PS,
+        )
+        self.assertIn(
+            "[IO.FileAttributes]::Archive",
+            RESTORE_PS,
+        )
+        self.assertIn(
+            "Move-RestoreFile $source $target -ReplaceExisting -BrowserProfile",
+            RESTORE_PS,
+        )
